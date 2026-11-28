@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from .core import dumps
+from .core import AKError, dumps
 from .models import ChatClient, ModelError, ModelSpec, reasoning_text, usage_of
 from .redact import redact, redact_text
 
@@ -512,8 +512,12 @@ class Worker:
             from . import images
 
             attachment_dir = self.main_root / ".agentkit" / "tasks" / str(t.get("id") or "") / "attachments"
-            self.image_urls = [images.data_url(self.main_root, item, base_dir=attachment_dir)
-                               for item in self.attachments]
+            try:
+                self.image_urls = [images.data_url(self.main_root, item, base_dir=attachment_dir)
+                                   for item in self.attachments]
+            except AKError as e:
+                reason = f"{e.what}: {e.why}" if e.why else e.what
+                return Outcome("failed", reason, code=e.code)
         self._add({"role": "system", "content": sysmsg})
         task_text = f"Task {t['id']}: {t['goal']}\nStart with the memory brief above, then explore with repo_map/search/read."
         if self.attachments:

@@ -3,6 +3,7 @@
 """Task acceptance must discriminate the base commit from the fixed tree."""
 import json
 import os
+import sys
 
 import pytest
 
@@ -47,6 +48,24 @@ def test_task_rejects_acceptance_that_already_passes(ak, repo, fake):
     rep = ak("task", "report", tid)["data"]
     assert rep["baseline"] == {"required": True, "result": "pass"}
     assert "baseline checks did not fail" in rep["why"]
+
+
+def test_task_missing_target_file_baseline_is_fail(ak, repo, fake):
+    project(repo, ak, fake)
+    check = f'"{sys.executable}" -c "from pathlib import Path; assert Path(\'code.txt\').read_text() == \'KIWI-7429\'"'
+    fake.add("[MISSING-FILE-BASE]", [
+        {"call": "create", "args": {"path": "code.txt", "content": "KIWI-7429"}},
+        {"call": "finish", "args": {"summary": "created the required file"}},
+    ])
+    created = ak("task", "create", "create code.txt [MISSING-FILE-BASE]", "--check", check)
+    assert created["ok"], created
+    s = wait(ak, created["data"]["id"])
+    assert s["status"] == "done" and s["verdict"] == "pass", s
+    rep = ak("task", "report", created["data"]["id"])["data"]
+    assert rep["baseline"]["result"] == "fail"
+    stored = json.loads((repo / ".agentkit" / "tasks" / created["data"]["id"] / "report.json").read_text(encoding="utf-8"))
+    assert stored["baseline"]["checks"][0]["result"] == "fail"
+    assert stored["baseline"]["checks"][0]["exit"] == 1
 
 
 def test_allow_baseline_pass_is_explicit(ak, repo, fake):

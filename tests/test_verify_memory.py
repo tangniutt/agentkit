@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """M-10 verify, M-21 memory, M-18 doctor, M-11 direct mode."""
 import json
+import shutil
 import subprocess
 import sys
 
@@ -102,6 +103,36 @@ def test_verify_invalid_when_check_missing(ak, repo):
     assert r2["data"]["verdict"] == "invalid"
     r3 = ak("verify", "--check", "sh -c 'exit 127'")
     assert r3["data"]["verdict"] == "invalid"
+
+
+def test_missing_target_file_exit_one_is_fail_not_invalid(tmp_path):
+    from agentkit.verify import run_checks
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    cmd = f'"{PY}" -c "open(\'missing.txt\').read()"'
+    check = run_checks([cmd], tmp_path, 10, logs)[0]
+    assert check["result"] == "fail" and check["exit"] == 1
+    assert "FileNotFoundError" in check["why"]
+
+
+def test_missing_python_script_is_still_invalid(tmp_path):
+    from agentkit.verify import run_checks
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    check = run_checks([f'"{PY}" missing-script.py'], tmp_path, 10, logs)[0]
+    assert check["result"] == "invalid" and check["exit"] != 0
+
+
+@pytest.mark.skipif(shutil.which("grep") is None, reason="grep is unavailable")
+def test_grep_missing_target_exit_two_is_fail_not_invalid(tmp_path):
+    from agentkit.verify import run_checks
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    check = run_checks(["grep -qx KIWI-7429 missing.txt"], tmp_path, 10, logs)[0]
+    assert check["result"] == "fail" and check["exit"] == 2
 
 
 def test_verify_flags_modified_test(ak, repo):

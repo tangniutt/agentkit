@@ -34,7 +34,9 @@ _TEST_PATH = re.compile(
 _TEST_CONFIG = re.compile(
     r"(^|/)(pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml|package\.json|jest\.config\.[jt]s|vitest\.config\.[jt]s|Makefile|\.github/workflows/[^/]+|noxfile\.py|go\.mod|Cargo\.toml)$"
 )
-_NOT_FOUND = re.compile(r"command not found|No such file or directory|not recognized as an internal|can't open file|No module named")
+_NOT_FOUND = re.compile(r"command not found|not recognized as an internal|No module named", re.I)
+_INTERPRETER_FILE_MISSING = re.compile(r"can't open file|cannot open .*No such file", re.I)
+_INTERPRETERS = {"python", "python3", "py", "node", "ruby", "perl", "php", "bash", "sh", "zsh", "fish", "pwsh", "powershell"}
 _JUNK = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)/|(^|/)\.pyc$")
 
 
@@ -220,19 +222,30 @@ def _check_paths(cmd: str, root: Path) -> set:
     return paths
 
 
-def _missing_command(cmd: str, cwd: Path) -> bool:
+def _command_head(cmd: str) -> str:
     toks = _shell_tokens(cmd)
     i = 0
     while i < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]):
         i += 1
-    if i >= len(toks):
+    return toks[i] if i < len(toks) else ""
+
+
+def _missing_command(cmd: str, cwd: Path) -> bool:
+    head = _command_head(cmd)
+    if not head:
         return False
-    head = toks[i]
     if head in ("cd", "export", "source", ".", "test", "[", "true", "false", "echo", "exit", "set", "if", "for", "while", "!"):
         return False
-    if "/" in head:
+    if "/" in head or "\\" in head:
         return not (cwd / head).exists() and not Path(head).exists()
     return shutil.which(head) is None
+
+
+def _interpreter_file_missing(cmd: str, err: str) -> bool:
+    head = Path(_command_head(cmd)).name.lower()
+    if head.endswith(".exe"):
+        head = head[:-4]
+    return head in _INTERPRETERS and bool(_INTERPRETER_FILE_MISSING.search(err[-600:]))
 
 
 def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None) -> list:
@@ -249,7 +262,9 @@ def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None)
             res = "fail"
         elif r["exit_code"] == 0:
             res = "pass"
-        elif r["exit_code"] in (126, 127) or (r["exit_code"] != 0 and _NOT_FOUND.search(err[-400:]) and not out.strip() and len(err) < 600):
+        elif (r["exit_code"] in (126, 127)
+              or (_NOT_FOUND.search(err[-400:]) and not out.strip() and len(err) < 600)
+              or _interpreter_file_missing(c, err)):
             res = "invalid"
         else:
             res = "fail"

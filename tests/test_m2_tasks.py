@@ -177,6 +177,31 @@ def test_task_attachments_require_vision_and_reach_model(ak, repo, fake):
     assert base64.b64decode(image_content["data"]) == base64.b64decode(png_b64)
 
 
+def test_tampered_attachment_resume_reports_config(ak, repo, fake):
+    project(repo, ak, fake)
+    image = repo / "reference.png"
+    image.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6nWQAAAAASUVORK5CYII="))
+    added = ak("model", "add", "offline-vision", "--base-url", "http://127.0.0.1:1/v1",
+               "--key-env", "FAKE_KEY", "--vision")
+    assert added["ok"], added
+    tid = create(ak, "inspect image [TAMPERED-ATTACHMENT]", "--model", "offline-vision", "--attach", "reference.png")
+    paused = wait(ak, tid, timeout=30)
+    assert paused["status"] == "paused", paused
+    task = tjson(repo, tid)
+    staged = repo / task["attachments"][0]["path"]
+    staged.write_bytes(staged.read_bytes() + b"x")
+    resumed = ak("task", "resume", tid)
+    assert resumed["ok"], resumed
+    failed = wait(ak, tid, timeout=30)
+    assert failed["status"] == "failed", failed
+    task = tjson(repo, tid)
+    assert task["error_code"] == "AK-CONFIG"
+    assert "attachment changed" in task["reason"]
+    assert not (repo / ".agentkit" / "logs" / f"crash-{tid}.log").exists()
+    assert not fake.requests_for("[TAMPERED-ATTACHMENT]")
+
+
 def test_dedupe_and_queue(ak, repo, fake):
     project(repo, ak, fake, cfg="[tasks]\nconcurrency = 1\n")
     fake.add("[SLOW1]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"sleep": 2.5}]}] + FIX[1:])
