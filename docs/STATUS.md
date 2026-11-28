@@ -244,6 +244,17 @@
 - 附件单张 5 MiB、总计 10 MiB，不做自动缩放或 VLM 自动裁判；外部 CLI 原生图片输入暂未适配。
 - 回归：Linux 聚合 **208 passed**，Windows 契约 **154 passed**，外部后端拒绝测试通过。
 
+### 2026-11-29 v0.2.4 发布
+
+- Release：https://github.com/tangniutt/agentkit/releases/tag/v0.2.4 ；不可变 annotated tag `b09503540da5eee8aa30f13baf2a079e4223a13b` 指向 `9e5f284953297aab804fdb15c67407b69ba0ee80`。
+- CI run `46195027405`：Linux Python 3.10/3.12、Windows direct-mode、release 全部成功。
+- 本地全量：Windows **539 passed, 108 skipped**；Linux Python 3.10/3.12 + bubblewrap 各 **643 passed, 4 skipped**；当前离线 direct/worker **24/24**、作弊 **14/14**。
+- wheel：258,912 bytes，SHA-256 `f6210397f6446b58118fec870316d65ce97fcd97519344b368fc1736645ef4bc`；sdist：346,673 bytes，SHA-256 `eafdc718691ae16ffde43a18079f28728ba53bbea52309b6817f18e472ef5935`。
+- `SHA256SUMS` 与 `provenance.json` 均使用 RSA-3072/SHA-256 分离式签名；公钥 SHA-256 `f83fb84ed70788932f3c715fa34398f791d174738bae70f88a88759730642b7a`，provenance SHA-256 `0a08cd22755eff90aaa2703e344f8c013dd1523c1cefa65966a34661de312b73`。私钥未进入仓库、日志或文档，签名后已删除临时副本。
+- wheel/sdist 全新安装、隔离导入、doctor、MCP 35 工具/图片 schema、twine、CI 工件下载回验均通过；v0.2.3 → v0.2.4 临时 Windows venv 回滚演练成功。
+- 从 GitHub Release 重新下载全部资产后，manifest、wheel/sdist 哈希、两类签名、provenance、远端 wheel 全新安装与 #10 分类冒烟全部复验通过。
+- Muse 复测任务书 `muse-v0.2.4-test-plan.md`：23,296 bytes，SHA-256 `ee4fda10854625299ab7142095e3efc618989184e80d58290eda2334076cc3b4`，已作为 Release 资产上传。
+
 ### 2026-11-29 Muse v0.2.3 缺陷修复
 
 - Issue #10：验收 check 因目标文件尚不存在而退出 1/2 时判为 `fail`，不再被 stderr 的 FileNotFoundError/No such file 覆盖成 `invalid`；命令、解释器脚本或模块缺失仍判 `invalid`。
