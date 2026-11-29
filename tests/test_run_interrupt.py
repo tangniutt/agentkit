@@ -56,8 +56,13 @@ def _wait_child(repo, proc):
     pytest.fail("child did not start")
 
 
-def _assert_interrupted(env, reason):
-    assert set(env) == {"ok", "data", "error", "truncated", "next"}
+def _assert_interrupted(env, reason, mcp=False):
+    expected = {"ok", "data", "error", "truncated", "next"}
+    if mcp:
+        expected.add("next_tool")
+    assert set(env) == expected
+    if mcp:
+        assert env["next_tool"] is None
     assert env["ok"] is False and env["data"] is None and env["truncated"] is False and env["next"] is None
     assert set(env["error"]) == {"what", "why", "next", "code", "run"}
     assert env["error"]["what"] == "interrupted"
@@ -162,7 +167,7 @@ def test_mcp_cleanup_kills_tool_process_group(repo, mode, reason, code):
         response = json.loads(messages.get(timeout=15))
         assert response["id"] == 7 and "result" in response, response
         env = response["result"]["structuredContent"]
-        _assert_interrupted(env, reason)
+        _assert_interrupted(env, reason, mcp=True)
         assert response["result"]["isError"] is True
         proc.wait(timeout=15)
         assert proc.returncode == code
@@ -194,7 +199,7 @@ def test_mcp_cancellation_covers_child_launch_race(repo):
         proc.stdin = None
         response = json.loads(messages.get(timeout=15))
         assert response["id"] == 8 and "result" in response, response
-        _assert_interrupted(response["result"]["structuredContent"], reason)
+        _assert_interrupted(response["result"]["structuredContent"], reason, mcp=True)
         proc.wait(timeout=15)
         assert proc.returncode == 0 and proc.stderr.read() == ""
         path = repo / "child.pid"

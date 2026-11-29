@@ -130,7 +130,7 @@ def test_mcp_error_next_is_used_when_top_level_next_is_absent(repo, monkeypatch)
            "error": {"what": "failed", "why": "", "next": next_cmd,
                      "code": "AK-INTERNAL", "run": "r123abc"}}
 
-    def run_cli(argv, cwd=None):
+    def run_cli(argv, cwd=None, on_run_start=None):
         return env, 1, False
 
     monkeypatch.setattr("agentkit.cli.run_cli", run_cli)
