@@ -104,7 +104,7 @@ def cmd_logs(ctx: Ctx, a) -> Result:
 
 def _raw_run(ctx: Ctx, rid: str) -> Result:
     """C-08: the unfiltered (redacted at write time) output of one `run` / check, by run log id."""
-    from .run import fit_tails
+    from .run import fit_tails, read_next
 
     rid = rid if rid.startswith("run-") else "run-" + rid
     if not re.fullmatch(r"run-[\w-]{6,80}", rid):
@@ -123,9 +123,9 @@ def _raw_run(ctx: Ctx, rid: str) -> Result:
     data["stderr"], data["stdout"] = e, o
     nxt = None
     if e_cut:
-        nxt = ctx.next_cmd("read", f"{ctx.rel(err_p)}:1-{e_total}")
+        nxt = read_next(ctx, err_p, e_total)
     elif o_cut:
-        nxt = ctx.next_cmd("read", f"{ctx.rel(out_p)}:1-{o_total}")
+        nxt = read_next(ctx, out_p, o_total)
     return Result(data, bool(e_cut or o_cut), nxt)
 
 

@@ -12,16 +12,38 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
 from . import permissions
+from .compress import SEVERITY, is_severe
 from .core import AKError, Ctx, Result, dumps, envelope, room_for
-from .redact import redact, redact_text
+from .redact import redact, redact_stream
 
 DEFAULT_TIMEOUT = 120
+RUN_FILTER_MAX_BYTES = 2 << 20
+RUN_FILTER_HEAD_BYTES = 64 << 10
+RUN_FILTER_TAIL_BYTES = RUN_FILTER_MAX_BYTES
+RUN_FILTER_MAX_SEVERE_LINES = 64
+RUN_FILTER_MAX_SEVERE_CHARS = 4096
+RUN_READ_TAIL_LINES = 2000
+_IO_CHUNK_BYTES = 1 << 20
+_SEVERE_BYTES = re.compile(SEVERITY.pattern.encode("utf-8"), re.MULTILINE)
+_SEVERE_SCAN_OVERLAP = 256
+_SEVERE_HINTS = (
+    b"err", b"fail", b"exception", b"traceback", b"assert", b"panic", b"fatal", b"critical", b"severe",
+    b"denied", b"refused", b"timed out", b"timeout", b"abort", b"segmentation fault", b"oomkilled",
+    b"out of memory", b"unreachable", b"corrupt", b"deadlock", b"\xe2\x9c\x96", b"\xe2\x9c\x97",
+    b"\xe2\x9c\x98", b"\ne", b"\n>", *(f"ts{i}".encode() for i in range(10)),
+)
+_SEVERE_HINT_GROUPS = tuple(
+    (first, tuple(h for h in _SEVERE_HINTS if h[0] == first))
+    for first in dict.fromkeys(h[0] for h in _SEVERE_HINTS)
+)
 ACTIVE: set = set()  # running Popen objects; the task watchdog kills their groups on budget/cancel
 _ACTIVE_JOBS: dict = {}
 
@@ -160,22 +182,57 @@ def execute(command: str, cwd: Path, timeout: float, log_dir: Path, env: Optiona
 
 def _redact_file(p: Path):
     try:
-        data = p.read_bytes()
+        src = p.open("rb")
     except OSError:
         return
-    text = data.decode("utf-8", "replace")
-    red = redact_text(text)
-    if red != text:
-        p.write_text(red, encoding="utf-8")
+    try:
+        fd, name = tempfile.mkstemp(prefix=f".{p.name}.", dir=p.parent)
+    except OSError:
+        src.close()
+        raise
+    tmp = Path(name)
+    try:
+        with src, os.fdopen(fd, "wb") as dst:
+            changed = redact_stream(src, dst)
+        if changed:
+            os.chmod(tmp, stat.S_IMODE(p.stat().st_mode))
+            os.replace(tmp, p)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _text_lines(text: str) -> int:
+    return text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+
+
+def _path_sample(p: Path, max_chars: int, head_first: bool) -> tuple[str, int, bool]:
+    size = p.stat().st_size
+    if size <= RUN_FILTER_MAX_BYTES:
+        text = p.read_bytes().decode("utf-8", "replace")
+        return text, _text_lines(text), False
+    byte_limit = max(1, max_chars) * 4 + 4
+    with p.open("rb") as f:
+        if head_first:
+            data = f.read(byte_limit)
+        else:
+            f.seek(max(0, size - byte_limit))
+            data = f.read(byte_limit)
+    limited = len(data) < size
+    if not head_first and limited:
+        while data and data[0] & 0xC0 == 0x80:
+            data = data[1:]
+    return data.decode("utf-8", "replace"), _lines(p), limited
 
 
 def tail(p: Path, max_chars: int) -> tuple[str, bool, int]:
     """Last max_chars of a log (aligned to a line). Returns (text, cut, total_lines)."""
-    text = p.read_bytes().decode("utf-8", "replace")
-    total = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
-    if len(text) <= max_chars:
+    text, total, limited = _path_sample(p, max_chars, False)
+    if not limited and len(text) <= max_chars:
         return text, False, total
-    t = text[-max_chars:]
+    t = text[-max_chars:] if max_chars > 0 else ""
     nl = t.find("\n")
     if 0 <= nl < len(t) // 3:
         t = t[nl + 1:]
@@ -186,23 +243,37 @@ def fit_tails(err_p, out_p, room: int, head_first: bool = False) -> tuple[str, s
     """Split room between stderr (priority) and stdout. Sizes are measured as JSON-escaped chars.
     err_p / out_p: log paths or already-filtered text."""
     room = max(0, room)
-    err_raw = err_p if isinstance(err_p, str) else err_p.read_bytes().decode("utf-8", "replace")
-    out_raw = out_p if isinstance(out_p, str) else out_p.read_bytes().decode("utf-8", "replace")
+    if isinstance(err_p, str):
+        err_raw, err_total, err_limited = err_p, None, False
+    else:
+        err_raw, err_total, err_limited = _path_sample(err_p, room, head_first)
+    if isinstance(out_p, str):
+        out_raw, out_total, out_limited = out_p, None, False
+    else:
+        out_raw, out_total, out_limited = _path_sample(out_p, room, head_first)
+
     def jlen(s):
         return len(dumps(s))
+
     e_need, o_need = jlen(err_raw), jlen(out_raw)
-    e_room = max(0, min(e_need, max(room // 2, room - o_need)))
+    if err_limited:
+        e_need = max(e_need, room + 1)
+    if out_limited:
+        o_need = max(o_need, room + 1)
+    e_room = min(e_need, max(room // 2, room - o_need))
     o_room = max(0, room - min(e_need, e_room))
-    def cut(raw, r, p):
+
+    def cut(raw, r, total, limited):
         r = max(0, r)
         if not raw:
             return "", False, 0
-        total = raw.count("\n") + (0 if raw.endswith("\n") else 1)
+        if total is None:
+            total = _text_lines(raw)
+
         if jlen(raw) <= r:
-            return raw, False, total
-        # shrink by escaped length
+            return raw, limited, total
         lo = max(0, r - 10)
-        if head_first:  # C-08 filters whose most useful part is the start (diffs: file summary first)
+        if head_first:
             t = raw[:lo] if lo else ""
             while t and jlen(t) + 3 > r:
                 t = t[: len(t) - len(t) // 8 - 1]
@@ -211,8 +282,9 @@ def fit_tails(err_p, out_p, room: int, head_first: bool = False) -> tuple[str, s
         while t and jlen(t) + 3 > r:
             t = t[len(t) // 8 + 1:]
         return ("…" + t) if t else "", True, total
-    e, e_cut, e_total = cut(err_raw, e_room, err_p)
-    o, o_cut, o_total = cut(out_raw, o_room, out_p)
+
+    e, e_cut, e_total = cut(err_raw, e_room, err_total, err_limited)
+    o, o_cut, o_total = cut(out_raw, o_room, out_total, out_limited)
     return e, o, e_cut, o_cut, e_total, o_total
 
 
@@ -247,16 +319,18 @@ def cmd_run(ctx: Ctx, a) -> Result:
     room = room_for(ctx, data, reserve=len(ctx.next_cmd("read", f"{so}:1-999999")) + 60)
     e, o, e_cut, o_cut, e_total, o_total = fit_tails(err_txt, out_txt, room, head_first=bool(filt and filt.pop("_head", False)))
     data["stderr_tail"], data["stdout_tail"] = e, o
-    if filt:
-        e_total, o_total = _lines(r["stderr_log"]), _lines(r["stdout_log"])
+    if e_cut:
+        e_total = _lines(r["stderr_log"])
+    if o_cut:
+        o_total = _lines(r["stdout_log"])
     truncated = e_cut or o_cut
     log = None
     total = 0
     if e_cut and e_total > 0:
-        log, total = se, e_total
+        log, total = r["stderr_log"], e_total
     elif o_cut and o_total > 0:
-        log, total = so, o_total
-    nxt = ctx.next_cmd("read", f"{log}:1-{total}") if log else None
+        log, total = r["stdout_log"], o_total
+    nxt = read_next(ctx, log, total) if log else None
 
     def fits(payload, is_truncated, next_cmd):
         env = envelope(True, payload, None, is_truncated, next_cmd)
@@ -268,7 +342,7 @@ def cmd_run(ctx: Ctx, a) -> Result:
     essential = {key: compact[key] for key in ("exit_code", "timed_out")}
     candidates = [nxt] if nxt else []
     if log:
-        candidates.append(ctx.next_cmd("read", log))
+        candidates.append(ctx.next_cmd("read", ctx.rel(log)))
     candidates.append(ctx.with_args({"--budget": ctx.budget * 2}))
     for payload in (compact, essential):
         for candidate in candidates:
@@ -278,8 +352,20 @@ def cmd_run(ctx: Ctx, a) -> Result:
 
 
 def _lines(p: Path) -> int:
-    t = p.read_bytes().decode("utf-8", "replace")
-    return t.count("\n") + (0 if t.endswith("\n") or not t else 1)
+    count, last = 0, b""
+    with p.open("rb") as f:
+        while chunk := f.read(_IO_CHUNK_BYTES):
+            count += chunk.count(b"\n")
+            last = chunk[-1:]
+    return count + (1 if last and last != b"\n" else 0)
+
+
+def read_next(ctx: Ctx, p: Path, total: int) -> str:
+    rel = ctx.rel(p)
+    if p.stat().st_size > RUN_FILTER_MAX_BYTES:
+        start = max(1, total - RUN_READ_TAIL_LINES + 1)
+        return ctx.next_cmd("read", f"{rel}:{start}-{total}")
+    return ctx.next_cmd("read", f"{rel}:1-{total}")
 
 
 def compression_on(config: dict, part: str) -> bool:
@@ -287,8 +373,155 @@ def compression_on(config: dict, part: str) -> bool:
     return bool(c.get("enabled", True)) and bool(c.get(part, True))
 
 
+def _severe_excerpt(p: Path, offset: int) -> tuple[str, int, int]:
+    with p.open("rb") as f:
+        start, pos = 0, offset
+        while pos:
+            size = min(_IO_CHUNK_BYTES, pos)
+            f.seek(pos - size)
+            block = f.read(size)
+            nl = block.rfind(b"\n")
+            if nl >= 0:
+                start = pos - size + nl + 1
+                break
+            pos -= size
+        pos, end = offset, p.stat().st_size
+        while pos < end:
+            f.seek(pos)
+            block = f.read(_IO_CHUNK_BYTES)
+            nl = block.find(b"\n")
+            if nl >= 0:
+                end = pos + nl
+                break
+            pos += len(block)
+        max_bytes = RUN_FILTER_MAX_SEVERE_CHARS * 4 + 4
+        excerpt_start = start
+        if offset - start > max_bytes // 2:
+            excerpt_start = max(start, offset - 1024)
+        f.seek(excerpt_start)
+        raw = f.read(min(end - excerpt_start, max_bytes))
+    text = raw.decode("utf-8", "replace").rstrip("\r")
+    if excerpt_start > start:
+        text = "…" + text
+    if excerpt_start + len(raw) < end:
+        text += "…"
+    if len(text) > RUN_FILTER_MAX_SEVERE_CHARS:
+        text = text[:RUN_FILTER_MAX_SEVERE_CHARS - 1] + "…"
+    return text, start, end
+
+
+def _severe_candidates(data: bytes, base: int):
+    if not data.isascii():
+        pos = 0
+        for line in data.split(b"\n"):
+            if is_severe(line.decode("utf-8", "replace")):
+                yield base + pos
+            pos += len(line) + 1
+        return
+    lowered = data.lower()
+    if not any(first in lowered and any(h in lowered for h in hints)
+               for first, hints in _SEVERE_HINT_GROUPS):
+        return
+    for match in _SEVERE_BYTES.finditer(data):
+        yield base + match.start()
+
+
+def _bounded_view(p: Path, keep_severe: bool = True) -> tuple[str, int]:
+    size = p.stat().st_size
+    head, tail = bytearray(), bytearray()
+    tail_limit = min(RUN_FILTER_TAIL_BYTES, max(0, size - RUN_FILTER_HEAD_BYTES))
+    tail_start = size - tail_limit
+    total, offset, last = 0, 0, b""
+    severe, skip_until, overlap = [], 0, b""
+    with p.open("rb") as f:
+        while chunk := f.read(_IO_CHUNK_BYTES):
+            start = offset
+            offset += len(chunk)
+            total += chunk.count(b"\n")
+            last = chunk[-1:]
+            if len(head) < RUN_FILTER_HEAD_BYTES:
+                head.extend(chunk[:RUN_FILTER_HEAD_BYTES - len(head)])
+            tail.extend(chunk)
+            if len(tail) > tail_limit:
+                del tail[:len(tail) - tail_limit]
+            if keep_severe and len(severe) < RUN_FILTER_MAX_SEVERE_LINES:
+                data = overlap + chunk
+                base = start - len(overlap)
+                for at in _severe_candidates(data, base):
+                    if at < skip_until or at < RUN_FILTER_HEAD_BYTES or at >= tail_start:
+                        continue
+                    text, _, line_end = _severe_excerpt(p, at)
+                    skip_until = line_end
+                    if is_severe(text):
+                        severe.append(text)
+                        if len(severe) == RUN_FILTER_MAX_SEVERE_LINES:
+                            break
+                overlap = data[-_SEVERE_SCAN_OVERLAP:]
+    total += 1 if last and last != b"\n" else 0
+    head_raw, tail_raw = bytes(head), bytes(tail)
+    base_lines = sum(
+        data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        for data in (head_raw, tail_raw)
+    )
+    omitted = max(0, total - base_lines - len(severe))
+    marker = f"… [{omitted} lines omitted; {len(severe)} severe lines kept] …"
+    parts = []
+
+    def add(text):
+        if not text:
+            return
+        if parts and not parts[-1].endswith("\n"):
+            parts[-1] += "\n"
+        parts.append(text)
+
+    add(head_raw.decode("utf-8", "replace"))
+    if severe:
+        add(tail_raw.decode("utf-8", "replace"))
+    add(marker)
+    if severe:
+        for text in severe:
+            add(text)
+    else:
+        add(tail_raw.decode("utf-8", "replace"))
+    return "".join(parts), total
+
+
 def filter_streams(command: str, err_p: Path, out_p: Path, enabled: bool = True):
     """C-08: apply the command-aware filter to stderr and stdout. Returns (err, out, info|None)."""
+    err_big = err_p.stat().st_size > RUN_FILTER_MAX_BYTES
+    out_big = out_p.stat().st_size > RUN_FILTER_MAX_BYTES
+    if err_big or out_big:
+        if err_big:
+            err, e_total = _bounded_view(err_p, keep_severe=enabled)
+        else:
+            err = err_p.read_bytes().decode("utf-8", "replace")
+            e_total = _text_lines(err)
+        if out_big:
+            out, o_total = _bounded_view(out_p, keep_severe=enabled)
+        else:
+            out = out_p.read_bytes().decode("utf-8", "replace")
+            o_total = _text_lines(out)
+        if not enabled:
+            return err, out, None
+        from .compress import compress, select_filter
+
+        sample = "\n".join(
+            text[:RUN_FILTER_HEAD_BYTES] + "\n" + text[-RUN_FILTER_HEAD_BYTES:]
+            for text in (out, err) if text
+        )
+        f = select_filter(command, sample)
+        e2, ei = compress(command, err, filt=f)
+        o2, oi = compress(command, out, filt=f)
+        if not (ei["applied"] or oi["applied"]):
+            return err, out, None
+        shown = ei["lines"] + oi["lines"]
+        run_id = err_p.name.replace(".stderr.log", "")
+        info = {"filter": f["id"], "lines": f"{shown}/{e_total + o_total}",
+                "raw": f"agentkit logs {run_id} --raw"}
+        if f.get("fit") == "head":
+            info["_head"] = True
+        return e2, o2, info
+
     err = err_p.read_bytes().decode("utf-8", "replace")
     out = out_p.read_bytes().decode("utf-8", "replace")
     if not enabled:
