@@ -290,6 +290,23 @@ class Ctx:
         return "agentkit " + shlex.join(argv)
 
 
+def require_config(cfg: dict) -> None:
+    from .config import config_error
+
+    error = config_error(cfg)
+    if not error:
+        return
+    detail = " ".join(error.split())
+    if len(detail) > 400:
+        detail = detail[:397] + "..."
+    raise AKError(
+        what=f"config unreadable: {detail}",
+        why="refusing to run with default (permissive) policy because project or user configuration could not be parsed",
+        next="agentkit doctor",
+        code="AK-CONFIG",
+    )
+
+
 def make_ctx(root: Optional[str], budget: Optional[int], human: bool, argv: list,
              cwd: Optional[str | os.PathLike] = None) -> Ctx:
     cwd = Path(cwd).expanduser().resolve() if cwd is not None else Path(os.getcwd()).resolve()

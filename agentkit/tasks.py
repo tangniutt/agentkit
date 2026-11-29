@@ -43,9 +43,9 @@ from types import SimpleNamespace
 from typing import Optional
 
 from . import verify as V
-from .config import load_config, model_configured, saved_credentials_allowed
-from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, room_for
-from .events import EventLog
+from .config import config_error, load_config, model_configured, saved_credentials_allowed
+from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, require_config, room_for
+from .events import ERRORS, EventLog
 from .protocol import SandboxStatus
 from .redact import redact, register_secret
 
@@ -230,15 +230,32 @@ def recover(root: Path) -> list:
                     except (ProcessLookupError, PermissionError):
                         pass
                 sandbox_failed = t.get("sandbox") == "bwrap"
-                code = "AK-SANDBOX-UNAVAILABLE" if sandbox_failed else "AK-TASK-INTERRUPTED"
-                reason = ("sandbox worker exited before startup" if sandbox_failed else
-                          "worker process exited before startup")
+                detail = ""
+                startup_error = None
                 try:
                     detail = (tpath(root, t["id"]) / "worker.log").read_text(encoding="utf-8", errors="replace").strip()
-                    if detail:
-                        reason += ": " + redact(detail[-240:])
+                    for line in reversed(detail.splitlines()):
+                        try:
+                            record = json.loads(line)
+                        except ValueError:
+                            continue
+                        error = record.get("error") if isinstance(record, dict) else None
+                        code = str(error.get("code") or "") if isinstance(error, dict) else ""
+                        if (isinstance(record, dict) and record.get("ok") is False and isinstance(error, dict)
+                                and code in ERRORS):
+                            startup_error = error
+                            break
                 except OSError:
                     pass
+                if startup_error:
+                    code = startup_error["code"]
+                    reason = "worker process exited before startup: " + redact(str(startup_error.get("what") or code))[:300]
+                else:
+                    code = "AK-SANDBOX-UNAVAILABLE" if sandbox_failed else "AK-TASK-INTERRUPTED"
+                    reason = ("sandbox worker exited before startup" if sandbox_failed else
+                              "worker process exited before startup")
+                    if detail:
+                        reason += ": " + redact(detail[-240:])
                 t.update(status="failed", reason=reason[:400], ended=time.time(), error_code=code,
                          component="sandbox" if sandbox_failed else "worker")
                 EventLog(root, t["id"], "task").emit("startup_failed", step=t.get("rounds"), error_code=code,
@@ -277,6 +294,7 @@ def _stop_proxy(proc) -> None:
 
 def schedule(root: Path) -> None:
     cfg = load_config(root)
+    require_config(cfg)
     with locked(root):
         recover(root)
         ts = all_tasks(root)
@@ -1068,6 +1086,15 @@ def run_task(root: Path, tid: str) -> None:
     from .worker import StopWorker, Worker
 
     cfg = load_config(root)
+    try:
+        require_config(cfg)
+    except AKError as e:
+        update(root, tid, status="failed", reason=e.what, ended=time.time(), error_code=e.code,
+               component="task")
+        EventLog(root, tid, "task").emit("startup_failed", step=0, component="task", error_code=e.code,
+                                        why=e.what[:300])
+        _close_task_credential(root, load(root, tid), "startup_failed")
+        return
     wcfg = dict(cfg.get("worker") or {})
     wcfg["compress"] = dict(cfg.get("compress") or {})  # C-08
     wcfg["codeintel"] = dict(cfg.get("codeintel") or {})
@@ -1515,6 +1542,7 @@ def verify_task(root: Path, tid: str) -> dict:
     and re-run the checks there. The worker's own claim is never consulted."""
     t = load(root, tid)
     cfg = load_config(root)
+    require_config(cfg)
     from . import images as I
 
     wt = root / t["worktree"]
@@ -1732,22 +1760,27 @@ def compact_report(rep: dict) -> tuple:
 
 def report_view(ctx: Ctx, tid: str) -> tuple:
     root = ctx.root
+    config_bad = bool(config_error(load_config(root)))
     t = load(root, tid)
     rp = tpath(root, tid) / "report.json"
     if not rp.exists():
         if t["status"] not in TERMINAL:
             return {"task": tid, "status": t["status"], "verdict": None, "hint": "not finished yet",
                     "_next": ctx.next_cmd("task", "wait", tid, "--timeout", "600")}, False
+        if config_bad:
+            return {"task": tid, "status": t["status"], "verdict": None,
+                    "hint": "report unavailable until configuration is fixed: agentkit doctor"}, False
         verify_task(root, tid)  # interrupted / killed runs: verify lazily
         t = load(root, tid)
         if not t.get("verdict"):
             update(root, tid, verdict=json.loads(rp.read_text())["verdict"])
     rep = json.loads(rp.read_text())
     t = load(root, tid)
-    try:
-        learn(root, t)
-    except Exception:
-        pass
+    if not config_bad:
+        try:
+            learn(root, t)
+        except Exception:
+            pass
     rep["status"] = t["status"]
     out, trunc = compact_report(rep)
     nxt = ctx.next_cmd("read", ctx.rel(rp)) if trunc else (
@@ -1845,6 +1878,7 @@ def _ids(root: Path, ids: list) -> list:
 def cmd_task(ctx: Ctx, a) -> Result:
     root = ctx.root
     sub = a.task_cmd
+    config_bad = bool(config_error(ctx.config))
     if sub == "create":
         out = create(ctx, a)
         nxt = ctx.next_cmd("task", "report" if out.get("status") in TERMINAL else "wait", out["id"],
@@ -1854,7 +1888,8 @@ def cmd_task(ctx: Ctx, a) -> Result:
         if sub == "status" and not a.ids:
             return Result({"tasks": [], "hint": "no tasks yet: agentkit task create GOAL --check CMD"})
     if sub == "status":
-        schedule(root)
+        if not config_bad:
+            schedule(root)
         if a.ids:
             ts = [compact_status(root, load(root, i)) for i in a.ids]
             return Result(ts[0] if len(ts) == 1 else {"tasks": ts}, budget_chars=STATUS_CHARS * max(1, len(ts)) if len(ts) > 1 else STATUS_CHARS)
@@ -1866,13 +1901,14 @@ def cmd_task(ctx: Ctx, a) -> Result:
         _ids(root, a.ids)
         deadline = time.monotonic() + float(a.timeout)
         while True:
-            schedule(root)
+            if not config_bad:
+                schedule(root)
             ts = [load(root, i) for i in a.ids]
             if all(t["status"] in TERMINAL for t in ts) or time.monotonic() >= deadline:
                 break
             time.sleep(0.3)
         done = all(t["status"] in TERMINAL for t in ts)
-        if done:
+        if done and not config_bad:
             for task in ts:
                 try:
                     learn(root, task)
@@ -1889,10 +1925,11 @@ def cmd_task(ctx: Ctx, a) -> Result:
     if sub == "report":
         if not a.ids:
             raise AKError("report needs a task id", "", "agentkit task report ID")
-        schedule(root)
+        if not config_bad:
+            schedule(root)
         out, trunc = report_view(ctx, a.ids[0])
         nxt = out.pop("_next", None)
-        if getattr(a, "details", False):
+        if getattr(a, "details", False) and ((tpath(root, a.ids[0]) / "report.json").exists() or not config_bad):
             full = json.loads((tpath(root, a.ids[0]) / "report.json").read_text(encoding="utf-8"))
             return Result(full, False, None, budget_chars=REPORT_CHARS * 4)
         return Result(out, trunc, nxt, budget_chars=REPORT_CHARS)
