@@ -200,6 +200,39 @@ def cmd_debug_bundle(ctx: Ctx, a) -> Result:
 
 AI_LABEL = "ai-feedback"
 FILED_VIA = "agentkit feedback (AI agent)"
+TEMPLATE_LABELS = {
+    "bug_report.yml": {
+        "version": "AgentKit version",
+        "command": "Command",
+        "error_code": "Error code",
+        "run_id": "Run id / task id",
+        "repro": "Minimal reproduction",
+        "expected": "Expected",
+        "actual": "Actual",
+        "logs": "Event log (redacted)",
+        "environment": "Environment",
+        "filed_via": "Filed via",
+    },
+    "improvement.yml": {
+        "observed": "Observed",
+        "evidence": "Evidence (redacted)",
+        "proposal": "Proposal",
+        "gain": "Expected gain",
+        "cost_risk": "Cost / risk",
+        "prior_art": "Prior art / references",
+        "license": "License of borrowed code",
+        "verify": "How to verify",
+        "version": "AgentKit version",
+        "filed_via": "Filed via",
+    },
+    "feature_request.yml": {
+        "problem": "Problem",
+        "proposal": "Proposal",
+        "alternatives": "Alternatives considered",
+        "version": "AgentKit version",
+        "filed_via": "Filed via",
+    },
+}
 
 
 def _issue_url(template: str, title: str, fields: dict) -> str:
@@ -259,7 +292,7 @@ def cmd_feedback(ctx: Ctx, a) -> Result:
 
 def _draft(ctx: Ctx, template: str, title: str, fields: dict, kw_src: list, extra: Optional[dict] = None,
            by_code: bool = False) -> Result:
-    body = "\n\n".join(f"### {k}\n{val}" for k, val in fields.items() if val and k != "filed_via") + \
+    body = "\n\n".join(f"### {TEMPLATE_LABELS[template][k]}\n\n{val}" for k, val in fields.items() if val) + \
         "\n\n- [x] Filed by an AI agent on behalf of a user (the user approved filing)"
     url = _issue_url(template, title, dict(fields))
     kws = keywords(*kw_src)
@@ -402,6 +435,8 @@ def evidence(ctx: Ctx, ids: list) -> list:
                 if t.get(k):
                     parts.append(f"{k}={t[k]}")
             parts.append(f"rounds={t.get('rounds', 0)} tokens={t.get('tokens', 0)}")
+            if t.get("error_code"):
+                parts.append(f"code={t['error_code']}")
             if t.get("compactions"):
                 parts.append(f"compactions={t['compactions']}")
             if t.get("repairs"):
