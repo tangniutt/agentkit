@@ -599,9 +599,17 @@ def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
                        + (["--root", root] if root else []), cwd=cwd)
         ctx.run_id = run_id
         root_for_log = ctx.root
+        from .config import config_problems
+
         error = config_error(ctx.config)
-        if error and not _config_command_is_read_only(a):
-            require_config(ctx.config)
+        problems = config_problems(ctx.config)
+        if not _config_command_is_read_only(a):
+            if error:
+                require_config(ctx.config)
+            if problems:
+                raise AKError(what=problems[0],
+                              why=f"invalid value(s) in .agentkit/config.toml: {'; '.join(problems)}",
+                              next="agentkit doctor", code="AK-CONFIG")
         if a.cmd == "checkpoint" and not a.cp_cmd:
             a.cp_cmd, a.offset = "list", 0
         if a.cmd == "memory" and not a.mem_cmd:
@@ -616,7 +624,7 @@ def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
         env = envelope(True, res.data, None, res.truncated, res.next)
         if a.cmd not in ("logs", "_task-run", "feedback", "debug-bundle", "uninstall") and (ctx.root / ".agentkit").is_dir():
             EventLog(ctx.root, run_id).emit("command", step=a.cmd, duration=_time.monotonic() - t0)
-            if a.cmd != "_task-run":
+            if a.cmd != "_task-run" and not problems:
                 from .lifecycle import prune_logs
 
                 prune_logs(ctx.root, ctx.config)  # C-03 / baseline 5.3: logs kept [logs] retain_days (7)

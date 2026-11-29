@@ -42,12 +42,14 @@ def policy_capabilities() -> dict:
 
 
 def mode(cfg: dict) -> str:
-    value = str(((cfg or {}).get("sandbox") or {}).get("mode", "auto")).lower()
+    table = (cfg or {}).get("sandbox")
+    value = str(table.get("mode", "auto") if isinstance(table, dict) else "auto").lower()
     return value if value in ("auto", "required", "policy", "off") else "auto"
 
 
 def network_enabled(cfg: dict) -> bool:
-    value = ((cfg or {}).get("sandbox") or {}).get("network", True)
+    table = (cfg or {}).get("sandbox")
+    value = table.get("network", True) if isinstance(table, dict) else True
     if isinstance(value, bool):
         return value
     if isinstance(value, list):
@@ -58,7 +60,8 @@ def network_enabled(cfg: dict) -> bool:
 
 
 def network_domains(cfg: dict) -> Optional[list[str]]:
-    value = ((cfg or {}).get("sandbox") or {}).get("network", True)
+    table = (cfg or {}).get("sandbox")
+    value = table.get("network", True) if isinstance(table, dict) else True
     if not isinstance(value, list):
         network_enabled(cfg)
         return None

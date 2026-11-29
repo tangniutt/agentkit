@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -105,6 +106,79 @@ style = "auto"         # worker terse-style note: auto (big repo -> in the promp
 style_min_files = 40   # auto: tracked files that count as a big repo
 style_after_chars = 4000  # auto: transcript size (beyond system + task) that triggers the appended note
 """
+
+
+_RULES = {
+    "output": {"budget": ("positive_int", "a positive integer")},
+    "run": {"timeout": ("positive_number", "a positive number"),
+            "allow": ("regex_list", "a list of strings"),
+            "deny": ("regex_list", "a list of strings")},
+    "logs": {"retain_days": ("nonnegative_number", "a number >= 0")},
+    "tasks": {"concurrency": ("positive_int", "an integer >= 1"),
+              "max_handoffs": ("nonnegative_int", "an integer >= 0"),
+              "min_free_mb": ("nonnegative_int", "an integer >= 0")},
+    "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
+                "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
+    "compress": {"enabled": ("bool", "a boolean"),
+                 "run_filters": ("bool", "a boolean"),
+                 "dedup": ("bool", "a boolean"),
+                 "aging": ("bool", "a boolean"),
+                 "style": ("style", "one of auto|terse|normal"),
+                 "age_min_chars": ("nonnegative_int", "an integer >= 0"),
+                 "style_min_files": ("nonnegative_int", "an integer >= 0"),
+                 "style_after_chars": ("nonnegative_int", "an integer >= 0")},
+}
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _valid(kind: str, value) -> bool:
+    if kind in ("positive_int", "nonnegative_int"):
+        return _is_int(value) and (value > 0 if kind == "positive_int" else value >= 0)
+    if kind in ("positive_number", "nonnegative_number"):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and (value > 0 if kind == "positive_number" else value >= 0))
+    if kind == "bool":
+        return isinstance(value, bool)
+    if kind == "sandbox_mode":
+        return isinstance(value, str) and value.lower() in ("auto", "required", "policy", "off")
+    if kind == "network":
+        return (isinstance(value, bool)
+                or (isinstance(value, str) and value.lower() in ("true", "false"))
+                or (isinstance(value, list) and all(isinstance(item, str) for item in value)))
+    if kind == "style":
+        return isinstance(value, str) and value in ("auto", "terse", "normal")
+    return False
+
+
+def config_problems(cfg: dict) -> list[str]:
+    problems = []
+    for table, rules in _RULES.items():
+        if table not in cfg:
+            continue
+        values = cfg[table]
+        if not isinstance(values, dict):
+            problems.append(f"[{table}] must be a table, got {values!r}")
+            continue
+        for key, (kind, expected) in rules.items():
+            if key not in values:
+                continue
+            value = values[key]
+            if kind == "regex_list":
+                if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                    problems.append(f"[{table}] {key} must be a list of strings, got {value!r}")
+                    continue
+                for index, pattern in enumerate(value):
+                    try:
+                        re.compile(pattern)
+                    except re.error as e:
+                        problems.append(f"[{table}] {key}[{index}] must be a valid regex, got {pattern!r} ({e})")
+                continue
+            if not _valid(kind, value):
+                problems.append(f"[{table}] {key} must be {expected}, got {value!r}")
+    return problems
 
 
 def _read(p: Path) -> dict:

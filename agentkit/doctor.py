@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from . import __version__
-from .config import model_configured, saved_credentials_allowed, user_config_path
+from .config import config_problems, model_configured, saved_credentials_allowed, user_config_path
 from .core import Ctx, Result
 
 
@@ -145,13 +145,16 @@ def cmd_doctor(ctx: Ctx, a) -> Result:
         elif key_ok:
             val += "; connectivity: run `agentkit doctor --online` or `agentkit model test`"
         checks.append(_check(f"model:{m.name}", key_ok, val, fix))
+    problems = config_problems(ctx.config)
+    checks.append(_check("config_values", not problems, "valid" if not problems else "; ".join(problems),
+                         "edit .agentkit/config.toml"))
     if ctx.config.get("_error"):
         checks.append(_check("config_parse", False, ctx.config["_error"][:160], "fix the TOML syntax in .agentkit/config.toml"))
     external = bool(codex_config(ctx.config) or opencode_config(ctx.config) or qoder_config(ctx.config)
                     or cursor_config(ctx.config))
     dispatch = (bool(model) or external) and os.name == "posix"
     by_name = {check["name"]: check for check in checks}
-    direct_required = {"python>=3.10", "write_permission", "disk_space", "config_parse"}
+    direct_required = {"python>=3.10", "write_permission", "disk_space", "config_parse", "config_values"}
     direct_ready = all(check["ok"] for check in checks if check["name"] in direct_required)
     worker_ready = any(by_name.get(f"model:{name}", {}).get("ok", False) for name in all_models(ctx.config))
     for backend, table in (("codex", codex_config(ctx.config)), ("opencode", opencode_config(ctx.config)),
