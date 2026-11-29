@@ -126,18 +126,33 @@ def load_user_config() -> dict:
     return _read(user_config_path())
 
 
+def config_error(cfg: dict) -> str | None:
+    error = cfg.get("_error")
+    return str(error) if error else None
+
+
 def load_config(root: Path) -> dict:
     cfg = _read(root / ".agentkit" / "config.toml")
+    project_error = config_error(cfg)
+    errors = [project_error] if project_error else []
     snapshot = os.environ.get("AGENTKIT_USER_CONFIG_SNAPSHOT")
-    if snapshot:
+    if snapshot is not None:
         try:
             user = json.loads(snapshot)
-        except ValueError:
+        except (ValueError, RecursionError) as e:
             user = {}
+            errors.append(f"AGENTKIT_USER_CONFIG_SNAPSHOT: {e}")
+        else:
+            if not isinstance(user, dict):
+                user = {}
+                errors.append("AGENTKIT_USER_CONFIG_SNAPSHOT: expected a JSON object")
     else:
         user = load_user_config()
-    if not isinstance(user, dict):
-        user = {}
+    user_error = config_error(user)
+    if user_error:
+        errors.append(user_error)
+    if errors:
+        cfg["_error"] = "; ".join(errors)
     project_models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
     for k in ("model", "models"):
         if k in user and k not in cfg:

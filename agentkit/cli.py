@@ -14,7 +14,8 @@ import sys
 import traceback
 
 from . import __version__
-from .core import AKError, Result, dumps, envelope, finalize, make_ctx
+from .config import config_error
+from .core import AKError, Result, dumps, envelope, finalize, make_ctx, require_config
 
 GLOBAL_VALUED = {"--budget", "--root"}
 GLOBAL_FLAGS = {"--human", "--json"}
@@ -545,6 +546,27 @@ def _normalize_search_args(argv: list) -> list:
     return ["search", *options, *positionals]
 
 
+_READ_ONLY_COMMANDS = {
+    "read", "search", "ls", "glob", "repo_map", "repo-map", "map",
+    "logs", "manual", "feedback", "debug-bundle", "mcp",
+}
+
+
+def _config_command_is_read_only(args) -> bool:
+    # Fail closed: unclassified commands stay blocked until reviewed as read-only.
+    if args.cmd in _READ_ONLY_COMMANDS:
+        return True
+    if args.cmd == "doctor":
+        return not args.online
+    if args.cmd == "checkpoint":
+        return (args.cp_cmd or "list") == "list"
+    if args.cmd == "memory":
+        return (args.mem_cmd or "brief") == "brief"
+    if args.cmd == "task":
+        return (args.task_cmd or "status") in {"status", "report", "wait"}
+    return False
+
+
 def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
     import time as _time
 
@@ -577,6 +599,9 @@ def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
                        + (["--root", root] if root else []), cwd=cwd)
         ctx.run_id = run_id
         root_for_log = ctx.root
+        error = config_error(ctx.config)
+        if error and not _config_command_is_read_only(a):
+            require_config(ctx.config)
         if a.cmd == "checkpoint" and not a.cp_cmd:
             a.cp_cmd, a.offset = "list", 0
         if a.cmd == "memory" and not a.mem_cmd:
