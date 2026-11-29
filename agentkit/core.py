@@ -319,8 +319,13 @@ def make_ctx(root: Optional[str], budget: Optional[int], human: bool, argv: list
     from .config import load_config
 
     cfg = load_config(r)
-    b = budget if budget is not None else int(cfg.get("output", {}).get("budget", DEFAULT_BUDGET))
-    ctx.budget = max(50, b)
+    output = cfg.get("output")
+    configured_budget = output.get("budget", DEFAULT_BUDGET) if isinstance(output, dict) else DEFAULT_BUDGET
+    if budget is None:
+        budget = (configured_budget if isinstance(configured_budget, int)
+                  and not isinstance(configured_budget, bool) and configured_budget > 0
+                  else DEFAULT_BUDGET)
+    ctx.budget = max(50, budget)
     ctx.config = cfg
     return ctx
 
