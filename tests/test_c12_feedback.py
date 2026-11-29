@@ -123,6 +123,14 @@ def _task(root, tid, events=(), **t):
         ev.emit("tool", component=comp, error_code=code)
 
 
+def test_task_evidence_includes_task_error_code(ak, repo):
+    _task(repo, "tabc123", [("worker", None)], status="failed", verdict="fail", rounds=0, tokens=0,
+          error_code="AK-SANDBOX-UNAVAILABLE")
+    d = ak("feedback", "--improve", "sandbox diagnostics", "--from", "tabc123")["data"]
+    assert _q(d["url"])["evidence"] == \
+        "tabc123 task failed verdict=fail rounds=0 tokens=0 code=AK-SANDBOX-UNAVAILABLE"
+
+
 @pytest.mark.parametrize("case,expect", [
     ({"error_code": "AK-WORKER-CRASH", "status": "failed"}, ("bug", "AK-WORKER-CRASH")),
     ({"events": [("cli", "AK-INTERNAL")]}, ("bug", "AK-INTERNAL")),
@@ -199,6 +207,13 @@ def test_verify_hint_only_for_suspicious_pass(ak, repo):
 # ---------------------------------------------------------------- forms + workflow
 
 
+@pytest.mark.parametrize("template", ["bug_report.yml", "improvement.yml", "feature_request.yml"])
+def test_template_labels_match_issue_forms(template):
+    labels = {b["id"]: b["attributes"]["label"] for b in _form(template)["body"]
+              if b.get("id") and b["type"] in ("input", "textarea")}
+    assert diag.TEMPLATE_LABELS[template] == labels
+
+
 def test_issue_forms_carry_ai_fields():
     imp = _form("improvement.yml")
     assert set(imp["labels"]) == {"ai-feedback", "needs-eval"}
@@ -270,6 +285,30 @@ def test_workflow_checks_drafts_end_to_end(ak, repo):
     human = _render("feature_request.yml", {"problem": "p", "proposal": "q"})
     assert ns["check"]("[idea] x", human, set()) == {"ai": False, "kind": "feature", "missing": [], "secrets": []}
     assert ns["check"]("[idea] x", human, {"ai-feedback"})["ai"] is True
+
+
+def test_workflow_checks_draft_bodies_end_to_end(ak, repo):
+    _, ns = _triage()
+    rid = _edit_errors(ak, repo, 1)
+    full = ak("feedback", "--improve", "idea", "--from", rid, "--observed", "o", "--gain", "g", "--cost", "c",
+              "--verify-by", "v")["data"]
+    assert ns["check"](full["title"], full["body"], set()) == \
+        {"ai": True, "kind": "improvement", "missing": [], "secrets": []}
+    assert "### Observed\n\no" in full["body"]
+    assert "### Filed via\n\nagentkit feedback (AI agent)" in full["body"]
+    assert full["body"].endswith("- [x] Filed by an AI agent on behalf of a user (the user approved filing)")
+
+    partial = ak("feedback", "--improve", "idea", "--from", rid)["data"]
+    res = ns["check"](partial["title"], partial["body"], set())
+    assert res["ai"] and res["kind"] == "improvement"
+    assert res["missing"] == ["Observed", "Expected gain", "Cost / risk", "How to verify"]
+
+    bug = ak("feedback", "--bug", rid)["data"]
+    res = ns["check"](bug["title"], bug["body"], set())
+    assert res["ai"] and res["kind"] == "bug" and res["missing"] == ["Minimal reproduction", "Expected"]
+    filled = bug["body"].replace("1. <minimal steps; no private code or secrets>\n2. ", "1. run the command\n2. observe the error")
+    filled = filled.replace("<what should have happened>", "the command should succeed")
+    assert ns["check"](bug["title"], filled, set())["missing"] == []
 
 
 @pytest.mark.parametrize("sample", [
