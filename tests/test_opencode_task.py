@@ -59,6 +59,7 @@ print(json.dumps({"type":"step_finish","timestamp":4,"sessionID":"ses_1","part":
 '''
 
 
+@pytest.mark.requires_bwrap
 def test_opencode_task_end_to_end_without_agentkit_model(ak, repo):
     _repo(repo, ak, SCRIPT)
     created = ak("task", "create", "fix add [OPENCODE]", "--check", CHECK, "--backend", "opencode")
@@ -75,6 +76,7 @@ def test_opencode_task_end_to_end_without_agentkit_model(ak, repo):
     assert ak("task", "report", tid)["data"]["cost"]["usd_known"] is True
 
 
+@pytest.mark.requires_bwrap
 def test_opencode_v2_task_end_to_end_with_free_model_contract(ak, repo):
     _repo(repo, ak, SCRIPT, version="v2")
     created = ak("task", "create", "fix add [OPENCODE-V2]", "--check", CHECK, "--backend", "opencode")
@@ -86,6 +88,7 @@ def test_opencode_v2_task_end_to_end_with_free_model_contract(ak, repo):
     assert task["tokens"] == 151 and task["backend_session"] == "ses_1"
 
 
+@pytest.mark.requires_bwrap
 def test_opencode_budget_resume_preserves_session_usage_and_diff(ak, repo):
     _repo(repo, ak, SCRIPT)
     created = ak("task", "create", "fix add [OPENCODE-BUDGET]", "--check", CHECK,
@@ -114,6 +117,7 @@ def test_opencode_unknown_cost_rejects_usd_budget(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-USAGE"
 
 
+@pytest.mark.requires_bwrap
 def test_opencode_declared_free_model_allows_usd_budget(ak, repo):
     _repo(repo, ak, SCRIPT, prices=False, cost_known=True)
     result = ak("task", "create", "fix add [OPENCODE-FREE]", "--check", CHECK,
@@ -128,6 +132,7 @@ def test_opencode_requires_sandbox_unless_explicit_test_override(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-TASK-STATE"
 
 
+@pytest.mark.requires_bwrap
 def test_builtin_task_hands_off_to_opencode_in_same_worktree(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[TO-OPENCODE]", [{"call": "read", "args": {"spec": "calc.py"},
@@ -152,6 +157,7 @@ def test_builtin_task_hands_off_to_opencode_in_same_worktree(ak, repo, fake):
     assert task["tokens"] >= prior_tokens + 151
 
 
+@pytest.mark.requires_bwrap
 def test_opencode_task_hands_off_to_codex(ak, repo):
     _repo(repo, ak, SCRIPT)
     tid = ak("task", "create", "fix add [OPENCODE-FAIL]", "--check", CHECK,
@@ -181,6 +187,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"output_to
 
 
 @pytest.mark.skipif(not sandbox.available(), reason="bubblewrap is unavailable")
+@pytest.mark.requires_bwrap
 def test_opencode_task_runs_inside_bubblewrap(ak, repo):
     _repo(repo, ak, SCRIPT, allow_unsandboxed=False)
     created = ak("task", "create", "fix add [OPENCODE-SANDBOX]", "--check", CHECK, "--backend", "opencode")

@@ -58,6 +58,7 @@ print(json.dumps({"type":"result","subtype":"success","uuid":"u4","session_id":"
 '''
 
 
+@pytest.mark.requires_bwrap
 def test_qoder_pat_is_redacted_from_event_log(ak, repo):
     secret = "qoder-pat-test-secret-123"
     script = '''import json, os, sys
@@ -83,6 +84,7 @@ def test_doctor_reports_dispatch_with_only_qoder_config(ak, repo):
     assert check["ok"] is True
 
 
+@pytest.mark.requires_bwrap
 def test_qoder_task_end_to_end_without_agentkit_model(ak, repo):
     _repo(repo, ak, SCRIPT)
     created = ak("task", "create", "fix add [QODER]", "--check", CHECK, "--backend", "qoder")
@@ -100,6 +102,7 @@ def test_qoder_task_end_to_end_without_agentkit_model(ak, repo):
     assert report["cost"]["credits"] == pytest.approx(1.5)
 
 
+@pytest.mark.requires_bwrap
 def test_qoder_budget_resume_preserves_session_usage_and_diff(ak, repo):
     _repo(repo, ak, SCRIPT)
     created = ak("task", "create", "fix add [QODER-BUDGET]", "--check", CHECK,
@@ -128,6 +131,7 @@ def test_qoder_unknown_cost_rejects_usd_budget(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-USAGE"
 
 
+@pytest.mark.requires_bwrap
 def test_qoder_declared_free_model_allows_usd_budget(ak, repo):
     _repo(repo, ak, SCRIPT, prices=False, cost_known=True)
     result = ak("task", "create", "fix add [QODER-FREE]", "--check", CHECK,
@@ -142,6 +146,7 @@ def test_qoder_requires_sandbox_unless_explicit_test_override(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-TASK-STATE"
 
 
+@pytest.mark.requires_bwrap
 def test_builtin_task_hands_off_to_qoder_in_same_worktree(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[TO-QODER]", [{"call": "read", "args": {"spec": "calc.py"},
@@ -169,6 +174,7 @@ def test_builtin_task_hands_off_to_qoder_in_same_worktree(ak, repo, fake):
     assert task["tokens"] >= prior_tokens + 120
 
 
+@pytest.mark.requires_bwrap
 def test_qoder_task_hands_off_to_opencode(ak, repo):
     _repo(repo, ak, SCRIPT)
     tid = ak("task", "create", "fix add [QODER-FAIL]", "--check", CHECK,
@@ -197,6 +203,7 @@ print(json.dumps({"type":"step_finish","timestamp":3,"sessionID":"ses_oc","part"
 
 
 @pytest.mark.skipif(not sandbox.available(), reason="bubblewrap is unavailable")
+@pytest.mark.requires_bwrap
 def test_qoder_task_runs_inside_bubblewrap(ak, repo):
     _repo(repo, ak, SCRIPT, allow_unsandboxed=False)
     created = ak("task", "create", "fix add [QODER-SANDBOX]", "--check", CHECK, "--backend", "qoder")

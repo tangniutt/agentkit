@@ -11,7 +11,8 @@ import pytest
 
 from test_m2_tasks import CHECK, create, project, tjson, wait
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+pytestmark = [pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux"),
+              pytest.mark.requires_bwrap]
 
 RESUMED = "Resuming task"  # marker only present in the resume context -> its own fake script
 

@@ -3,6 +3,7 @@
 """Bubblewrap command construction, network policy and real isolation."""
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -12,7 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentkit import backends, sandbox, tasks
+from agentkit import backends, config, sandbox, tasks
+from agentkit.core import AKError, Ctx
+from conftest import git
 
 
 def _starting_task(root: Path) -> Path:
@@ -333,3 +336,106 @@ def test_sandbox_network_namespace_controls_host_loopback(tmp_path, network, con
     finally:
         listener.close()
     assert (result.returncode == 0 and "connected" in result.stdout) is connected, result.stderr
+
+
+def _dispatch_repo(repo: Path, sandbox_cfg: str = "") -> None:
+    cfg = repo / ".agentkit" / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text(
+        '[models.fake]\nbase_url = "http://127.0.0.1:1/v1"\nmodel = "fake"\n\n'
+        '[models.other]\nbase_url = "http://127.0.0.1:1/v1"\nmodel = "other"\n\n'
+        + sandbox_cfg,
+        encoding="utf-8",
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+
+
+def _dispatch_ctx(repo: Path) -> Ctx:
+    return Ctx(root=repo, cwd=repo, config=config.load_config(repo))
+
+
+def _task_args(*args):
+    from agentkit.cli import build_parser
+
+    return build_parser().parse_args(["task", *map(str, args)])
+
+
+def _create_queued_builtin(repo: Path, monkeypatch, *args) -> str:
+    scheduled = []
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "schedule", lambda root: scheduled.append(root))
+        out = tasks.create(_dispatch_ctx(repo), _task_args("create", "fix", "--model", "fake", *args))
+    assert scheduled == [repo]
+    return out["id"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.parametrize("sandbox_cfg", ["", '[sandbox]\nmode = "required"\n'], ids=["auto", "required"])
+def test_builtin_create_refuses_missing_bubblewrap_before_state(gitrepo, ak, tmp_path, sandbox_cfg):
+    _dispatch_repo(gitrepo, sandbox_cfg)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+
+    result = ak("task", "create", "fix", "--model", "fake", "--check", "false", env={"PATH": str(bin_dir)})
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "AK-SANDBOX-UNAVAILABLE"
+    assert result["data"] == {"task_created": False}
+    assert result["next"] == tasks.SANDBOX_RECOVERY
+    assert result["error"]["next"] == tasks.SANDBOX_RECOVERY
+    assert 'mode = "policy"' in result["next"]
+    assert not (gitrepo / ".agentkit" / "tasks").exists()
+    assert not (gitrepo / ".agentkit" / "worktrees").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+def test_builtin_create_accepts_policy_without_bubblewrap(gitrepo, monkeypatch):
+    _dispatch_repo(gitrepo, '[sandbox]\nmode = "policy"\n')
+    monkeypatch.setattr(sandbox, "available", lambda: False)
+    scheduled = []
+    monkeypatch.setattr(tasks, "schedule", lambda root: scheduled.append(root))
+
+    out = tasks.create(_dispatch_ctx(gitrepo), _task_args("create", "fix", "--model", "fake", "--check", "false"))
+
+    assert out["status"] == "queued" and scheduled == [gitrepo]
+    saved = tasks.load(gitrepo, out["id"])
+    assert saved["sandbox_status"]["provider"] == "policy"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.parametrize("command", ["resume", "handoff"])
+def test_builtin_resume_preflights_missing_bubblewrap(gitrepo, monkeypatch, command):
+    _dispatch_repo(gitrepo, '[sandbox]\nmode = "policy"\n')
+    tid = _create_queued_builtin(gitrepo, monkeypatch, "--check", "false")
+    tasks.update(gitrepo, tid, status="paused")
+    before = tasks.load(gitrepo, tid)
+    config.set_table(gitrepo, "sandbox", {"mode": "auto"})
+    monkeypatch.setattr(sandbox, "available", lambda: False)
+    args = ["--model", "other"] if command == "handoff" else []
+
+    with pytest.raises(AKError) as exc:
+        tasks.resume(_dispatch_ctx(gitrepo), _task_args(command, tid, *args), handoff=command == "handoff")
+
+    assert exc.value.code == "AK-SANDBOX-UNAVAILABLE"
+    assert exc.value.next == tasks.SANDBOX_RECOVERY
+    assert tasks.load(gitrepo, tid) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+def test_sandbox_failure_report_has_recovery_hint_and_fail_verdict(gitrepo, monkeypatch):
+    _dispatch_repo(gitrepo, '[sandbox]\nmode = "policy"\n')
+    tid = _create_queued_builtin(gitrepo, monkeypatch, "--check", "false", "--allow-baseline-pass")
+    config.set_table(gitrepo, "sandbox", {"mode": "auto"})
+    monkeypatch.setattr(sandbox, "available", lambda: False)
+
+    tasks.schedule(gitrepo)
+    result = tasks.cmd_task(_dispatch_ctx(gitrepo), _task_args("report", tid))
+
+    assert result.data["status"] == "failed"
+    assert result.data["verdict"] == "fail"
+    assert result.data["error"]["code"] == "AK-SANDBOX-UNAVAILABLE"
+    assert result.next == tasks.SANDBOX_RECOVERY
+    stored = json.loads((gitrepo / ".agentkit" / "tasks" / tid / "report.json").read_text(encoding="utf-8"))
+    assert stored["verdict"] == "fail" and stored["error"]["code"] == "AK-SANDBOX-UNAVAILABLE"

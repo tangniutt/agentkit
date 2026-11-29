@@ -61,6 +61,7 @@ def _repo(repo, ak, script=SCRIPT, *, allow_unsandboxed=True, sandbox_off=False)
     return cfg
 
 
+@pytest.mark.requires_bwrap
 def test_cursor_task_end_to_end_without_agentkit_model(ak, repo):
     _repo(repo, ak)
     created = ak("task", "create", "fix add [CURSOR]", "--check", CHECK, "--backend", "cursor")
@@ -90,6 +91,7 @@ def test_cursor_requires_api_key(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-MODEL-KEYENV"
 
 
+@pytest.mark.requires_bwrap
 def test_cursor_key_is_redacted_from_event_log(ak, repo):
     _repo(repo, ak)
     tid = ak("task", "create", "fix add [CURSOR-SECRET]", "--check", CHECK,
@@ -113,6 +115,7 @@ def test_cursor_requires_sandbox_unless_explicit_test_override(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-TASK-STATE"
 
 
+@pytest.mark.requires_bwrap
 def test_cursor_sdk_task_end_to_end_with_usage(ak, repo):
     _repo(repo, ak)
     package = repo / "fake_sdk" / "cursor_sdk"

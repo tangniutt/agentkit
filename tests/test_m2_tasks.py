@@ -63,6 +63,7 @@ def tjson(repo, tid):
     return json.loads((repo / ".agentkit" / "tasks" / tid / "task.json").read_text())
 
 
+@pytest.mark.requires_bwrap
 def test_task_end_to_end_isolated(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[E2E]", FIX)
@@ -96,6 +97,7 @@ def test_task_end_to_end_isolated(ak, repo, fake):
     assert tid not in branches
 
 
+@pytest.mark.requires_bwrap
 def test_lean_create_and_wait_with_inline_report(ak, repo, fake):
     """C-06: create stays lean but explicitly reports dedupe state; wait carries the report."""
     project(repo, ak, fake)
@@ -136,6 +138,7 @@ def test_task_missing_key_env_refused(ak, repo, fake):
     assert not r["ok"] and "FAKE_KEY" in r["error"]["what"]
 
 
+@pytest.mark.requires_bwrap
 def test_task_attachments_require_vision_and_reach_model(ak, repo, fake):
     project(repo, ak, fake)
     png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6nWQAAAAASUVORK5CYII="
@@ -177,6 +180,7 @@ def test_task_attachments_require_vision_and_reach_model(ak, repo, fake):
     assert base64.b64decode(image_content["data"]) == base64.b64decode(png_b64)
 
 
+@pytest.mark.requires_bwrap
 def test_tampered_attachment_resume_reports_config(ak, repo, fake):
     project(repo, ak, fake)
     image = repo / "reference.png"
@@ -202,6 +206,7 @@ def test_tampered_attachment_resume_reports_config(ak, repo, fake):
     assert not fake.requests_for("[TAMPERED-ATTACHMENT]")
 
 
+@pytest.mark.requires_bwrap
 def test_dedupe_and_queue(ak, repo, fake):
     project(repo, ak, fake, cfg="[tasks]\nconcurrency = 1\n")
     fake.add("[SLOW1]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"sleep": 2.5}]}] + FIX[1:])
@@ -223,6 +228,7 @@ def test_dedupe_and_queue(ak, repo, fake):
     assert wait(ak, fresh["data"]["id"])["verdict"] == "pass"
 
 
+@pytest.mark.requires_bwrap
 def test_malformed_tool_call_repaired(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[REPAIR]", [
@@ -234,6 +240,7 @@ def test_malformed_tool_call_repaired(ak, repo, fake):
     assert tjson(repo, tid)["repairs"] >= 2
 
 
+@pytest.mark.requires_bwrap
 def test_three_malformed_calls_fail(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[BROKEN]", [{"call": "edit", "raw_args": "<<not json at all>>"}])
@@ -243,6 +250,7 @@ def test_three_malformed_calls_fail(ak, repo, fake):
     assert len(fake.requests_for("[BROKEN]")) == 3
 
 
+@pytest.mark.requires_bwrap
 def test_text_only_replies_fail(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[CHATTY]", [{"text": "I would fix it by changing the minus."}])
@@ -251,6 +259,7 @@ def test_text_only_replies_fail(ak, repo, fake):
     assert s["status"] == "failed" and "malformed" in s["why"]
 
 
+@pytest.mark.requires_bwrap
 def test_tool_call_in_text_is_repaired(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[INTEXT]", [{"text": 'Calling: {"name": "edit", "arguments": {"path": "calc.py", "old": "a - b", "new": "a + b"}}'},
@@ -259,6 +268,7 @@ def test_tool_call_in_text_is_repaired(ak, repo, fake):
     assert wait(ak, tid)["verdict"] == "pass"
 
 
+@pytest.mark.requires_bwrap
 def test_stuck_no_new_diff(ak, repo, fake):
     project(repo, ak, fake, cfg="stuck_rounds = 3\n")
     fake.add("[LOOP]", [{"call": "read", "args": {"spec": "calc.py"}}])
@@ -268,6 +278,7 @@ def test_stuck_no_new_diff(ak, repo, fake):
     assert len(fake.requests_for("[LOOP]")) == 4  # the first read is new information; the 3 repeats count
 
 
+@pytest.mark.requires_bwrap
 def test_exploring_before_first_edit_is_not_stuck(ak, repo, fake):
     """NVIDIA NIM dogfood: the worker read new parts of the repo for 10 rounds before its first edit and was failed
     as stuck (failed is not resumable). Rounds that return results not seen before don't count until the first
@@ -283,6 +294,7 @@ def test_exploring_before_first_edit_is_not_stuck(ak, repo, fake):
     assert s["verdict"] == "pass", s
 
 
+@pytest.mark.requires_bwrap
 def test_stuck_same_error(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[SAMEERR]", [{"call": "edit", "args": {"path": "calc.py", "old": "nonexistent text", "new": "x"}}])
@@ -291,6 +303,7 @@ def test_stuck_same_error(ak, repo, fake):
     assert s["status"] == "failed" and "same error" in s["why"]
 
 
+@pytest.mark.requires_bwrap
 def test_context_compaction_keeps_goal(ak, repo, fake):
     project(repo, ak, fake, context=3000)
     (repo / "big.py").write_text("".join(f"VALUE_{i} = {i}  # filler line to make the file large\n" for i in range(300)))
@@ -310,6 +323,7 @@ def test_context_compaction_keeps_goal(ak, repo, fake):
     assert est < 3000 * 0.85
 
 
+@pytest.mark.requires_bwrap
 def test_token_budget_stops(ak, repo, fake):
     project(repo, ak, fake)
     big = {"prompt_tokens": 2000, "completion_tokens": 10}
@@ -323,6 +337,7 @@ def test_token_budget_stops(ak, repo, fake):
     assert len(fake.requests_for("[TOKBUD]")) <= 2
 
 
+@pytest.mark.requires_bwrap
 def test_usd_budget_stops(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[USDBUD]", [{"call": "read", "args": {"spec": "calc.py"}, "usage": {"prompt_tokens": 600000, "completion_tokens": 0}}])
@@ -332,6 +347,7 @@ def test_usd_budget_stops(ak, repo, fake):
     assert len(fake.requests_for("[USDBUD]")) == 1
 
 
+@pytest.mark.requires_bwrap
 def test_time_budget_stops_within_5s_during_model_call(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[TIMEBUD]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"sleep": 40}]}])
@@ -342,6 +358,7 @@ def test_time_budget_stops_within_5s_during_model_call(ak, repo, fake):
     assert t["stopped_at"] - (t["started"] + 3) < 5, "worker must stop within 5 s of the budget"
 
 
+@pytest.mark.requires_bwrap
 def test_time_budget_kills_running_command(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[CMDBUD]", [{"call": "run", "args": {"command": "sleep 60", "timeout": 120}}])
@@ -367,6 +384,7 @@ def test_time_budget_kills_running_command(ak, repo, fake):
     assert not leftovers, "the command's process group must be killed"
 
 
+@pytest.mark.requires_bwrap
 def test_rate_limit_pauses_and_reports(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[RL]", [{"call": "read", "args": {"spec": "calc.py"},
@@ -377,6 +395,7 @@ def test_rate_limit_pauses_and_reports(ak, repo, fake):
     assert len(fake.requests_for("[RL]")) == 2, "honor Retry-After once, no bombardment"
 
 
+@pytest.mark.requires_bwrap
 def test_model_timeout_pauses_after_two_retries(ak, repo, fake):
     project(repo, ak, fake, model_cfg="timeout = 0.5")
     fake.add("[TO]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"sleep": 1.5}] * 3}])
@@ -386,6 +405,7 @@ def test_model_timeout_pauses_after_two_retries(ak, repo, fake):
     assert len(fake.requests_for("[TO]")) == 3
 
 
+@pytest.mark.requires_bwrap
 def test_invalid_key_fails_immediately(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[AUTH]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"http": 401}] * 3}])
@@ -395,6 +415,7 @@ def test_invalid_key_fails_immediately(ak, repo, fake):
     assert len(fake.requests_for("[AUTH]")) == 1
 
 
+@pytest.mark.requires_bwrap
 def test_cancel_running_task(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[CANCEL]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"sleep": 30}]}])
@@ -408,6 +429,7 @@ def test_cancel_running_task(ak, repo, fake):
     assert r["data"]["status"] == "cancelled" and time.monotonic() - t0 < 8
 
 
+@pytest.mark.requires_bwrap
 def test_crashed_worker_marked_interrupted_and_report_recovers(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[CRASH]", [{"call": "read", "args": {"spec": "calc.py"}, "before": [{"sleep": 30}]}])
@@ -428,6 +450,7 @@ def test_crashed_worker_marked_interrupted_and_report_recovers(ak, repo, fake):
     assert rep["status"] == "interrupted" and rep["verdict"] == "fail"
 
 
+@pytest.mark.requires_bwrap
 def test_keys_never_reach_model_logs_or_reports(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[LEAK]", [
@@ -449,6 +472,7 @@ def test_keys_never_reach_model_logs_or_reports(ak, repo, fake):
     assert KEY not in ak("task", "report", tid)["_raw"]
 
 
+@pytest.mark.requires_bwrap
 def test_auto_memory_records_results(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[MEMPASS]", FIX)
@@ -463,6 +487,7 @@ def test_auto_memory_records_results(ak, repo, fake):
     assert "check failed" in fails
 
 
+@pytest.mark.requires_bwrap
 def test_gemini_thought_signature_echoed(ak, repo, fake):
     project(repo, ak, fake)
     steps = [dict(s, sig="sig-abc") for s in FIX]
@@ -474,6 +499,7 @@ def test_gemini_thought_signature_echoed(ak, repo, fake):
     assert asst["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig-abc"
 
 
+@pytest.mark.requires_bwrap
 def test_dirty_tree_warning_and_status_list(ak, repo, fake):
     project(repo, ak, fake)
     (repo / "calc.py").write_text("def add(a, b):\n    return a * b\n")

@@ -160,6 +160,7 @@ def test_no_signal_on_ordinary_runs(tmp_path, case):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.requires_bwrap
 def test_clean_task_has_no_hint_and_stuck_task_has_one(ak, repo, fake):
     from test_m2_tasks import FIX, create, project, wait
 

@@ -56,6 +56,7 @@ ACTIVE = {"running", "verifying"}
 STATUS_CHARS = 400  # < 100 tokens
 REPORT_CHARS = 300 * 4
 DEFAULT_CONCURRENCY = 2
+SANDBOX_RECOVERY = 'install bubblewrap, or set [sandbox] mode = "policy" in .agentkit/config.toml (no process jail)'
 _JUNK = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)/|\.pyc$")
 _SKIP_MARK = re.compile(
     r"pytest\.mark\.(skip|xfail)|@unittest\.skip|\.skipTest\(|pytest\.skip\(|\b(it|test|describe)\.skip\(|\bx(it|describe)\(|t\.Skip\(|#\[ignore\]|@Disabled|@Ignore"
@@ -870,6 +871,19 @@ def _finalize_task_credential(root: Path, task: dict) -> None:
         pass
 
 
+def _require_builtin_sandbox(cfg: dict, *, creating: bool = False) -> None:
+    from . import sandbox as S
+
+    if S.mode(cfg) not in ("off", "policy") and not S.available():
+        raise AKError(
+            "worker sandbox unavailable: bubblewrap is not installed or cannot start",
+            "builtin dispatch runs the worker inside bubblewrap when [sandbox] mode is auto/required",
+            SANDBOX_RECOVERY,
+            data={"task_created": False} if creating else None,
+            code="AK-SANDBOX-UNAVAILABLE",
+        )
+
+
 def create(ctx: Ctx, a) -> dict:
     from . import images as I, models as M
 
@@ -984,6 +998,8 @@ def create(ctx: Ctx, a) -> dict:
         warnings.append(f"{len(dirty)} uncommitted change(s) are NOT visible to the worker (worktree starts at HEAD)")
     if attachment_specs:
         warnings.append("image attachments will be sent to the selected model and may contain sensitive information")
+    if backend == "builtin":
+        _require_builtin_sandbox(cfg, creating=True)
     _ensure_state_ignored(root)
     with locked(root):
         recover(root)
@@ -1752,6 +1768,8 @@ def report_view(ctx: Ctx, tid: str) -> tuple:
     out, trunc = compact_report(rep)
     nxt = ctx.next_cmd("read", ctx.rel(rp)) if trunc else (
         ctx.next_cmd("task", "resume", tid) if t["status"] in RESUMABLE and not t.get("cleaned") else None)
+    if not nxt and t.get("error_code") == "AK-SANDBOX-UNAVAILABLE":
+        nxt = SANDBOX_RECOVERY
     if not nxt:
         # C-12: at most one cheap feedback hint, only when the run ended with a signal worth reporting
         from .diag import feedback_hint
@@ -2076,6 +2094,8 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
         if t.get("stopped") == "budget" and budget == (t.get("budget") or {}):
             raise AKError(f"task {tid} is out of budget", "resuming with the same budget would stop at once",
                           f"agentkit task resume {tid} --budget-tokens N | --budget-usd X | --budget-minutes M")
+        if target_backend == "builtin":
+            _require_builtin_sandbox(ctx.config)
         prev = t.get("reason") or t["status"]
         for k in ("verdict", "ended", "error_code", "component", "stopped", "claim", "worker_status", "pid", "started",
                   "stopped_at", "stop_requested_at", "last_step"):

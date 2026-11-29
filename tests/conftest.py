@@ -66,6 +66,18 @@ def git(cwd, *args):
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
 
 
+def pytest_collection_modifyitems(items):
+    if not any(item.get_closest_marker("requires_bwrap") for item in items):
+        return
+    from agentkit import sandbox
+
+    if not sandbox.available():
+        skip = pytest.mark.skip(reason="bubblewrap unavailable")
+        for item in items:
+            if item.get_closest_marker("requires_bwrap"):
+                item.add_marker(skip)
+
+
 @pytest.fixture
 def repo(tmp_path):
     r = tmp_path / "repo"

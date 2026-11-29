@@ -33,3 +33,4 @@ agentkit = ["filters/*.json", "skills/cost-efficient-ai-development/SKILL.md", "
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["requires_bwrap: test exercises real bubblewrap process isolation"]
