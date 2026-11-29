@@ -57,13 +57,16 @@ def test_redact_file_replaces_only_changed_logs_and_preserves_mode(tmp_path):
     before = p.stat().st_ino
     run._redact_file(p)
     assert p.stat().st_ino == before
-    assert p.stat().st_mode & 0o777 == 0o640
+    if os.name == "posix":
+        assert p.stat().st_mode & 0o777 == 0o640
 
     token = "".join(["gh", "p_", "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"])
     p.write_bytes(f"token {token}\n".encode())
     run._redact_file(p)
-    assert token not in p.read_text() and redact.MASK in p.read_text()
-    assert p.stat().st_mode & 0o777 == 0o640
+    text = p.read_text(encoding="utf-8")
+    assert token not in text and redact.MASK in text
+    if os.name == "posix":
+        assert p.stat().st_mode & 0o777 == 0o640
     assert not list(tmp_path.glob(".run.stdout.log.*"))
 
 
@@ -100,7 +103,7 @@ def test_bounded_view_preserves_unicode_severity(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "_IO_CHUNK_BYTES", 128)
     severe = "ſevere unicode\nE\u00a0\u00a0x\nfaıl unicode\n"
     p = tmp_path / "unicode.log"
-    p.write_text("ordinary\n" * 20 + severe + "ordinary\n" * 200)
+    p.write_text("ordinary\n" * 20 + severe + "ordinary\n" * 200, encoding="utf-8")
 
     view, _ = run._bounded_view(p)
 
