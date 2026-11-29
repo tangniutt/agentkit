@@ -1,6 +1,7 @@
 # Copyright 2026 tangniutt and contributors
 # SPDX-License-Identifier: Apache-2.0
 import json
+import os
 
 import pytest
 
@@ -105,6 +106,7 @@ def test_valid_config_still_controls_run_policy(ak, repo):
     assert denied["error"]["code"] == "AK-RUN-DENIED"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
 def test_direct_dispatch_run_and_verify_paths_fail_closed(repo, monkeypatch):
     tasks.save(repo, {"id": "t123abc", "status": "queued", "created": 1, "rounds": 0, "tokens": 0})
     tasks.save(repo, {"id": "t456def", "status": "interrupted", "created": 1, "rounds": 0, "tokens": 0,
@@ -162,6 +164,7 @@ def test_task_diagnostics_do_not_dispatch_verify_or_learn_with_bad_config(ak, re
     assert not (repo / ".agentkit" / "memory").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
 def test_startup_recovery_preserves_config_error_code(repo, ak):
     tasks.save(repo, {"id": "t123abc", "status": "starting", "pid": 99999999, "sandbox": "none",
                       "created": 1, "updated": 1, "rounds": 0, "tokens": 0})
