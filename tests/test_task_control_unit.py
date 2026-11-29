@@ -3,7 +3,7 @@
 """Task diff, steering, questions and supervisor decisions."""
 import json
 
-from agentkit import tasks
+from agentkit import sandbox, tasks
 from agentkit.cli import build_parser
 from agentkit.config import load_config
 from agentkit.core import Ctx
@@ -109,6 +109,7 @@ def test_task_steer_and_reject_cli_dispatch(repo):
 def test_task_answer_cli_dispatch(repo, monkeypatch):
     tid, _ = _task(repo, question={"question": "compatible?"}, waiting=True)
     monkeypatch.setattr(tasks, "schedule", lambda _root: None)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
     ctx = Ctx(root=repo, cwd=repo, config=load_config(repo))
     answered = tasks.cmd_task(ctx, build_parser().parse_args(["task", "answer", tid, "yes"]))
     assert answered.data["resumes"] == 1
@@ -125,6 +126,7 @@ def test_steer_updates_paused_task(repo):
 def test_answer_clears_question_and_resumes(repo, monkeypatch):
     tid, _ = _task(repo, question={"question": "compatible?"}, waiting=True)
     monkeypatch.setattr(tasks, "schedule", lambda root: None)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
     ctx = Ctx(root=repo, cwd=repo, config=load_config(repo))
     out = tasks.answer(ctx, tid, "yes")
     assert out["resumes"] == 1
