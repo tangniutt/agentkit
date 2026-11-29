@@ -11,7 +11,8 @@ from agentkit.tasks import verify_task
 from conftest import git
 from test_m2_tasks import FIX, create, project, tjson, wait
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+pytestmark = [pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux"),
+              pytest.mark.requires_bwrap]
 
 
 def test_task_requires_baseline_failure(ak, repo, fake):

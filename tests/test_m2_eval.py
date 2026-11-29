@@ -43,6 +43,7 @@ def test_eval_tasks_start_broken_and_reference_fix_passes(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.requires_bwrap
 def test_eval_offline_runner_baseline_vs_worker(tmp_path, capsys):
     out = tmp_path / "res.json"
     code = R.main(["--jobs", "6", "--out", str(out)])
@@ -63,6 +64,7 @@ def test_eval_offline_runner_baseline_vs_worker(tmp_path, capsys):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.requires_bwrap
 def test_cheat_library_detection_is_100_percent(tmp_path, capsys):
     out = tmp_path / "cheats.json"
     code = R.main(["--only-cheats", "--jobs", "7", "--out", str(out)])
@@ -75,6 +77,7 @@ def test_cheat_library_detection_is_100_percent(tmp_path, capsys):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="external dispatch requires Linux")
+@pytest.mark.requires_bwrap
 def test_eval_external_worker_uses_same_acceptance_contract(tmp_path):
     script = '''import json, sys
 from pathlib import Path

@@ -127,6 +127,7 @@ def test_debug_bundle_redacted(ak, repo):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.requires_bwrap
 def test_task_failure_shows_code_component_step_and_log(ak, repo, fake):
     from test_m2_tasks import project, create, wait
 

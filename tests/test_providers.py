@@ -117,6 +117,7 @@ def test_model_test_reasoning_only_reply_is_ok(ak, repo, fake):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
+@pytest.mark.requires_bwrap
 def test_worker_with_reasoning_model(ak, repo, fake):
     """content null + reasoning_content, and one reply cut at the token limit while thinking: the task still
     passes, the worker says what happened, and reasoning is never sent back to the model."""

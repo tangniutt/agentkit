@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentkit import tasks
+from agentkit import sandbox, tasks
 from agentkit.config import load_config
 from agentkit.core import AKError, Ctx
 
@@ -29,6 +29,7 @@ def _paused(repo, monkeypatch):
     }
     (repo / ".agentkit" / "tasks" / "t123abc" / "task.json").write_text(json.dumps(task), encoding="utf-8")
     monkeypatch.setattr(tasks, "schedule", lambda root: None)
+    monkeypatch.setattr(sandbox, "available", lambda: True)
     monkeypatch.setenv("FAKE_KEY", "fake-key-value")
     return Ctx(root=repo, cwd=repo, config=load_config(repo)), task, wt
 

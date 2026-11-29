@@ -58,6 +58,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_in
 '''
 
 
+@pytest.mark.requires_bwrap
 def test_codex_task_end_to_end_without_agentkit_model(ak, repo):
     _repo(repo, ak, SCRIPT)
     created = ak("task", "create", "fix add [CODEX]", "--check", CHECK, "--backend", "codex")
@@ -83,6 +84,7 @@ def test_codex_task_end_to_end_without_agentkit_model(ak, repo):
     assert report["cost"]["usd_known"] is True
 
 
+@pytest.mark.requires_bwrap
 def test_verifier_does_not_inherit_worker_api_key(ak, repo):
     _repo(repo, ak, SCRIPT)
     check = (f'"{sys.executable}" -c "import os; from calc import add; '
@@ -93,6 +95,7 @@ def test_verifier_does_not_inherit_worker_api_key(ak, repo):
     assert status["status"] == "done" and status["verdict"] == "pass", status
 
 
+@pytest.mark.requires_bwrap
 def test_running_credential_revoke_then_cancel_stops_worker(ak, repo):
     script = '''import os, time
 from pathlib import Path
@@ -129,6 +132,7 @@ time.sleep(30)
     assert "codex-test-key" not in log
 
 
+@pytest.mark.requires_bwrap
 def test_codex_budget_resume_preserves_usage_and_diff(ak, repo):
     _repo(repo, ak, SCRIPT)
     created = ak("task", "create", "fix add [CODEX-BUDGET]", "--check", CHECK,
@@ -158,6 +162,7 @@ def test_codex_requires_sandbox_unless_explicit_test_override(ak, repo):
     assert not result["ok"] and result["error"]["code"] == "AK-TASK-STATE"
 
 
+@pytest.mark.requires_bwrap
 def test_builtin_task_hands_off_to_codex_in_same_worktree(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[TO-CODEX]", [{"call": "read", "args": {"spec": "calc.py"},
