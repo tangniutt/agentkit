@@ -3,6 +3,7 @@
 """MCP stdio transport and core tool dispatch."""
 import json
 import queue
+import shlex
 import subprocess
 import sys
 import threading
@@ -111,20 +112,22 @@ def test_next_tool_omits_unsupported_or_invalid_hints():
 
 
 def test_next_tool_accepts_only_the_server_bound_root(repo):
-    assert _next_tool(f"agentkit --root {repo} glob '*.py' src --offset 2", repo) == {
+    root_arg = shlex.quote(str(repo))
+    assert _next_tool(f"agentkit --root {root_arg} glob '*.py' src --offset 2", repo) == {
         "name": "agentkit_glob", "arguments": {"pattern": "*.py", "path": "src", "offset": 2}}
-    assert _next_tool(f"agentkit --root={repo} search 'def add' src --offset 3", repo) == {
+    assert _next_tool(f"agentkit --root={root_arg} search 'def add' src --offset 3", repo) == {
         "name": "agentkit_search", "arguments": {"pattern": "def add", "path": "src", "offset": 3}}
     assert _next_tool("agentkit --root . glob '*.py'", repo) == {
         "name": "agentkit_glob", "arguments": {"pattern": "*.py"}}
-    assert _next_tool(f"agentkit --root {repo.parent} glob '*.py'", repo) is None
+    assert _next_tool(f"agentkit --root {shlex.quote(str(repo.parent))} glob '*.py'", repo) is None
     assert _next_tool("agentkit --root DIR read file.py", repo) is None
-    assert _next_tool(f"agentkit --root {repo} read file.py --budget 4000", repo) is None
+    assert _next_tool(f"agentkit --root {root_arg} read file.py --budget 4000", repo) is None
 
 
 def test_mcp_error_next_is_used_when_top_level_next_is_absent(repo, monkeypatch):
+    next_cmd = f"agentkit --root {shlex.quote(str(repo))} logs t123abc --errors"
     env = {"ok": False, "data": None, "truncated": False, "next": None,
-           "error": {"what": "failed", "why": "", "next": f"agentkit --root {repo} logs t123abc --errors",
+           "error": {"what": "failed", "why": "", "next": next_cmd,
                      "code": "AK-INTERNAL", "run": "r123abc"}}
 
     def run_cli(argv, cwd=None):
@@ -133,7 +136,7 @@ def test_mcp_error_next_is_used_when_top_level_next_is_absent(repo, monkeypatch)
     monkeypatch.setattr("agentkit.cli.run_cli", run_cli)
     result = _call_tool(repo, "agentkit_doctor", {})
     assert result["isError"] is True
-    assert env["next"] is None and env["error"]["next"] == f"agentkit --root {repo} logs t123abc --errors"
+    assert env["next"] is None and env["error"]["next"] == next_cmd
     assert result["structuredContent"]["next_tool"] == {
         "name": "agentkit_logs", "arguments": {"id": "t123abc", "errors": True}}
     assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
