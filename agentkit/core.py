@@ -184,6 +184,7 @@ class Ctx:
     argv: list = field(default_factory=list)
     config: dict = field(default_factory=dict)
     run_id: str = ""
+    on_run_start: Optional[Callable[[], None]] = None
 
     def __post_init__(self) -> None:
         self.root = Path(self.root).expanduser().resolve()

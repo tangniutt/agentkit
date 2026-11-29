@@ -48,6 +48,12 @@ ACTIVE: set = set()  # running Popen objects; the task watchdog kills their grou
 _ACTIVE_JOBS: dict = {}
 
 
+class RunInterrupted(KeyboardInterrupt):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _windows_job(proc: subprocess.Popen):
     import ctypes
 
@@ -86,8 +92,10 @@ def _close_windows_job(proc: subprocess.Popen):
         ctypes.windll.kernel32.CloseHandle(job)
 
 
-def kill_active():
+def kill_active(reason=None):
     for proc in list(ACTIVE):
+        if reason and not getattr(proc, "_agentkit_interrupt", None):
+            proc._agentkit_interrupt = reason
         try:
             _kill_group(proc)
         except Exception:
@@ -124,7 +132,8 @@ def _kill_group(proc: subprocess.Popen):
         pass
 
 
-def execute(command: str, cwd: Path, timeout: float, log_dir: Path, env: Optional[dict] = None) -> dict:
+def execute(command: str, cwd: Path, timeout: float, log_dir: Path, env: Optional[dict] = None,
+            on_start=None) -> dict:
     """Run a shell command; stdout/stderr go to files (no pipe deadlocks). Returns raw facts."""
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{int(time.time() * 1000) % 100000}"
@@ -149,10 +158,16 @@ def execute(command: str, cwd: Path, timeout: float, log_dir: Path, env: Optiona
                 _ACTIVE_JOBS[proc] = _windows_job(proc)
             except OSError:
                 pass
+        if on_start is not None:
+            on_start()
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
+            _kill_group(proc)
+            proc.wait()
+        except KeyboardInterrupt as e:
+            proc._agentkit_interrupt = getattr(e, "reason", "SIGINT")
             _kill_group(proc)
             proc.wait()
         else:
@@ -176,6 +191,9 @@ def execute(command: str, cwd: Path, timeout: float, log_dir: Path, env: Optiona
                 p.write_bytes(data.replace(b"\r\n", b"\n"))
     for p in (out_p, err_p):
         _redact_file(p)
+    reason = getattr(proc, "_agentkit_interrupt", None)
+    if reason:
+        raise RunInterrupted(reason)
     return {"exit_code": proc.returncode, "timed_out": timed_out, "duration_s": round(dur, 2),
             "stdout_log": out_p, "stderr_log": err_p}
 
@@ -299,7 +317,7 @@ def cmd_run(ctx: Ctx, a) -> Result:
         )
     timeout = a.timeout or float(ctx.config.get("run", {}).get("timeout", DEFAULT_TIMEOUT))
     cwd = ctx.resolve(a.cwd) if a.cwd else ctx.cwd
-    r = execute(a.command, cwd, timeout, ctx.state("logs"))
+    r = execute(a.command, cwd, timeout, ctx.state("logs"), on_start=ctx.on_run_start)
     so, se = ctx.rel(r["stdout_log"]), ctx.rel(r["stderr_log"])
     data = {
         "exit_code": r["exit_code"],

@@ -10,7 +10,10 @@ Global options (anywhere on the line): --budget N (tokens, default 2000), --huma
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import sys
+import threading
 import traceback
 
 from . import __version__
@@ -567,7 +570,7 @@ def _config_command_is_read_only(args) -> bool:
     return False
 
 
-def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
+def run_cli(argv: list, cwd=None, on_run_start=None) -> tuple[dict, int, bool]:
     import time as _time
 
     from .events import EventLog, classify, new_run_id
@@ -598,6 +601,7 @@ def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
         ctx = make_ctx(root, budget, human, rest + (["--budget", str(budget)] if budget is not None else [])
                        + (["--root", root] if root else []), cwd=cwd)
         ctx.run_id = run_id
+        ctx.on_run_start = on_run_start
         root_for_log = ctx.root
         from .config import config_problems
 
@@ -638,9 +642,18 @@ def run_cli(argv: list, cwd=None) -> tuple[dict, int, bool]:
                                                 what=e.what[:200])
         rc = 2 if e.what.startswith("usage:") else 1
         return (finalize(ctx, env) if ctx else _fin_noctx(env)), rc, human
-    except KeyboardInterrupt:
-        return _fin_noctx(envelope(False, None, {"what": "interrupted", "why": "", "next": None, "code": "AK-USAGE",
-                                                 "run": run_id})), 130, human
+    except KeyboardInterrupt as e:
+        from . import run
+
+        reason = str(getattr(e, "reason", "SIGINT") or "SIGINT")
+        run.kill_active(reason)
+        env = envelope(False, None, {"what": "interrupted",
+                                     "why": f"received {reason}; the child process group was killed",
+                                     "next": None, "code": "AK-RUN-INTERRUPTED", "run": run_id})
+        if root_for_log is not None and (root_for_log / ".agentkit").is_dir():
+            EventLog(root_for_log, run_id).emit("error", step=cmd, duration=_time.monotonic() - t0,
+                                                error_code="AK-RUN-INTERRUPTED", what="interrupted", signal=reason)
+        return (finalize(ctx, env) if ctx else _fin_noctx(env)), 143 if reason == "SIGTERM" else 130, human
     except Exception as e:  # never crash with a traceback on stdout (C-03: traceback goes to a log file)
         log_ptr = _log_crash(root_for_log, run_id, cmd, _time.monotonic() - t0)
         env = envelope(False, None, {"what": f"internal error: {type(e).__name__}: {e}"[:200],
@@ -696,7 +709,20 @@ def main(argv=None) -> int:
         from .mcp_server import main as mcp_main
 
         return mcp_main(["--root", root] if root else [])
-    env, code, human = run_cli(argv)
+    previous = None
+    if os.name == "posix" and threading.current_thread() is threading.main_thread() and rest[:1] != ["_task-run"]:
+        from .run import RunInterrupted
+
+        def on_sigterm(_signum, _frame):
+            raise RunInterrupted("SIGTERM")
+
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        env, code, human = run_cli(argv)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if "_text" in env:
