@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import permissions
-from .core import AKError, Ctx, Result, dumps, room_for
-from .redact import redact_text
+from .core import AKError, Ctx, Result, dumps, envelope, room_for
+from .redact import redact, redact_text
 
 DEFAULT_TIMEOUT = 120
 ACTIVE: set = set()  # running Popen objects; the task watchdog kills their groups on budget/cancel
@@ -185,15 +185,19 @@ def tail(p: Path, max_chars: int) -> tuple[str, bool, int]:
 def fit_tails(err_p, out_p, room: int, head_first: bool = False) -> tuple[str, str, bool, bool, int, int]:
     """Split room between stderr (priority) and stdout. Sizes are measured as JSON-escaped chars.
     err_p / out_p: log paths or already-filtered text."""
+    room = max(0, room)
     err_raw = err_p if isinstance(err_p, str) else err_p.read_bytes().decode("utf-8", "replace")
     out_raw = out_p if isinstance(out_p, str) else out_p.read_bytes().decode("utf-8", "replace")
     def jlen(s):
         return len(dumps(s))
     e_need, o_need = jlen(err_raw), jlen(out_raw)
-    e_room = min(e_need, max(room // 2, room - o_need))
+    e_room = max(0, min(e_need, max(room // 2, room - o_need)))
     o_room = max(0, room - min(e_need, e_room))
     def cut(raw, r, p):
-        total = raw.count("\n") + (0 if raw.endswith("\n") or not raw else 1)
+        r = max(0, r)
+        if not raw:
+            return "", False, 0
+        total = raw.count("\n") + (0 if raw.endswith("\n") else 1)
         if jlen(raw) <= r:
             return raw, False, total
         # shrink by escaped length
@@ -246,12 +250,31 @@ def cmd_run(ctx: Ctx, a) -> Result:
     if filt:
         e_total, o_total = _lines(r["stderr_log"]), _lines(r["stdout_log"])
     truncated = e_cut or o_cut
-    nxt = None
-    if e_cut:
-        nxt = ctx.next_cmd("read", f"{se}:1-{e_total}")
-    elif o_cut:
-        nxt = ctx.next_cmd("read", f"{so}:1-{o_total}")
-    return Result(data, truncated, nxt)
+    log = None
+    total = 0
+    if e_cut and e_total > 0:
+        log, total = se, e_total
+    elif o_cut and o_total > 0:
+        log, total = so, o_total
+    nxt = ctx.next_cmd("read", f"{log}:1-{total}") if log else None
+
+    def fits(payload, is_truncated, next_cmd):
+        env = envelope(True, payload, None, is_truncated, next_cmd)
+        return len(dumps(redact(env))) <= ctx.budget_chars
+
+    if fits(data, truncated, nxt):
+        return Result(data, truncated, nxt)
+    compact = {key: data[key] for key in ("exit_code", "timed_out", "duration_s")}
+    essential = {key: compact[key] for key in ("exit_code", "timed_out")}
+    candidates = [nxt] if nxt else []
+    if log:
+        candidates.append(ctx.next_cmd("read", log))
+    candidates.append(ctx.with_args({"--budget": ctx.budget * 2}))
+    for payload in (compact, essential):
+        for candidate in candidates:
+            if fits(payload, True, candidate):
+                return Result(payload, True, candidate)
+    raise AKError("output budget too small", "raise --budget to retain run results", None, code="AK-BUDGET")
 
 
 def _lines(p: Path) -> int:

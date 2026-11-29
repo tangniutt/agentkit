@@ -6,7 +6,8 @@ import random
 
 import pytest
 
-from agentkit.core import Ctx, envelope, finalize
+from agentkit.core import AKError, Ctx, envelope, finalize
+from agentkit.run import fit_tails
 
 
 def make_big_repo(repo, n_files=300, lines=200):
@@ -90,6 +91,63 @@ def test_fuzz_budgets_across_commands(ak, repo):
     for _ in range(25):
         b = rnd.randint(50, 900)
         ak(*rnd.choice(cmds), budget=b)
+
+
+@pytest.mark.parametrize("room", [-1, 0, 1, 2])
+def test_fit_tails_never_marks_empty_streams_cut(room):
+    assert fit_tails("", "", room) == ("", "", False, False, 0, 0)
+
+
+def test_run_small_budget_keeps_exit_code(ak):
+    r = ak("run", "exit 3", budget=50)
+    assert r["ok"], r
+    assert r["data"]["exit_code"] == 3
+    assert r["data"]["timed_out"] is False
+    assert "duration_s" in r["data"]
+    assert r["truncated"] and r["next"]
+    assert ":1-0" not in r["next"]
+    assert "stderr.log" not in r["next"]
+    assert "--budget 100" in r["next"]
+    again = ak.next(r)
+    assert again["ok"] and again["data"]["exit_code"] == 3
+
+
+def test_run_small_budget_continues_cut_stdout_not_empty_stderr(ak):
+    r = ak("run", "seq 1 100000", budget=80)
+    assert r["ok"], r
+    assert r["data"]["exit_code"] == 0
+    assert r["data"]["timed_out"] is False
+    assert r["truncated"] and r["next"]
+    assert ".stdout.log:" in r["next"]
+    assert ".stderr.log" not in r["next"]
+    assert not r["next"].endswith(":1-0")
+    nxt = ak.next(r)
+    assert nxt["ok"] and nxt["data"]["content"].startswith("1|1\n")
+
+
+def test_run_drops_duration_before_essential_fields(repo):
+    from types import SimpleNamespace
+
+    from agentkit.run import cmd_run
+
+    ctx = Ctx(root=repo, cwd=repo, budget=32, argv=["run", "exit 3", "--budget", "32"], config={})
+    args = SimpleNamespace(command="exit 3", timeout=None, cwd=None, raw=False)
+    r = cmd_run(ctx, args)
+    assert r.data == {"exit_code": 3, "timed_out": False}
+    assert r.truncated and r.next
+
+
+def test_run_reports_budget_error_when_essential_fields_do_not_fit(repo):
+    from types import SimpleNamespace
+
+    from agentkit.run import cmd_run
+
+    ctx = Ctx(root=repo, cwd=repo, budget=0, argv=["run", "exit 3"], config={})
+    args = SimpleNamespace(command="exit 3", timeout=None, cwd=None, raw=False)
+    with pytest.raises(AKError) as exc:
+        cmd_run(ctx, args)
+    assert exc.value.code == "AK-BUDGET"
+    assert "budget" in exc.value.what
 
 
 def test_finalize_safety_net_never_exceeds():
