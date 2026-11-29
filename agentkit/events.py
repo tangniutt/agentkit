@@ -71,6 +71,7 @@ ERRORS: dict = {
     "AK-MODEL-UNAVAILABLE": ("model endpoint overloaded / server error (500/502/503) after 2 retries", "re-submit later or use another model"),
     "AK-RELEASE": ("release operation failed", "agentkit release plan"),
     "AK-RELEASE-HASH": ("artifact or manifest invalid", "restore or rebuild artifacts"),
+    "AK-RUN-INTERRUPTED": ("run/verify interrupted; child process group killed", "retry; raise --timeout if needed"),
 }
 
 _RULES = [

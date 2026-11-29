@@ -7,13 +7,17 @@ import argparse
 import base64
 import hashlib
 import json
+import os
+import queue
 import secrets
+import signal
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from . import run as process_run
 from .core import AKError, dumps, find_git_root
 
 PROTOCOL_VERSIONS = {"2025-06-18", "2025-11-25"}
@@ -431,7 +435,7 @@ def _argv(name: str, a: dict) -> list:
     raise KeyError(name)
 
 
-def _call_tool(root: Path, name: str, arguments: dict) -> dict:
+def _call_tool(root: Path, name: str, arguments: dict, on_run_start=None) -> dict:
     from .cli import run_cli
 
     if name not in {t["name"] for t in TOOLS}:
@@ -452,7 +456,8 @@ def _call_tool(root: Path, name: str, arguments: dict) -> dict:
         except (KeyError, TypeError, ValueError, ProtocolError) as e:
             env = ToolResult(ok=False, error={"what": str(e), "code": "AK-CONFIG"}).to_dict()
     else:
-        env, _code, _human = run_cli(["--root", str(root), *_argv(name, arguments or {})], cwd=root)
+        env, _code, _human = run_cli(["--root", str(root), *_argv(name, arguments or {})], cwd=root,
+                                     on_run_start=on_run_start)
     content = [{"type": "text", "text": dumps(env)}]
     if name == "agentkit_task_report" and arguments.get("include_images") and env.get("ok"):
         from . import images, tasks
@@ -575,7 +580,8 @@ def _error(req_id: Any, code: int, message: str, data: Any = None) -> dict:
 
 def _state() -> dict:
     return {"version": "2025-11-25", "initialized": False, "subscriptions": set(), "stop": threading.Event(),
-            "ready": threading.Event(), "pages": {}}
+            "ready": threading.Event(), "pages": {}, "request_lock": threading.Lock(),
+            "active_request": None, "interrupt_reason": None}
 
 
 def _resource_state(root: Path) -> dict:
@@ -630,7 +636,7 @@ def _watch(root: Path, state: dict, write) -> None:
         previous = current
 
 
-def handle(root: Path, msg: dict, state: dict | None = None) -> dict | None:
+def handle(root: Path, msg: dict, state: dict | None = None, on_run_start=None) -> dict | None:
     state = state or _state()
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
@@ -651,7 +657,16 @@ def handle(root: Path, msg: dict, state: dict | None = None) -> dict | None:
         state["initialized"] = True
         state["version"] = version
         return None
-    if method in ("notifications/cancelled", "notifications/progress"):
+    if method == "notifications/cancelled":
+        with state["request_lock"]:
+            cancelled = state["active_request"] is not None and params.get("requestId") == state["active_request"]
+            if cancelled and state["interrupt_reason"] is None:
+                state["interrupt_reason"] = "MCP cancellation"
+            reason = state["interrupt_reason"]
+        if cancelled:
+            process_run.kill_active(reason)
+        return None
+    if method == "notifications/progress":
         return None
     if method == "exit":
         state["stop"].set()
@@ -686,7 +701,7 @@ def handle(root: Path, msg: dict, state: dict | None = None) -> dict | None:
         if issues:
             return _error(req_id, -32602, f"Invalid arguments for {name}", {"tool": name, "issues": issues})
         try:
-            return _result(req_id, _call_tool(root, name, normalized), version)
+            return _result(req_id, _call_tool(root, name, normalized, on_run_start=on_run_start), version)
         except Exception as e:
             return _error(req_id, -32603, f"Tool dispatch failed: {type(e).__name__}: {e}")
     if method == "resources/list":
@@ -729,19 +744,69 @@ def handle(root: Path, msg: dict, state: dict | None = None) -> dict | None:
     return _error(req_id, -32601, f"Method not found: {method}")
 
 
-def serve(root: Path) -> int:
+def serve(root: Path, terminated=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     state = _state()
     write_lock = threading.Lock()
+    requests = queue.Queue()
+    drain = object()
 
     def write(message: dict):
         with write_lock:
             sys.stdout.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
             sys.stdout.flush()
 
+    def interrupt(reason: str):
+        state["stop"].set()
+        with state["request_lock"]:
+            if state["interrupt_reason"] is None:
+                state["interrupt_reason"] = reason
+            reason = state["interrupt_reason"]
+        process_run.kill_active(reason)
+
+    def dispatch(item):
+        msg, begun = item
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        with state["request_lock"]:
+            state["active_request"] = req_id
+        begun.set()
+
+        def on_start():
+            with state["request_lock"]:
+                reason = state["interrupt_reason"]
+            if reason:
+                process_run.kill_active(reason)
+
+        try:
+            response = handle(root, msg, state, on_run_start=on_start)
+        except Exception as e:
+            response = _error(req_id, -32603, f"Internal error: {type(e).__name__}: {e}")
+        finally:
+            with state["request_lock"]:
+                if state["active_request"] == req_id:
+                    state["active_request"] = None
+                    state["interrupt_reason"] = None
+        if response is not None:
+            write(response)
+
+    def work():
+        while True:
+            try:
+                item = requests.get(timeout=0.1)
+            except queue.Empty:
+                if state["stop"].is_set():
+                    return
+                continue
+            if item is drain or state["stop"].is_set():
+                return
+            dispatch(item)
+
     watcher = threading.Thread(target=_watch, args=(root, state, write), daemon=True)
+    worker = threading.Thread(target=work, daemon=True)
     watcher.start()
+    worker.start()
+    graceful_eof = False
     try:
         for line in sys.stdin:
             if not line.strip():
@@ -753,15 +818,38 @@ def serve(root: Path) -> int:
             else:
                 if isinstance(msg, list):
                     response = _error(None, -32600, "Batch requests are not supported")
-                else:
+                elif isinstance(msg, dict) and msg.get("method") in (
+                        "notifications/cancelled", "notifications/progress", "exit"):
+                    method = msg["method"]
                     try:
                         response = handle(root, msg, state)
                     except Exception as e:
-                        response = _error(msg.get("id") if isinstance(msg, dict) else None, -32603,
-                                          f"Internal error: {type(e).__name__}: {e}")
+                        response = _error(msg.get("id"), -32603, f"Internal error: {type(e).__name__}: {e}")
+                    if method == "exit":
+                        interrupt("MCP server exit")
+                        if response is not None:
+                            write(response)
+                        break
+                else:
+                    begun = threading.Event()
+                    requests.put((msg, begun))
+                    begun.wait()
+                    continue
             if response is not None:
                 write(response)
+            if state["stop"].is_set():
+                break
+        requests.put(drain)
+        worker.join()
+        process_run.kill_active()
+        graceful_eof = True
+    except KeyboardInterrupt:
+        interrupt("SIGINT")
+        raise
     finally:
+        if not graceful_eof:
+            interrupt("SIGTERM" if terminated is not None and terminated.is_set() else "MCP server exit")
+            worker.join(timeout=5)
         state["stop"].set()
         watcher.join(timeout=2)
     return 0
@@ -773,7 +861,27 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     cwd = Path.cwd().resolve()
     root = Path(a.root).resolve() if a.root else (find_git_root(cwd) or cwd)
-    return serve(root)
+    terminated = threading.Event()
+    previous = None
+
+    def on_sigterm(_signum, _frame):
+        if terminated.is_set():
+            return
+        terminated.set()
+        process_run.kill_active("SIGTERM")
+        raise SystemExit(143)
+
+    if os.name == "posix" and threading.current_thread() is threading.main_thread():
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        try:
+            return serve(root, terminated)
+        except KeyboardInterrupt:
+            return 130
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

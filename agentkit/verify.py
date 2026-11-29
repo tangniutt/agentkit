@@ -248,14 +248,14 @@ def _interpreter_file_missing(cmd: str, err: str) -> bool:
     return head in _INTERPRETERS and bool(_INTERPRETER_FILE_MISSING.search(err[-600:]))
 
 
-def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None) -> list:
+def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None, on_start=None) -> list:
     """Run each check in `where`; classify pass / fail / invalid (shared by verify and task verification)."""
     checks = []
     for c in cmds:
         if _missing_command(c, where):
             checks.append({"cmd": c, "result": "invalid", "why": "command not found"})
             continue
-        r = execute(c, where, timeout, log_dir, env=env)
+        r = execute(c, where, timeout, log_dir, env=env, on_start=on_start)
         err = r["stderr_log"].read_text(errors="replace")
         out = r["stdout_log"].read_text(errors="replace")
         if r["timed_out"]:
@@ -373,9 +373,9 @@ def cmd_verify(ctx: Ctx, a) -> Result:
     try:
         if want_receipt:
             base_where = _prepare_base(ctx, tmp, a.base)
-            baseline_checks = run_checks(a.check, base_where, timeout, ctx.state("logs"))
+            baseline_checks = run_checks(a.check, base_where, timeout, ctx.state("logs"), on_start=ctx.on_run_start)
         where, changes, mode = _prepare_copy(ctx, tmp, a.base)
-        checks = run_checks(a.check, where, timeout, ctx.state("logs"))
+        checks = run_checks(a.check, where, timeout, ctx.state("logs"), on_start=ctx.on_run_start)
     finally:
         if base_where is not None:
             _cleanup(ctx, base_where, "git-worktree")
