@@ -280,6 +280,8 @@ AgentKit 守护进程（单二进制）
 - `agentkit doctor` 一条命令自检：版本、模型连通性、沙箱是否可用。
 
 ## 7.2 接口
+> Superseded — MCP stdio server is implemented; see [docs/STATUS.md](STATUS.md).
+
 - **CLI 优先**：所有功能都有命令行，输出紧凑 JSON（可选人类可读格式），只有终端的 AI 也能用。
 - **MCP**：stdio 与 Streamable HTTP；远程模式默认只读、强制 Token。**v0.3 说明：MCP 服务端尚未实现**（代码里没有任何 MCP 部分；基线把它放在 Should，M1 实际只交付了 CLI）。计划见第 14 节：标准库实现的常驻 stdio 服务端（调研实测热调用 5–12 ms、常驻约 24 MB），少量高层工具 + `outputSchema`，CLI 保留为一次性入口。
 - 工具 schema 从运行中的服务自动生成，CI 校验，文档不会和实际脱节。
