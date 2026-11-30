@@ -95,6 +95,10 @@ def test_task_diff_and_accept_cli_dispatch(repo):
     assert "A = 2" in "\n".join(diff.data["diff"])
     accepted = tasks.cmd_task(ctx, build_parser().parse_args(["task", "accept", tid]))
     assert accepted.data["accepted"] and not accepted.data["merged"]
+    assert accepted.data["worktree"] == f".agentkit/worktrees/{tid}"
+    assert accepted.data["changes_uncommitted"] is True
+    assert "changes are uncommitted" in accepted.data["next"]
+    assert "merge agentkit/" not in accepted.data["next"]
 
 
 def test_task_steer_and_reject_cli_dispatch(repo):
@@ -138,6 +142,9 @@ def test_accept_requires_pass_and_reject_records_reason(repo):
     tid, _ = _task(repo)
     accepted = tasks.decide(repo, tid, True)
     assert accepted["accepted"] and not accepted["merged"]
+    assert accepted["worktree"] == f".agentkit/worktrees/{tid}"
+    assert accepted["changes_uncommitted"] is False
+    assert "no uncommitted changes" in accepted["next"]
     rejected = tasks.decide(repo, tid, False, "wrong approach")
     assert rejected["rejected"] and tasks.load(repo, tid)["rejection_reason"] == "wrong approach"
 

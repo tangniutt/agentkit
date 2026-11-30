@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1779 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
+JSON form: `agentkit manual` (overview, ~1772 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
 
 ## Quick start (supervisor)
 
@@ -14,7 +14,7 @@ JSON form: `agentkit manual` (overview, ~1779 tokens), `agentkit manual <command
 2. `agentkit model add NAME --base-url URL --model ID --key-env VAR; agentkit model test NAME`
 3. `agentkit task create 'GOAL' --check 'pytest -q' --budget-tokens N`
 4. `agentkit task wait ID --timeout 600`
-5. pass -> review/merge; needs_review -> inspect diff; fail -> read checks/logs
+5. pass -> diff/apply; needs_review -> diff; fail -> logs
 6. paused/interrupted/stopped -> agentkit task resume ID; cancel -> agentkit task cancel ID; done -> agentkit task clean ID
 
 ## Direct vs delegate mode
@@ -28,7 +28,7 @@ JSON form: `agentkit manual` (overview, ~1779 tokens), `agentkit manual <command
 - keys: store only env var NAME (--key-env); values redacted/never printed; never pass keys as args
 - feedback only drafts (posted:false); ask before filing; no secrets/private code; next may suggest once on signals
 - uninstall is a dry run unless --yes; show the plan to your human first; never touches source or git history
-- workers cannot commit/push; you merge agentkit/<id>; run/verify refuse git push/commit, sudo, rm -rf /|~, curl|sh, .env/~/.ssh
+- no worker commits/pushes; apply uncommitted changes; run/verify refuse git push/commit, sudo, rm -rf /|~, curl|sh, .env/~/.ssh
 - edit/create/delete/rename/patch are checkpointed: checkpoint rollback ID
 - money: task create --budget-tokens/--budget-usd/--budget-minutes (stops <5 s); usd needs --price-in/--price-out; ':free' ids cost 0
 - output fits --budget N tokens (default 2000); truncated:true -> run next
@@ -543,7 +543,7 @@ verdict; details=rounds
 | `ids` | str |  | zero or more |
 | `--details` | bool |  | include full per-round token and action details |
 
-- **Output `data`:** `task,status,verdict,checks,changed,images,cost,rounds?,error?`
+- **Output `data`:** `task,status,verdict,checks,changed,images,cost,rounds?,error?,worktree?,changes_uncommitted?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
 - **Example:** `agentkit task report t1a2b3c`
@@ -644,13 +644,13 @@ answer a worker question and resume
 
 ### `agentkit task accept`
 
-record acceptance of a verified pass; does not merge
+accept a verified pass; does not merge
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `id` | str |  |  |
 
-- **Output `data`:** `id,accepted,verdict,merged(false),next`
+- **Output `data`:** `id,accepted,verdict,merged(false),worktree,changes_uncommitted,next`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** state
 - **Example:** `agentkit task accept t1a2b3c`

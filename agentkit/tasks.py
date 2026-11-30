@@ -1643,6 +1643,10 @@ def verify_task(root: Path, tid: str) -> dict:
         "sandbox_network": t.get("sandbox_network", "unknown"),
         "branch": t.get("branch"),
     }
+    if verdict == "pass":
+        report["worktree"] = t["worktree"]
+        if changes:
+            report["changes_uncommitted"] = True
     if t.get("stopped"):
         report["stopped"] = t["stopped"]
     if t.get("reason") and t.get("worker_status") != "submitted":
@@ -1767,6 +1771,9 @@ def compact_report(rep: dict) -> tuple:
     base["checks"] = checks
     base = {k: base[k] for k in ("verdict", "checks", "baseline", "changed", "suspicious", "cost") if k in base}
     head = {k: rep[k] for k in ("task", "status", "stopped", "sandbox", "sandbox_network", "receipt") if rep.get(k)}
+    for key in ("worktree", "changes_uncommitted"):
+        if key in rep:
+            head[key] = rep[key]
     tail = {k: str(rep[k])[:80] for k in ("why",) if rep.get(k)}
     if rep.get("claim_untrusted") and rep.get("verdict") != "pass":
         tail["claim_untrusted"] = str(rep["claim_untrusted"])[:80]
@@ -1889,9 +1896,18 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "") -> dict:
         else:
             t.update(rejected=True, rejected_at=time.time(), rejection_reason=(reason or "rejected by supervisor")[:500])
         save(root, t)
-    return {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
-            "verdict": t.get("verdict"), "merged": False,
-            "next": f"review task diff {tid}, then merge agentkit/{t['branch'].split('/', 1)[-1]} yourself"}
+    result = {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
+              "verdict": t.get("verdict"), "merged": False}
+    if accept:
+        worktree = t["worktree"]
+        wt = root / worktree
+        uncommitted = wt.exists() and bool(task_changes(wt, t["base"]))
+        result.update(worktree=worktree, changes_uncommitted=uncommitted,
+                      next=(f"review task diff {tid}; changes are uncommitted in {worktree}, so apply them and commit yourself"
+                            if uncommitted else f"review task diff {tid}; no uncommitted changes in {worktree}"))
+    else:
+        result["next"] = f"review task diff {tid}"
+    return result
 
 
 def _ids(root: Path, ids: list) -> list:

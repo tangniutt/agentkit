@@ -77,7 +77,12 @@ def test_task_end_to_end_isolated(ak, repo, fake):
     d = rep["data"]
     assert d["verdict"] == "pass" and d["changed"] == ["M calc.py"] and d["suspicious"] == []
     assert set(d) >= {"verdict", "checks", "changed", "suspicious", "cost"}
+    assert d["worktree"] == f".agentkit/worktrees/{tid}" and d["changes_uncommitted"] is True
     assert d["cost"]["tokens"] > 0 and d["cost"]["usd"] > 0
+    accepted = ak("task", "accept", tid)
+    assert accepted["data"]["worktree"] == d["worktree"]
+    assert accepted["data"]["changes_uncommitted"] is True
+    assert "changes are uncommitted" in accepted["data"]["next"]
     # main tree untouched, work lives on the task branch / worktree
     assert "a - b" in (repo / "calc.py").read_text()
     wt = repo / ".agentkit" / "worktrees" / tid
