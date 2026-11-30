@@ -99,10 +99,14 @@ def test_verify_invalid_when_check_missing(ak, repo):
     _project(repo)
     r = ak("verify", "--check", "definitely-not-a-command-xyz --run")
     assert r["data"]["verdict"] == "invalid"
+    # Fix 3: AK-ENV-INVALID is the new code for invalid check commands
+    assert r["data"].get("code") == "AK-ENV-INVALID"
     r2 = ak("verify", "--check", "./nope.sh")
     assert r2["data"]["verdict"] == "invalid"
     r3 = ak("verify", "--check", "sh -c 'exit 127'")
     assert r3["data"]["verdict"] == "invalid"
+    assert r3["data"].get("code") == "AK-ENV-INVALID"
+    assert "hint" in r3["data"], "invalid verdict must carry a hint explaining it is not a code failure"
 
 
 def test_missing_target_file_exit_one_is_fail_not_invalid(tmp_path):

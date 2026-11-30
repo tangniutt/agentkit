@@ -270,7 +270,8 @@ def test_tool_call_in_text_is_repaired(ak, repo, fake):
 
 @pytest.mark.requires_bwrap
 def test_stuck_no_new_diff(ak, repo, fake):
-    project(repo, ak, fake, cfg="stuck_rounds = 3\n")
+    # max_handoffs = 0 isolates the stuck detector from the Fix 2 auto-retry (issue #33)
+    project(repo, ak, fake, cfg="stuck_rounds = 3\nmax_handoffs = 0\n")
     fake.add("[LOOP]", [{"call": "read", "args": {"spec": "calc.py"}}])
     tid = create(ak, "fix add [LOOP]")
     s = wait(ak, tid)
@@ -292,6 +293,54 @@ def test_exploring_before_first_edit_is_not_stuck(ak, repo, fake):
     tid = create(ak, "fix add [EXPLORE]")
     s = wait(ak, tid)
     assert s["verdict"] == "pass", s
+
+
+@pytest.mark.requires_bwrap
+def test_explore_watchdog_stops_endless_exploration(ak, repo, fake):
+    """Issue #33 Fix 1: a worker that keeps learning new things but never edits must be stopped by the
+    explore_limit watchdog (nudge at the limit, hard stop 3 rounds later), not wander until max_rounds.
+    max_handoffs = 0 isolates the watchdog from the Fix 2 auto-retry."""
+    project(repo, ak, fake, cfg="explore_limit = 2\nmax_handoffs = 0\n")
+    (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "notes")
+    explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(10)]
+    fake.add("[WATCHDOG]", explore)
+    tid = create(ak, "fix add [WATCHDOG]")
+    s = wait(ak, tid)
+    assert s["status"] == "failed" and "without any edit" in s["why"], s
+    assert len(fake.requests_for("[WATCHDOG]")) == 5  # explore_limit (2) + 3 grace rounds, then stopped
+
+
+@pytest.mark.requires_bwrap
+def test_stuck_worker_auto_retries_before_failing(ak, repo, fake):
+    """Issue #33 Fix 2: a stuck worker is automatically retried (resume transcript, halved budget),
+    up to max_handoffs times, before the task finally fails."""
+    project(repo, ak, fake, cfg="explore_limit = 2\nmax_handoffs = 1\n")
+    (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "notes")
+    explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(12)]
+    fake.add("[RETRY]", explore)
+    tid = create(ak, "fix add [RETRY]")
+    s = wait(ak, tid)
+    assert s["status"] == "failed", s
+    assert tjson(repo, tid).get("auto_retries") == 1
+
+
+@pytest.mark.requires_bwrap
+def test_noop_task_verdict_needs_review(ak, repo, fake):
+    """Issue #33 Fix 4: a task whose worker finishes without changing anything must not verdict 'pass'
+    on the strength of already-green checks; the task verdict downgrades to needs_review (no_diff)."""
+    project(repo, ak, fake)
+    # make the tree already-green before the task starts: checks pass with zero worker changes
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "already fixed")
+    fake.add("[NOOP]", [{"call": "finish", "args": {"summary": "nothing to do"}}])
+    tid = create(ak, "fix add [NOOP]")
+    s = wait(ak, tid)
+    assert s["verdict"] == "needs_review", s
 
 
 @pytest.mark.requires_bwrap

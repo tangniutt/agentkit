@@ -229,6 +229,7 @@ class Worker:
         self.tool_budget = int(cfg.get("tool_budget", 1500))
         self.max_rounds = int(cfg.get("max_rounds", 40))
         self.stuck_rounds = int(cfg.get("stuck_rounds", 10))
+        self.explore_limit = int(cfg.get("explore_limit", self.max_rounds // 3))
         self.same_error_limit = int(cfg.get("same_error_limit", 3))
         self.max_format_errors = int(cfg.get("max_format_errors", 3))
         b = task.get("budget") or {}
@@ -534,12 +535,21 @@ class Worker:
         seen_results: set = set()
         no_change = 0
         last_err, same_err, err_round = None, 0, -1
+        explore_rounds = 0
+        nudged = False
         while True:
             stop = self.check_stop()
             if stop:
                 return Outcome("stopped", stop, stopped=stop)
             if self.rounds - self.start_round >= self.max_rounds:
                 return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds")
+            # Fix 1: explore_limit watchdog — fires only before the first edit
+            if not changed_once:
+                if explore_rounds >= self.explore_limit + 3:
+                    return Outcome("failed", f"stuck: explored for {explore_rounds} rounds without any edit", stopped="stuck")
+                if explore_rounds >= self.explore_limit and not nudged:
+                    self._add({"role": "user", "content": f"You have explored for {explore_rounds} rounds without making any edit. Write your changes now or call finish."})
+                    nudged = True
             self.cc.age(self.messages)  # C-08 progressive aging (batched; never touches the prefix)
             self._maybe_late_style()
             self.maybe_compact()
@@ -706,9 +716,11 @@ class Worker:
                 # still exploring before the first edit and this round learned something new (a file range or
                 # search not seen before): not stuck. Found on NVIDIA NIM dogfood: a 10-round exploration of a
                 # 200-line file was failed as "stuck" (not resumable); max_rounds still bounds exploration.
-                pass
+                explore_rounds += 1
             else:
                 no_change += 1
+                if not changed_once:
+                    explore_rounds += 1
                 if no_change >= self.stuck_rounds:
                     return Outcome("failed", f"stuck: no new diff in {no_change} rounds", stopped="stuck")
 

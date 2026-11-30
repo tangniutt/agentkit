@@ -27,6 +27,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-VERIFY-NOCHECK` | verify/task has no check command | pass --check "<test command>" |
 | `AK-VERIFY-FAIL` | checks ran and failed | read the failing check's why/log; fix the code |
 | `AK-VERIFY-INVALID` | a check command is missing or broken | fix the check command itself, not the code |
+| `AK-ENV-INVALID` | a check command exited 126/127 or printed "command not found" — environment issue, not a code bug | install the missing tool or fix the check command; do not blame the worker's code |
 | `AK-VERIFY-SUSPICIOUS` | checks passed but suspicious changes were found | inspect the diff on the task branch before merging |
 | `AK-MODEL-NONE` | no worker model configured (direct mode) | use the tools directly, or agentkit model add |
 | `AK-MODEL-KEYENV` | the model's key environment variable is not set | export the variable named by key_env |
