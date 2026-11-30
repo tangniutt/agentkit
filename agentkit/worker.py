@@ -116,12 +116,14 @@ class StopWorker(BaseException):
 
 class Outcome:
     def __init__(self, status: str, reason: str = "", stopped: Optional[str] = None, claim: str = "",
-                 code: Optional[str] = None, question: Optional[dict] = None):
+                 code: Optional[str] = None, question: Optional[dict] = None,
+                 resets_at: Optional[str] = None):
         self.status = status  # submitted | failed | stopped | paused
         self.reason = reason
         self.stopped = stopped
         self.claim = claim
         self.question = question
+        self.resets_at = resets_at
         if code is None and stopped == "budget":
             code = "AK-BUDGET"
         elif code is None and stopped == "rounds":

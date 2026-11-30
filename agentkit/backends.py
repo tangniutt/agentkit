@@ -842,8 +842,25 @@ class OpenCodeBackend:
         return Outcome("submitted", "opencode run completed", claim=self.claim)
 
 
-def _qoder_failure(code, message: str) -> Outcome:
+def _qoder_reset(message: str, value=None) -> Optional[str]:
+    if value is None:
+        match = re.search(r'"agentLimitResetTime"\s*:\s*"?(\d{10,16})"?', message, re.I)
+        value = match.group(1) if match else None
+    try:
+        seconds = float(value) / 1000
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _qoder_failure(code, message: str, reset_ms=None) -> Outcome:
     text = message.lower()
+    resets_at = _qoder_reset(message, reset_ms)
+    limited = resets_at is not None or "agentlimitresettime" in text
+    if limited:
+        return Outcome("paused", message[:300], code="AK-MODEL-429", resets_at=resets_at)
     if code == 105 or "login" in text or "access token" in text or "unauthorized" in text:
         return Outcome("failed", message[:300], code="AK-MODEL-AUTH")
     if code in (110, 113, 114, 115, 116, 117, 118, 119, 122) or re.search(r"\b429\b|quota|rate.?limit", text):
@@ -1038,7 +1055,7 @@ class QoderBackend:
                 code = event.get("error_code")
                 errors = event.get("errors") or []
                 message = "; ".join(str(x) for x in errors) or str(event.get("result") or "qoder execution failed")
-                return _qoder_failure(code, message)
+                return _qoder_failure(code, message, event.get("agentLimitResetTime"))
             self.completed = True
             self.claim = str(event.get("result") or self.claim)[:500]
             over = self._over_budget()

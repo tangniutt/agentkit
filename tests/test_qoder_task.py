@@ -76,6 +76,30 @@ sys.exit(1)
     assert secret not in log and "[REDACTED]" in log
 
 
+@pytest.mark.requires_bwrap
+def test_qoder_provider_limit_reset_reaches_report_and_receipt(ak, repo):
+    script = '''import json, os, sys
+sys.stdin.read()
+print(json.dumps({"type":"system","subtype":"init","uuid":"u1","session_id":"ses_qoder","qodercli_version":"1.1.98","apiKeySource":"user","cwd":os.getcwd(),"model":"fake","permissionMode":"dont_ask","tools":["Read","Edit","Write","Grep","Glob"],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"mcp_servers":[]}))
+print(json.dumps({"type":"result","subtype":"error_during_execution","uuid":"u2","session_id":"ses_qoder","is_error":True,"num_turns":0,"error_code":403,"errors":['inference.remoteChat.stream failed (403): {"agentLimitResetTime":1798484240682}'],"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{},"permission_denials":[]}))
+sys.exit(1)
+'''
+    _repo(repo, ak, script)
+    tid = ak("task", "create", "fix add [QODER-LIMIT]", "--check", CHECK, "--backend", "qoder")["data"]["id"]
+    assert wait(ak, tid)["status"] == "paused"
+    task = tjson(repo, tid)
+    assert task["error_code"] == "AK-MODEL-429"
+    assert task["resets_at"] == "2026-12-28T18:57:20Z"
+    report = ak("task", "report", tid)["data"]
+    assert report["error"]["code"] == "AK-MODEL-429"
+    assert report["error"]["resets_at"] == task["resets_at"]
+    receipt = json.loads((repo / ".agentkit" / "tasks" / tid / "receipt.json").read_text(encoding="utf-8"))
+    assert receipt["worker"]["resets_at"] == task["resets_at"]
+    events = [json.loads(line) for line in
+              (repo / ".agentkit" / "logs" / f"events-{tid}.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert next(e for e in events if e["event"] == "worker_end")["resets_at"] == task["resets_at"]
+
+
 def test_doctor_reports_dispatch_with_only_qoder_config(ak, repo):
     _repo(repo, ak, SCRIPT)
     result = ak("doctor")
