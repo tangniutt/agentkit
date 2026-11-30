@@ -1349,13 +1349,15 @@ def run_task(root: Path, tid: str) -> None:
     for key in ("credits", "credits_known"):
         if key in st:
             fields[key] = st[key]
+    if outcome and outcome.resets_at:
+        fields["resets_at"] = outcome.resets_at
     backend_session = getattr(worker, "session_id", "") or getattr(worker, "thread_id", "")
     if backend_session:
         fields["backend_session"] = backend_session
     if backend == "cursor":
         fields["backend_transport"] = worker.transport
     events.emit("worker_end", step=worker.rounds, component=worker.last_component, error_code=code, status=status,
-                duration=time.monotonic() - t0)
+                duration=time.monotonic() - t0, resets_at=outcome.resets_at if outcome else None)
     if state["stop_at"]:
         fields["stopped_at"] = time.time()
         fields["stop_requested_at"] = state["stop_at"]
@@ -1521,7 +1523,8 @@ def _write_evidence(root: Path, t: dict, wt: Path, changes: dict, checks: list, 
         checks=receipt_checks, verdict=verdict, suspicious=flags, verifier_version=__version__,
         worker={"backend": t.get("backend", "builtin"), "model": t.get("model"), "sandbox": t.get("sandbox", "unknown"),
                 "sandbox_network": t.get("sandbox_network", "unknown"),
-                **({"sandbox_domains": t["sandbox_domains"]} if "sandbox_domains" in t else {})},
+                **({"sandbox_domains": t["sandbox_domains"]} if "sandbox_domains" in t else {}),
+                **({"resets_at": t["resets_at"]} if t.get("resets_at") else {})},
         cost=report["cost"], created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         attachments=t.get("attachments") or [], artifacts=artifacts or [])
     atomic_write(receipt_path, (canonical_json(receipt.to_dict()) + "\n").encode("utf-8"))
@@ -1655,6 +1658,8 @@ def verify_task(root: Path, tid: str) -> dict:
     if code:
         report["error"] = {"code": code, "component": t.get("component") or "verifier",
                            "step": t.get("last_step", t.get("rounds", 0)), "log": f"agentkit logs {tid} --errors"}
+        if t.get("resets_at"):
+            report["error"]["resets_at"] = t["resets_at"]
     report, _retrospective = _write_evidence(root, t, wt, changes, checks, verdict, flags, report, artifacts)
     atomic_write(tpath(root, tid) / "report.json", json.dumps(redact(report), ensure_ascii=False, indent=1).encode("utf-8"))
     return report

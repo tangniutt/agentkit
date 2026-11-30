@@ -32,11 +32,17 @@ if mode == "policy":
     tools.append("Bash")
 if mode != "noinit":
     print(json.dumps({{"type":"system","subtype":"init","uuid":"u1","session_id":"ses_qoder","qodercli_version":"1.1.98","protocol_version":"2026-07-28","apiKeySource":"user","cwd":os.getcwd(),"model":"fake","permissionMode":"dont_ask","tools":tools,"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"mcp_servers":[]}}))
-if mode in ("fail", "auth", "max"):
+if mode in ("fail", "auth", "max", "limit", "limit_top", "forbidden"):
     subtype = "error_max_turns" if mode == "max" else "error_during_execution"
-    code = 113 if mode == "fail" else 105 if mode == "auth" else 47902
-    message = "quota exhausted" if mode == "fail" else "login expired" if mode == "auth" else "max turns"
-    print(json.dumps({{"type":"result","subtype":subtype,"uuid":"u2","session_id":"ses_qoder","is_error":True,"num_turns":1,"error_code":code,"errors":[message],"usage":{{"input_tokens":0,"output_tokens":0}},"modelUsage":{{}},"permission_denials":[]}}))
+    code = {{"fail": 113, "auth": 105, "max": 47902}}.get(mode, 403)
+    message = {{"fail": "quota exhausted", "auth": "login expired", "max": "max turns",
+                "limit": 'inference.remoteChat.stream failed (403): {{"agentLimitResetTime":1798484240682}}',
+                "limit_top": "agent limit reached",
+                "forbidden": 'inference.remoteChat.stream failed (403): {{"error":"forbidden"}}'}}[mode]
+    result = {{"type":"result","subtype":subtype,"uuid":"u2","session_id":"ses_qoder","is_error":True,"num_turns":1,"error_code":code,"errors":[message],"usage":{{"input_tokens":0,"output_tokens":0}},"modelUsage":{{}},"permission_denials":[]}}
+    if mode == "limit_top":
+        result["agentLimitResetTime"] = 1798484240682
+    print(json.dumps(result))
     sys.exit(1)
 print(json.dumps({{"type":"assistant","uuid":"u3","session_id":"ses_qoder","parent_tool_use_id":None,"message":{{"role":"assistant","content":[{{"type":"text","text":"fixed"}},{{"type":"tool_use","id":"tool1","name":"Edit","input":{{"file_path":"calc.py"}}}}],"usage":{{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":11,"cache_creation_input_tokens":3,"credits":1.5,"original_credits":2.0,"billable":True}}}}}}))
 if mode == "denied":
@@ -98,12 +104,20 @@ def test_qoder_token_budget_stops_process(tmp_path):
     ("fail", "AK-MODEL-429", "paused"),
     ("auth", "AK-MODEL-AUTH", "failed"),
     ("max", "AK-WORKER-ROUNDS", "stopped"),
+    ("forbidden", "AK-MODEL-BAD-RESPONSE", "failed"),
 ])
 def test_qoder_result_errors_map_to_agentkit_codes(tmp_path, mode, code, status):
     backend, outcome, _work, _task_dir = _run(tmp_path, mode=mode)
     assert outcome.status == status and outcome.code == code
     if mode == "auth":
         assert backend.credits_known is False
+
+
+@pytest.mark.parametrize("mode", ["limit", "limit_top"])
+def test_qoder_provider_limit_exposes_reset_time(tmp_path, mode):
+    _backend, outcome, _work, _task_dir = _run(tmp_path, mode=mode)
+    assert outcome.status == "paused" and outcome.code == "AK-MODEL-429"
+    assert outcome.resets_at == "2026-12-28T18:57:20Z"
 
 
 def test_qoder_policy_is_verified_from_init(tmp_path):
