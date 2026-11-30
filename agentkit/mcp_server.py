@@ -9,7 +9,9 @@ import hashlib
 import json
 import os
 import queue
+import re
 import secrets
+import shlex
 import signal
 import sys
 import threading
@@ -30,6 +32,15 @@ OUTPUT_SCHEMA = {
         "error": {"type": ["object", "null"]},
         "truncated": {"type": "boolean"},
         "next": {"type": ["string", "null"]},
+        "next_tool": {
+            "type": ["object", "null"],
+            "properties": {
+                "name": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+            "required": ["name", "arguments"],
+            "additionalProperties": False,
+        },
     },
     "required": ["ok", "data", "error", "truncated", "next"],
     "additionalProperties": True,
@@ -110,7 +121,8 @@ def _normalize_tool_arguments(name: str, arguments: dict) -> tuple[dict, list[st
         if "spec" not in args:
             issues.append("arguments: missing required field 'spec' (or alias 'path')")
     single = {"agentkit_task_report", "agentkit_task_diff", "agentkit_task_steer", "agentkit_task_answer",
-              "agentkit_task_accept", "agentkit_task_reject", "agentkit_task_handoff"}
+              "agentkit_task_accept", "agentkit_task_reject", "agentkit_task_handoff",
+              "agentkit_task_resume", "agentkit_task_cancel"}
     if name in single:
         if "id" in args and "ids" in args:
             issues.append("arguments: use only one of 'id' or 'ids'")
@@ -141,12 +153,18 @@ TOOLS = [
     _tool("agentkit_manual", "Return the generated operating manual or one command's details.",
           {"words": {"type": "array", "items": {"type": "string"}}, "all": {"type": "boolean"}},
           annotations={"readOnlyHint": True}),
+    _tool("agentkit_logs", "Read structured run/task events or redacted raw run output.",
+          {"id": {"type": "string"}, "errors": {"type": "boolean"}, "tail": {"type": "integer"},
+           "raw": {"type": "boolean"}}, ["id"], {"readOnlyHint": True}),
     _tool("agentkit_repo_map", "Return a budgeted repository map with directories and top symbols.",
           {"path": {"type": "string"}}, annotations={"readOnlyHint": True}),
     _tool("agentkit_search", "Search repository text with regex or literal matching.",
           {"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"},
            "fixed": {"type": "boolean"}, "ignore_case": {"type": "boolean"}, "offset": {"type": "integer"}},
           ["pattern"], {"readOnlyHint": True}),
+    _tool("agentkit_glob", "Find repository files by glob pattern while respecting .gitignore by default.",
+          {"pattern": {"type": "string"}, "path": {"type": "string"}, "no_ignore": {"type": "boolean"},
+           "offset": {"type": "integer"}}, ["pattern"], {"readOnlyHint": True}),
     _tool("agentkit_read", "Read a file, line range, or symbol with budgeted output; 'path' is an alias for 'spec'.",
           {"spec": {"type": "string"}, "path": {"type": "string"}, "allow_secret_file": {"type": "boolean"}},
           annotations={"readOnlyHint": True}),
@@ -220,7 +238,15 @@ TOOLS = [
           {"id": {"type": "string"}, "ids": {"type": "array", "items": {"type": "string"}}, "model": {"type": "string"},
            "backend": {"type": "string", "enum": ["builtin", "codex", "opencode", "qoder", "cursor"]}, "budget_tokens": {"type": "integer"},
            "budget_usd": {"type": "number"}, "budget_minutes": {"type": "number"}},
-          {"readOnlyHint": False, "destructiveHint": False}),
+          annotations={"readOnlyHint": False, "destructiveHint": False}),
+    _tool("agentkit_task_resume", "Resume a paused, interrupted or stopped task in its original worktree; 'ids' accepts one id.",
+          {"id": {"type": "string"}, "ids": {"type": "array", "items": {"type": "string"}}, "model": {"type": "string"},
+           "backend": {"type": "string", "enum": ["builtin", "codex", "opencode", "qoder", "cursor"]},
+           "budget_tokens": {"type": "integer"}, "budget_usd": {"type": "number"}, "budget_minutes": {"type": "number"}},
+          annotations={"readOnlyHint": False, "destructiveHint": False}),
+    _tool("agentkit_task_cancel", "Cancel a task while preserving its worktree; 'ids' accepts one id.",
+          {"id": {"type": "string"}, "ids": {"type": "array", "items": {"type": "string"}}},
+          annotations={"readOnlyHint": False, "destructiveHint": False}),
     _tool("agentkit_goal_create", "Create a bounded Goal that loops through execution and independent verification.",
           {"outcome": {"type": "string"}, "checks": {"type": "array", "items": {"type": "string"}, "minItems": 1},
            "allow": {"type": "array", "items": {"type": "string"}}, "attachments": {"type": "array", "items": {"type": "string"}},
@@ -272,6 +298,15 @@ def _argv(name: str, a: dict) -> list:
         return ["doctor"]
     if name == "agentkit_manual":
         return ["manual", *(a.get("words") or []), *(["--all"] if a.get("all") else [])]
+    if name == "agentkit_logs":
+        out = ["logs", a["id"]]
+        if a.get("errors"):
+            out.append("--errors")
+        if a.get("tail") is not None:
+            out += ["--tail", str(a["tail"])]
+        if a.get("raw"):
+            out.append("--raw")
+        return out
     if name == "agentkit_repo_map":
         return ["repo_map", *([a["path"]] if a.get("path") else [])]
     if name == "agentkit_search":
@@ -285,6 +320,15 @@ def _argv(name: str, a: dict) -> list:
             out.append("--fixed")
         if a.get("ignore_case"):
             out.append("--ignore-case")
+        return out
+    if name == "agentkit_glob":
+        out = ["glob", a["pattern"]]
+        if a.get("path"):
+            out.append(a["path"])
+        if a.get("no_ignore"):
+            out.append("--no-ignore")
+        if a.get("offset") is not None:
+            out += ["--offset", str(a["offset"])]
         return out
     if name == "agentkit_read":
         return ["read", a["spec"], *(["--allow-secret-file"] if a.get("allow_secret_file") else [])]
@@ -370,6 +414,16 @@ def _argv(name: str, a: dict) -> list:
             if a.get(key) is not None:
                 out += [flag, str(a[key])]
         return out
+    if name == "agentkit_task_resume":
+        out = ["task", "resume", a["id"]]
+        for key, flag in (("model", "--model"), ("backend", "--backend"),
+                          ("budget_tokens", "--budget-tokens"), ("budget_usd", "--budget-usd"),
+                          ("budget_minutes", "--budget-minutes")):
+            if a.get(key) is not None:
+                out += [flag, str(a[key])]
+        return out
+    if name == "agentkit_task_cancel":
+        return ["task", "cancel", a["id"]]
     if name == "agentkit_goal_create":
         out = ["goal", "create", a["outcome"]]
         for check in a["checks"]:
@@ -435,6 +489,154 @@ def _argv(name: str, a: dict) -> list:
     raise KeyError(name)
 
 
+_NEXT_BUDGET_OPTIONS = {"--budget-tokens": "budget_tokens", "--budget-usd": "budget_usd",
+                        "--budget-minutes": "budget_minutes"}
+_NEXT_WORKER_OPTIONS = {"--model": "model", "--backend": "backend"}
+_NEXT_TASK_ID = re.compile(r"t[0-9a-f]{6,12}\Z")
+_NEXT_GOAL_ID = re.compile(r"g[0-9a-f]{6,12}\Z")
+_NEXT_COMMANDS = {
+    ("doctor",): ("agentkit_doctor", (), {}),
+    ("manual",): ("agentkit_manual", ("words*",), {"--all": "all"}),
+    ("logs",): ("agentkit_logs", ("id",), {"--errors": "errors", "--tail": "tail", "--raw": "raw"}),
+    ("repo_map",): ("agentkit_repo_map", ("path",), {}),
+    ("repo-map",): ("agentkit_repo_map", ("path",), {}),
+    ("map",): ("agentkit_repo_map", ("path",), {}),
+    ("search",): ("agentkit_search", ("pattern", "path"),
+                  {"--fixed": "fixed", "-F": "fixed", "--ignore-case": "ignore_case", "-i": "ignore_case",
+                   "--glob": "glob", "-g": "glob", "--offset": "offset"}),
+    ("glob",): ("agentkit_glob", ("pattern", "path"), {"--no-ignore": "no_ignore", "--offset": "offset"}),
+    ("read",): ("agentkit_read", ("spec",), {"--allow-secret-file": "allow_secret_file"}),
+    ("memory", "search"): ("agentkit_memory_search", ("query",), {}),
+    ("task", "status"): ("agentkit_task_status", ("ids*",), {}),
+    ("task", "wait"): ("agentkit_task_wait", ("ids*",), {"--timeout": "timeout", "--no-report": "no_report"}),
+    ("task", "report"): ("agentkit_task_report", ("id",), {"--details": "details"}),
+    ("task", "diff"): ("agentkit_task_diff", ("id",), {"--offset": "offset"}),
+    ("task", "handoff"): ("agentkit_task_handoff", ("id",), {**_NEXT_WORKER_OPTIONS, **_NEXT_BUDGET_OPTIONS}),
+    ("task", "resume"): ("agentkit_task_resume", ("id",), {**_NEXT_WORKER_OPTIONS, **_NEXT_BUDGET_OPTIONS}),
+    ("task", "cancel"): ("agentkit_task_cancel", ("id",), {}),
+    ("goal", "status"): ("agentkit_goal_status", ("id",), {}),
+    ("goal", "run"): ("agentkit_goal_run", ("id",), {"--timeout": "timeout"}),
+}
+
+
+def _next_tool(next_str: str | None, root: Path | None = None) -> dict | None:
+    if not isinstance(next_str, str):
+        return None
+    try:
+        tokens = shlex.split(next_str)
+    except ValueError:
+        return None
+    if len(tokens) < 2 or tokens[0] != "agentkit" or any(
+            t in {";", "&&", "||", "|", "&", ">", ">>", "<", "->"} for t in tokens[1:]):
+        return None
+    tokens = tokens[1:]
+    if root is not None:
+        try:
+            bound = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None
+        while tokens and tokens[0].startswith("--root"):
+            flag, equals, value = tokens[0].partition("=")
+            if flag != "--root":
+                break
+            if equals:
+                tokens = tokens[1:]
+            else:
+                if len(tokens) < 2:
+                    return None
+                value = tokens[1]
+                tokens = tokens[2:]
+            try:
+                candidate = Path(value).expanduser()
+                if not candidate.is_absolute():
+                    candidate = bound / candidate
+                if candidate.resolve() != bound:
+                    return None
+            except (OSError, RuntimeError):
+                return None
+    if not tokens:
+        return None
+    command = (tokens[0],)
+    if command not in _NEXT_COMMANDS and len(tokens) > 1:
+        command = (tokens[0], tokens[1])
+    spec = _NEXT_COMMANDS.get(command)
+    if spec is None:
+        return None
+    name, positionals, options = spec
+    schema = next((item["inputSchema"] for item in TOOLS if item["name"] == name), None)
+    if schema is None:
+        return None
+    properties = schema["properties"]
+    arguments = {}
+    index = len(command)
+    for positional in positionals:
+        many = positional.endswith("*")
+        field = positional[:-1] if many else positional
+        if many:
+            values = []
+            while index < len(tokens) and not tokens[index].startswith("-"):
+                values.append(tokens[index])
+                index += 1
+            arguments[field] = values
+        elif index < len(tokens) and not tokens[index].startswith("-"):
+            arguments[field] = tokens[index]
+            index += 1
+    while index < len(tokens):
+        flag, equals, value = tokens[index].partition("=")
+        index += 1
+        option = options.get(flag)
+        if option is None:
+            return None
+        field, repeated = option if isinstance(option, tuple) else (option, False)
+        prop = properties.get(field)
+        if prop is None:
+            return None
+        expected = prop.get("type")
+        if expected == "boolean":
+            if equals:
+                return None
+            parsed = True
+        else:
+            if not equals:
+                if index >= len(tokens):
+                    return None
+                value = tokens[index]
+                index += 1
+            try:
+                if expected == "integer":
+                    parsed = int(value)
+                elif expected == "number":
+                    parsed = float(value)
+                elif expected == "array":
+                    item_type = (prop.get("items") or {}).get("type")
+                    parsed = int(value) if item_type == "integer" else float(value) if item_type == "number" else value
+                else:
+                    parsed = value
+            except (TypeError, ValueError):
+                return None
+        if repeated:
+            arguments.setdefault(field, []).append(parsed)
+        elif field in arguments:
+            return None
+        else:
+            arguments[field] = parsed
+    normalized, issues = _normalize_tool_arguments(name, arguments)
+    if issues or _schema_issues(schema, normalized):
+        return None
+    if name.startswith("agentkit_task_"):
+        ids = normalized.get("ids")
+        if ids is None and "id" in normalized:
+            ids = [normalized["id"]]
+        if ids is not None and (not isinstance(ids, list) or any(
+                not isinstance(item, str) or not _NEXT_TASK_ID.fullmatch(item) for item in ids)):
+            return None
+    if name.startswith("agentkit_goal_"):
+        goal_id = normalized.get("id")
+        if goal_id is not None and (not isinstance(goal_id, str) or not _NEXT_GOAL_ID.fullmatch(goal_id)):
+            return None
+    return {"name": name, "arguments": normalized}
+
+
 def _call_tool(root: Path, name: str, arguments: dict, on_run_start=None) -> dict:
     from .cli import run_cli
 
@@ -458,6 +660,10 @@ def _call_tool(root: Path, name: str, arguments: dict, on_run_start=None) -> dic
     else:
         env, _code, _human = run_cli(["--root", str(root), *_argv(name, arguments or {})], cwd=root,
                                      on_run_start=on_run_start)
+    next_str = env.get("next")
+    if not next_str and isinstance(env.get("error"), dict):
+        next_str = env["error"].get("next")
+    env["next_tool"] = _next_tool(next_str, root)
     content = [{"type": "text", "text": dumps(env)}]
     if name == "agentkit_task_report" and arguments.get("include_images") and env.get("ok"):
         from . import images, tasks
