@@ -40,6 +40,9 @@ agentkit = [
   "skills/chief-architect/SKILL.md",
   "skills/code-reviewer/SKILL.md",
   "skills/acceptance/SKILL.md",
+  "skills/domain-architect/SKILL.md",
+  "skills/tech-lead-integration/SKILL.md",
+  "skills/qa-engineer/SKILL.md",
 ]
 
 [tool.pytest.ini_options]
