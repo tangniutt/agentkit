@@ -338,7 +338,9 @@ def test_noop_task_verdict_needs_review(ak, repo, fake):
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "already fixed")
     fake.add("[NOOP]", [{"call": "finish", "args": {"summary": "nothing to do"}}])
-    tid = create(ak, "fix add [NOOP]")
+    # --allow-baseline-pass: the default path is already covered by the baseline-must-fail rule;
+    # the no-diff guard is the operative protection when already-green checks are allowed.
+    tid = create(ak, "fix add [NOOP]", "--allow-baseline-pass")
     s = wait(ak, tid)
     assert s["verdict"] == "needs_review", s
 
