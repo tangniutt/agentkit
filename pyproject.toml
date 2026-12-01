@@ -29,7 +29,18 @@ Homepage = "https://github.com/tangniutt/agentkit"
 include = ["agentkit*"]
 
 [tool.setuptools.package-data]
-agentkit = ["filters/*.json", "skills/cost-efficient-ai-development/SKILL.md", "skills/cost-efficient-ai-development/references/*.md", "skills/cost-efficient-ai-development/templates/*.md", "skills/cost-efficient-ai-development/scripts/*.py"]
+agentkit = [
+  "filters/*.json",
+  "skills/cost-efficient-ai-development/SKILL.md",
+  "skills/cost-efficient-ai-development/references/*.md",
+  "skills/cost-efficient-ai-development/templates/*.md",
+  "skills/cost-efficient-ai-development/scripts/*.py",
+  "skills/ai-dev-team/SKILL.md",
+  "skills/ai-dev-team/templates/*.md",
+  "skills/chief-architect/SKILL.md",
+  "skills/code-reviewer/SKILL.md",
+  "skills/acceptance/SKILL.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
