@@ -1907,18 +1907,54 @@ def answer(ctx: Ctx, tid: str, text: str) -> dict:
     return resume(ctx, a)
 
 
+def _land_task_changes(root: Path, t: dict) -> Optional[str]:
+    """Commit a verified task's working-tree changes onto its task branch (issue #14).
+
+    Workers leave their changes uncommitted in the worktree, so the branch that
+    accept tells the supervisor to merge carries nothing and the documented
+    merge is a no-op. Called from decide() only after a pass verdict, when
+    verify has already consumed the working-tree diff, so committing cannot
+    disturb verification. Lands exactly the change set verify computes
+    (gitignore-respecting, .agentkit state excluded). Returns the new commit
+    sha, or None when there is nothing to land: no git task, worktree gone,
+    the worker already committed, or the tree is clean.
+    """
+    wt_rel, branch, base = t.get("worktree"), t.get("branch"), t.get("base")
+    if not wt_rel or not branch or not base:
+        return None
+    wt = root / wt_rel
+    if not wt.is_dir():
+        return None
+    head = _git(wt, "rev-parse", "HEAD", check=False).strip()
+    base_sha = _git(wt, "rev-parse", str(base), check=False).strip()
+    if not head or not base_sha or head != base_sha:
+        return None
+    changes = V._git_changes(wt, base_sha)
+    if not changes:
+        return None
+    _git(wt, "add", "-A", "--", *sorted(changes))
+    goal = " ".join(str(t.get("goal") or "").split())[:72].rstrip(": ")
+    _git(wt, "-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost",
+         "commit", "-q", "-m", f"agentkit task {t['id']}: {goal}" if goal else f"agentkit task {t['id']}")
+    return _git(wt, "rev-parse", "HEAD", check=False).strip() or None
+
+
 def decide(root: Path, tid: str, accept: bool, reason: str = "") -> dict:
     with locked(root):
         t = load(root, tid)
+        landed = None
         if accept:
             if t.get("verdict") != "pass":
                 raise AKError(f"task {tid} is not verified pass", "only a clean pass can be accepted", None, code="AK-TASK-STATE")
+            landed = _land_task_changes(root, t)
             t.update(accepted=True, accepted_at=time.time())
+            if landed:
+                t["landed_commit"] = landed
         else:
             t.update(rejected=True, rejected_at=time.time(), rejection_reason=(reason or "rejected by supervisor")[:500])
         save(root, t)
     return {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
-            "verdict": t.get("verdict"), "merged": False,
+            "verdict": t.get("verdict"), "merged": False, "committed": landed[:12] if landed else None,
             "next": f"review task diff {tid}, then merge agentkit/{t['branch'].split('/', 1)[-1]} yourself"}
 
 

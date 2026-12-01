@@ -985,8 +985,9 @@ class QoderBackend:
             self.qodercli_version = str(event.get("qodercli_version") or "")
             mode = str(event.get("permissionMode") or "").lower().replace("_", "")
             tools = set(event.get("tools") or [])
+            meta_tools = {"mcp_call", "mcp_get", "mcp_list"}
             allowed = {"Read", "Edit", "Write", "Grep", "Glob"}
-            if mode != "dontask" or tools != allowed or event.get("mcp_servers"):
+            if mode != "dontask" or (tools - meta_tools) != allowed or event.get("mcp_servers"):
                 self.error = "qoder policy verification failed: unexpected tools, permissions or MCP remained enabled"
                 return Outcome("failed", self.error, code="AK-CONFIG")
             self.initialized = True

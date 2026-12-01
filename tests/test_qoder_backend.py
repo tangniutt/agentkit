@@ -28,10 +28,22 @@ if mode != "noedit":
     p = Path("calc.py")
     p.write_text(p.read_text().replace("a - b", "a + b"))
 tools = ["Read", "Edit", "Write", "Grep", "Glob"]
-if mode == "policy":
+permission_mode = "dont_ask"
+mcp_servers = []
+if mode == "meta_tools":
+    tools += ["mcp_call", "mcp_get", "mcp_list"]
+elif mode == "policy":
     tools.append("Bash")
+elif mode == "policy_with_meta":
+    tools += ["mcp_call", "mcp_get", "mcp_list", "Bash"]
+elif mode == "missing_tool":
+    tools.remove("Glob")
+elif mode == "bad_mode":
+    permission_mode = "default"
+elif mode == "mcp":
+    mcp_servers = [{{"name": "ext", "status": "connected"}}]
 if mode != "noinit":
-    print(json.dumps({{"type":"system","subtype":"init","uuid":"u1","session_id":"ses_qoder","qodercli_version":"1.1.98","protocol_version":"2026-07-28","apiKeySource":"user","cwd":os.getcwd(),"model":"fake","permissionMode":"dont_ask","tools":tools,"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"mcp_servers":[]}}))
+    print(json.dumps({{"type":"system","subtype":"init","uuid":"u1","session_id":"ses_qoder","qodercli_version":"1.1.98","protocol_version":"2026-07-28","apiKeySource":"user","cwd":os.getcwd(),"model":"fake","permissionMode":permission_mode,"tools":tools,"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"mcp_servers":mcp_servers}}))
 if mode in ("fail", "auth", "max", "limit", "limit_top", "forbidden"):
     subtype = "error_max_turns" if mode == "max" else "error_during_execution"
     code = {{"fail": 113, "auth": 105, "max": 47902}}.get(mode, 403)
@@ -120,10 +132,19 @@ def test_qoder_provider_limit_exposes_reset_time(tmp_path, mode):
     assert outcome.resets_at == "2026-12-28T18:57:20Z"
 
 
-def test_qoder_policy_is_verified_from_init(tmp_path):
-    backend, outcome, _work, _task_dir = _run(tmp_path, mode="policy")
+@pytest.mark.parametrize("mode", ["policy", "policy_with_meta", "missing_tool", "bad_mode", "mcp"])
+def test_qoder_policy_is_verified_from_init(tmp_path, mode):
+    backend, outcome, _work, _task_dir = _run(tmp_path, mode=mode)
+    assert backend.initialized is False
     assert outcome.status == "failed" and outcome.code == "AK-CONFIG"
     assert "policy verification failed" in outcome.reason
+
+
+def test_qoder_init_allows_builtin_mcp_meta_tools(tmp_path):
+    backend, outcome, work, _task_dir = _run(tmp_path, mode="meta_tools")
+    assert outcome.status == "submitted" and outcome.claim == "fixed", outcome
+    assert backend.initialized is True
+    assert "a + b" in (work / "calc.py").read_text(encoding="utf-8")
 
 
 def test_qoder_success_without_init_is_rejected(tmp_path):
