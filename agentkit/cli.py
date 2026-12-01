@@ -184,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--allow-baseline-pass", action="store_true", help="allow checks that already pass on the base commit (default: baseline must fail)")
     tc.add_argument("--allow", action="append", default=[], help="glob/dir the worker may change")
     tc.add_argument("--attach", action="append", default=[], help="image attachment (repeatable)")
+    tc.add_argument("--skill", action="append", default=[], help="mount bundled skill into brief")
+    tc.add_argument("--doc", action="append", default=[], help="mount project doc into brief")
     tc.add_argument("--budget-tokens", type=int, help="stop after this many worker tokens")
     tc.add_argument("--budget-usd", type=float, help="stop after this many USD (needs model prices)")
     tc.add_argument("--budget-minutes", type=float, help="stop after this many minutes")

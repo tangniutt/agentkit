@@ -902,6 +902,45 @@ def _require_builtin_sandbox(cfg: dict, *, creating: bool = False) -> None:
         )
 
 
+def _mount_reading(ctx: Ctx, a) -> tuple[str, list, list]:
+    """Resolve --skill/--doc mounts for task create (H1).
+
+    Bundled skill texts and project docs are prepended to the stored goal as
+    a MUST-READ section, so the worker's brief carries them for the task's
+    whole life (continuation segments re-send the stored goal). Returns
+    (goal_text, skills_meta, docs_meta). Unknown skills and missing or
+    non-UTF-8 docs are usage errors, raised before any task is created.
+    """
+    skills = getattr(a, "skill", None) or []
+    docs = getattr(a, "doc", None) or []
+    if not skills and not docs:
+        return a.goal, [], []
+    parts = ["MUST-READ (mounted by the supervisor; binding for this task):"]
+    skills_meta = []
+    for name in skills:
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise AKError(f"invalid bundled skill name '{name}'", "a skill name is a single directory name under agentkit/skills/",
+                          "agentkit task create --help", code="AK-USAGE")
+        p = Path(__file__).parent / "skills" / name / "SKILL.md"
+        if not p.is_file():
+            raise AKError(f"unknown bundled skill '{name}'", "bundled skills ship in the agentkit package under agentkit/skills/<name>/SKILL.md",
+                          "agentkit task create --help", code="AK-USAGE")
+        raw = p.read_bytes()
+        version = hashlib.sha256(raw).hexdigest()[:12]
+        skills_meta.append({"name": name, "version": version})
+        parts.append(f"----- skill: {name} (version {version}) -----\n{raw.decode('utf-8')}")
+    docs_meta = []
+    for rel in docs:
+        try:
+            text = (ctx.root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise AKError(f"cannot mount doc '{rel}'", "the doc must exist under the project root and be UTF-8 text",
+                          "agentkit task create --help", code="AK-USAGE") from None
+        docs_meta.append(rel)
+        parts.append(f"----- doc: {rel} -----\n{text}")
+    return "\n".join(parts) + f"\n\nGOAL:\n{a.goal}", skills_meta, docs_meta
+
+
 def create(ctx: Ctx, a) -> dict:
     from . import images as I, models as M
 
@@ -919,6 +958,7 @@ def create(ctx: Ctx, a) -> dict:
         )
     if not a.goal or not a.goal.strip():
         raise AKError("task needs a goal", "", 'agentkit task create "fix the failing test in calc.py" --check "pytest -q"')
+    goal_text, skills_meta, docs_meta = _mount_reading(ctx, a)
     root = ctx.root
     if not ctx.is_git or not shutil.which("git"):
         raise AKError("not a git repository", "dispatch mode isolates each worker in a git worktree (M-14)",
@@ -1006,7 +1046,7 @@ def create(ctx: Ctx, a) -> dict:
                           f"configure workers.{backend}.price_in/price_out or remove --budget-usd",
                           "agentkit task create --help", code="AK-USAGE")
     baseline_must_fail = not bool(getattr(a, "allow_baseline_pass", False))
-    h = content_hash(a.goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
+    h = content_hash(goal_text, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs)
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
     acceptance_sha256 = hashlib.sha256(json.dumps(acceptance, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1053,12 +1093,16 @@ def create(ctx: Ctx, a) -> dict:
             for k, v in sub.items():
                 set_table(wt, k, v)
         t = {
-            "id": tid, "goal": a.goal, "checks": a.check or [], "allow": a.allow or [], "model": model_name,
+            "id": tid, "goal": goal_text, "checks": a.check or [], "allow": a.allow or [], "model": model_name,
             "tier": tier, "backend": backend, "budget": budget, "hash": h, "base": base, "branch": branch,
             "acceptance": acceptance, "acceptance_sha256": acceptance_sha256, "attachments": attachments,
             "worktree": str(wt.relative_to(root)), "status": "queued", "created": time.time(),
             "type": task_type(a.goal), "rounds": 0, "tokens": 0, "usd": 0.0,
         }
+        if skills_meta:
+            t["skills"] = skills_meta
+        if docs_meta:
+            t["docs"] = docs_meta
         from . import sandbox as S
 
         smode = S.mode(cfg)

@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1779 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
+JSON form: `agentkit manual` (overview, ~1769 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4981 tokens).
 
 ## Quick start (supervisor)
 
@@ -19,8 +19,8 @@ JSON form: `agentkit manual` (overview, ~1779 tokens), `agentkit manual <command
 
 ## Direct vs delegate mode
 
-- **direct**: you read/edit/run with the tools, no model needed; every byte you read costs YOUR (expensive) tokens. Choose for small/precise edits, hard reasoning, no model configured, or workers keep failing.
-- **delegate**: task create: a cheap/free worker spends its own tokens in an isolated worktree; you pay ~200-600 (create + wait + ≤300-token report). Choose for clear goals with a test check, multi-file or exploratory work. Measured: worker 42k-70k vs supervisor 181-235 tokens per real multi-file task.
+- **direct**: you read/edit/run, no model needed; every byte you read costs YOUR (expensive) tokens. Choose for small/precise edits, hard reasoning, no model configured, or workers keep failing.
+- **delegate**: task create: a cheap/free worker spends its own tokens in an isolated worktree; you pay ~200-600 (create + wait + ≤300-token report). Choose for clear goals with a test check, multi-file or exploratory work. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.
 - **hybrid**: hard part direct, rest delegated; trust the verifier's verdict, never the worker's claim.
 
 ## Budget and safety rules
@@ -57,7 +57,7 @@ Every command can also fail with `AK-USAGE`, `AK-CONFIG`, `AK-INTERNAL`. Full re
 
 ## Output compression
 
-C-08: run and check output is filtered per command (data.filtered{filter,lines,raw}); lines with error/fail/assert/traceback are never dropped. Unfiltered (redacted) text: agentkit logs RUN --raw (RUN = filtered.raw or a check's log), or run --raw. Worker context: repeated results become same_as_turn, old results age to one-line summaries. Tune/disable in .agentkit/config.toml [compress].
+C-08: run and check output is filtered per command (data.filtered{filter,lines,raw}); lines with error/fail/assert/traceback are never dropped. Unfiltered (redacted) text: agentkit logs RUN --raw (RUN = filtered.raw or a check's log), or run --raw. Worker context: repeated results become same_as_turn; old ones age to one-line summaries. Tune/disable in .agentkit/config.toml [compress].
 
 ## Side-effect legend
 
@@ -495,6 +495,8 @@ dispatch; fail-to-pass
 | `--allow-baseline-pass` | bool |  | allow checks that already pass on the base commit (default: baseline must fail) |
 | `--allow` | str |  | repeatable; glob/dir the worker may change |
 | `--attach` | str |  | repeatable; image attachment (repeatable) |
+| `--skill` | str |  | repeatable; mount bundled skill into brief |
+| `--doc` | str |  | repeatable; mount project doc into brief |
 | `--budget-tokens` | int |  | stop after this many worker tokens |
 | `--budget-usd` | float |  | stop after this many USD (needs model prices) |
 | `--budget-minutes` | float |  | stop after this many minutes |
