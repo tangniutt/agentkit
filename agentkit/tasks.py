@@ -2000,7 +2000,16 @@ def _land_task_changes(root: Path, t: dict) -> Optional[str]:
     changes = V._git_changes(wt, base_sha)
     if not changes:
         return None
-    _git(wt, "add", "-A", "--", *sorted(changes))
+    paths = sorted(changes)
+    present = [p for p in paths if (wt / p).exists() or (wt / p).is_symlink()]
+    missing = [p for p in paths if p not in present]
+    if present:
+        _git(wt, "add", "-A", "--", *present)
+    if missing:
+        # Deleted paths: `git add -A -- <path>` fatals with 'pathspec did not
+        # match' when the worker already staged the deletion (git rm); staging
+        # the deletion via rm --cached covers both staged and unstaged cases.
+        _git(wt, "rm", "-q", "--cached", "--ignore-unmatch", "--", *missing)
     goal = " ".join(str(t.get("goal") or "").split())[:72].rstrip(": ")
     _git(wt, "-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost",
          "commit", "-q", "-m", f"agentkit task {t['id']}: {goal}" if goal else f"agentkit task {t['id']}")

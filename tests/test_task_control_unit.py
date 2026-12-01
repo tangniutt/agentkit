@@ -181,6 +181,23 @@ def test_accept_lands_worktree_changes_on_task_branch(repo):
     assert (repo / "new.py").read_text(encoding="utf-8") == "NEW = 1\n"
 
 
+def test_accept_lands_staged_deletions(repo):
+    """Regression (found dogfooding on a real project, 2026-12-02): a worker that
+    deletes files with `git rm` leaves the deletions already staged; the landing
+    `git add -A -- <paths>` then fails with 'pathspec did not match any files'
+    and accept aborts. Accept must land staged deletions like any other change."""
+    tid, wt = _task(repo)
+    (wt / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+    tasks._git(wt, "rm", "-q", "a.py")
+    accepted = tasks.decide(repo, tid, True)
+    assert accepted["accepted"] and accepted.get("committed"), accepted
+    tree = tasks._git(repo, "ls-tree", "-r", "--name-only", f"agentkit/{tid}")
+    assert "a.py" not in tree and "new.py" in tree
+    tasks._git(repo, "merge", "-q", f"agentkit/{tid}")
+    assert not (repo / "a.py").exists()
+    assert (repo / "new.py").read_text(encoding="utf-8") == "NEW = 1\n"
+
+
 def test_accept_with_clean_worktree_commits_nothing(repo):
     """Issue #14 guardrail: a no-change task must not gain a manufactured empty commit."""
     tid, _ = _task(repo)
