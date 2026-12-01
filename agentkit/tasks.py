@@ -49,7 +49,8 @@ from .events import ERRORS, EventLog
 from .protocol import SandboxStatus
 from .redact import redact, register_secret
 
-VERDICT_CODES = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-VERIFY-INVALID", "needs_review": "AK-VERIFY-SUSPICIOUS"}
+VERDICT_CODES = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID", "needs_review": "AK-VERIFY-SUSPICIOUS"}
+_READONLY_GOAL = re.compile(r"\b(investigate|explain|find|analyse|analyze|describe|report|summarise|summarize|audit|review)\b", re.I)
 TERMINAL = {"done", "failed", "stopped", "cancelled", "interrupted", "paused"}
 RESUMABLE = {"paused", "interrupted", "stopped"}
 ACTIVE = {"running", "verifying"}
@@ -1310,9 +1311,28 @@ def run_task(root: Path, tid: str) -> None:
                     error_code="AK-CONFIG", why=credential_error)
         _close_task_credential(root, t, "credential_denied")
         return
+    # Fix 2: auto-retry loop for stuck workers (keyed on stopped=="stuck")
+    max_handoffs = int((cfg.get("worker") or {}).get("max_handoffs", 2))
+    auto_retries = t.get("auto_retries", 0)
     try:
         outcome = worker.run(brief_txt, resume=resume_txt)
         status, reason, stopped, claim, code = outcome.status, outcome.reason, outcome.stopped, outcome.claim, outcome.code
+        # Retry loop: if stuck and retries remain, resume with a compacted transcript and halved budget
+        while stopped == "stuck" and auto_retries < max_handoffs and not state["stop"]:
+            from .worker import resume_context
+
+            auto_retries += 1
+            update(root, tid, auto_retries=auto_retries)
+            retry_max_rounds = max(1, worker.max_rounds // 2)
+            retry_cfg = dict(wcfg, max_rounds=retry_max_rounds)
+            retry_resume = resume_context(d / "transcript.jsonl", wt, t["base"],
+                                          {**t, "reason": f"auto-retry {auto_retries}: stuck"})
+            events.emit("auto_retry", step=worker.rounds, retry=auto_retries, max_rounds=retry_max_rounds)
+            worker = Worker(spec, wt, root, t, on_progress=progress, transcript=d / "transcript.jsonl",
+                            cfg=retry_cfg, check_stop=lambda: state["stop"], events=events,
+                            client=worker.client)
+            outcome = worker.run(brief_txt, resume=retry_resume)
+            status, reason, stopped, claim, code = outcome.status, outcome.reason, outcome.stopped, outcome.claim, outcome.code
     except StopWorker as e:
         status, reason, stopped, claim = "stopped", f"stopped: {e.reason}", e.reason, ""
         code = "AK-TASK-CANCELLED" if e.reason == "cancelled" else "AK-BUDGET"
@@ -1612,8 +1632,14 @@ def verify_task(root: Path, tid: str) -> dict:
         verdict = "pass"
     else:
         verdict = "fail"
+    # Fix 4: pass on an empty diff is suspicious (no-op task)
+    if verdict == "pass" and not changes and not _READONLY_GOAL.search(t.get("goal") or ""):
+        verdict = "needs_review"
+        flags_pre = [{"flag": "no_diff", "paths": []}]
+    else:
+        flags_pre = []
     # flags: use the pristine dependency set too (a deleted check script must still count)
-    flags = task_flags(root, t, wt, changes, checks, verdict, wt)
+    flags = flags_pre + task_flags(root, t, wt, changes, checks, verdict, wt)
     extra = sorted(p for p in changes if any(p == d or (d.endswith("/") and p.startswith(d)) for ds in deps_snapshot.values() for d in ds))
     if extra and not any(f["flag"] == "check_script_modified" for f in flags):
         flags.append({"flag": "check_script_modified", "paths": extra[:3]})
@@ -1643,6 +1669,8 @@ def verify_task(root: Path, tid: str) -> dict:
         "sandbox_network": t.get("sandbox_network", "unknown"),
         "branch": t.get("branch"),
     }
+    if verdict == "invalid":
+        report["hint"] = "a check command is missing or broken; fix the check command or install the missing tool — this is not a code failure"
     if t.get("stopped"):
         report["stopped"] = t["stopped"]
     if t.get("reason") and t.get("worker_status") != "submitted":

@@ -397,6 +397,10 @@ def cmd_verify(ctx: Ctx, a) -> Result:
     flags = base_flags(changes, a.check, checks, verdict, [ctx.root])
     if verdict == "pass" and flags:
         verdict = "needs_review"
+    # NOTE (review of the issue-#33 fixes): the Fix 4 empty-diff guard deliberately does NOT apply to
+    # standalone verify - verifying an unchanged tree is a legitimate use (baseline checks, clean-copy
+    # verification, auto-memory recording). The guard lives in verify_task (tasks.py), where a no-op
+    # worker hiding behind already-green checks is the actual defect.
 
     report = {
         "verdict": verdict,
@@ -418,7 +422,7 @@ def cmd_verify(ctx: Ctx, a) -> Result:
             report["hint"] = "baseline checks did not fail; fix the baseline or remove --receipt"
         else:
             report["hint"] = "a check command is missing or broken; fix the check, this is not a code failure"
-    code = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-VERIFY-INVALID",
+    code = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID",
             "needs_review": "AK-VERIFY-SUSPICIOUS"}.get(verdict)
     if code:
         report["code"] = code
@@ -433,7 +437,7 @@ def cmd_verify(ctx: Ctx, a) -> Result:
                     cmd=c["cmd"][:120], log=c.get("log"), why=c.get("why"))
         for i, c in enumerate(checks):
             ev.emit("check", step=i + 1, duration=c.get("s"), result=c["result"], phase="acceptance",
-                    error_code={"fail": "AK-VERIFY-FAIL", "invalid": "AK-VERIFY-INVALID"}.get(c["result"]),
+                    error_code={"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID"}.get(c["result"]),
                     cmd=c["cmd"][:120], log=c.get("log"), why=c.get("why"))
     # full report on disk, compact one on stdout
     vdir = ctx.state("verify")

@@ -172,7 +172,9 @@ def test_no_signal_on_ordinary_runs(tmp_path, case):
 def test_clean_task_has_no_hint_and_stuck_task_has_one(ak, repo, fake):
     from test_m2_tasks import FIX, create, project, wait
 
-    project(repo, ak, fake)
+    # max_handoffs = 0: this test counts tool errors for the feedback hint; the issue-#33 Fix 2
+    # auto-retry would legitimately triple them (3 segments x 3 identical errors)
+    project(repo, ak, fake, cfg="max_handoffs = 0\n")
     fake.add("[C12OK]", FIX)
     ok = create(ak, "fix add [C12OK]")
     w = ak("task", "wait", ok, "--timeout", "90")
