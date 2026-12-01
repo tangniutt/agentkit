@@ -37,7 +37,7 @@ def _task(repo, base, baseline_must_fail=True):
         "budget": {"tokens": 1000, "usd": 0, "minutes": 5}, "hash": "h", "base": base,
         "branch": f"agentkit/{tid}", "worktree": f".agentkit/worktrees/{tid}", "status": "verifying",
         "worker_status": "submitted", "created": 1, "rounds": 1, "tokens": 10, "usd": 0.0,
-        "acceptance": acceptance, "acceptance_sha256": "a" * 64,
+        "acceptance": acceptance, "acceptance_sha256": tasks._acceptance_sha(acceptance),
     }
     (d / "task.json").write_text(json.dumps(task), encoding="utf-8")
     return tid, wt
@@ -50,7 +50,8 @@ def test_verify_task_fail_to_pass(repo):
     rep = tasks.verify_task(repo, tid)
     assert rep["verdict"] == "pass", rep
     assert rep["baseline"]["result"] == "fail"
-    assert rep["acceptance_sha256"] == "a" * 64
+    assert rep["acceptance_sha256"] == tasks._acceptance_sha(
+        {"checks": [CHECK], "allow": [], "baseline_must_fail": True})
     assert rep["receipt"]["id"].startswith("er_")
     receipt = json.loads((repo / ".agentkit" / "tasks" / tid / "receipt.json").read_text())
     assert receipt["verdict"] == "pass" and receipt["diff_sha256"] and receipt["environment_sha256"]
