@@ -209,12 +209,12 @@ MODES = {
     "delegate": "task create: a cheap/free worker spends its own tokens in an isolated worktree; you pay ~200-600 "
                 "(create + wait + ≤300-token report). Choose for clear goals with a test check, multi-file or exploratory "
                 "work. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
-    "hybrid": "hard part direct, rest delegated; trust the verifier's verdict, never the worker's claim.",
+    "hybrid": "hard part direct, rest delegated; trust the verifier, never the worker's claim.",
 }
 
 SAFETY = [
     "keys: store only env var NAME (--key-env); values redacted/never printed; never pass keys as args",
-    "feedback only drafts (posted:false); ask before filing; no secrets/private code; next may suggest once on signals",
+    "feedback only drafts (posted:false); ask before filing; no secrets/private code",
     "uninstall is a dry run unless --yes; show the plan to your human first; never touches source or git history",
     "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse git push/commit, sudo, rm -rf /|~, curl|sh, .env/~/.ssh",
     "edit/create/delete/rename/patch are checkpointed: checkpoint rollback ID",

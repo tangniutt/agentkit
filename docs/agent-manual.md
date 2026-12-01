@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1769 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4981 tokens).
+JSON form: `agentkit manual` (overview, ~1758 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4974 tokens).
 
 ## Quick start (supervisor)
 
@@ -21,12 +21,12 @@ JSON form: `agentkit manual` (overview, ~1769 tokens), `agentkit manual <command
 
 - **direct**: you read/edit/run, no model needed; every byte you read costs YOUR (expensive) tokens. Choose for small/precise edits, hard reasoning, no model configured, or workers keep failing.
 - **delegate**: task create: a cheap/free worker spends its own tokens in an isolated worktree; you pay ~200-600 (create + wait + ≤300-token report). Choose for clear goals with a test check, multi-file or exploratory work. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.
-- **hybrid**: hard part direct, rest delegated; trust the verifier's verdict, never the worker's claim.
+- **hybrid**: hard part direct, rest delegated; trust the verifier, never the worker's claim.
 
 ## Budget and safety rules
 
 - keys: store only env var NAME (--key-env); values redacted/never printed; never pass keys as args
-- feedback only drafts (posted:false); ask before filing; no secrets/private code; next may suggest once on signals
+- feedback only drafts (posted:false); ask before filing; no secrets/private code
 - uninstall is a dry run unless --yes; show the plan to your human first; never touches source or git history
 - workers cannot commit/push; you merge agentkit/<id>; run/verify refuse git push/commit, sudo, rm -rf /|~, curl|sh, .env/~/.ssh
 - edit/create/delete/rename/patch are checkpointed: checkpoint rollback ID
@@ -491,12 +491,13 @@ dispatch; fail-to-pass
 |---|---|---|---|
 | `goal` | str |  | optional; what the worker must achieve |
 | `--goal` | str |  | same as the positional goal |
-| `--check` | str |  | repeatable; acceptance command run by the verifier, e.g. 'pytest -q' |
+| `--check` | str |  | repeatable; acceptance command, e.g. 'pytest -q' |
 | `--allow-baseline-pass` | bool |  | allow checks that already pass on the base commit (default: baseline must fail) |
 | `--allow` | str |  | repeatable; glob/dir the worker may change |
-| `--attach` | str |  | repeatable; image attachment (repeatable) |
-| `--skill` | str |  | repeatable; mount bundled skill into brief |
-| `--doc` | str |  | repeatable; mount project doc into brief |
+| `--attach` | str |  | repeatable; image attachment |
+| `--skill` | str |  | repeatable; mount bundled skill |
+| `--doc` | str |  | repeatable; mount project doc |
+| `--reviewer` | str |  | reviewer != worker |
 | `--budget-tokens` | int |  | stop after this many worker tokens |
 | `--budget-usd` | float |  | stop after this many USD (needs model prices) |
 | `--budget-minutes` | float |  | stop after this many minutes |
