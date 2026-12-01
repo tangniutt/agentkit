@@ -7,7 +7,7 @@ version: 1
 
 - **Task ID:** (assigned by agentkit task create)
 - **Title:** Implement H1: task create --skill/--doc mounting
-- **Status:** confirmed
+- **Status:** done
 - **Owner Role:** developer (builtin worker, gw-deepseek)
 
 ## Input Documents
