@@ -902,6 +902,12 @@ def _require_builtin_sandbox(cfg: dict, *, creating: bool = False) -> None:
         )
 
 
+def _acceptance_sha(acc: dict) -> str:
+    """Canonical hash of a task's acceptance criteria, computed identically
+    at create (freeze) and at verify (drift check, H3)."""
+    return hashlib.sha256(json.dumps(acc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _mount_reading(ctx: Ctx, a) -> tuple[str, list, list]:
     """Resolve --skill/--doc mounts for task create (H1).
 
@@ -1055,7 +1061,7 @@ def create(ctx: Ctx, a) -> dict:
     h = content_hash(goal_text, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs)
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
-    acceptance_sha256 = hashlib.sha256(json.dumps(acceptance, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    acceptance_sha256 = _acceptance_sha(acceptance)
     warnings = []
     dirty = [ln for ln in _git(root, "status", "--porcelain").splitlines() if ln[3:].split("/")[0] != ".agentkit"]
     if dirty:
@@ -1614,6 +1620,14 @@ def verify_task(root: Path, tid: str) -> dict:
     """Independent verification: copy the worker's diff onto a fresh worktree at the base commit
     and re-run the checks there. The worker's own claim is never consulted."""
     t = load(root, tid)
+    acc, acc_sha = t.get("acceptance"), t.get("acceptance_sha256")
+    if acc is not None and acc_sha:
+        frozen = _acceptance_sha(acc)
+        if (frozen != acc_sha or (acc.get("checks") or []) != (t.get("checks") or [])
+                or (acc.get("allow") or []) != (t.get("allow") or [])):
+            raise AKError("acceptance criteria changed since create",
+                          "checks/allow no longer match the create-time acceptance hash; criteria are frozen at create — create a new task instead of editing them",
+                          "agentkit task create ...", code="AK-TASK-STATE")
     cfg = load_config(root)
     require_config(cfg)
     from . import images as I
