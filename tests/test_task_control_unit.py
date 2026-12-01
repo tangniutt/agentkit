@@ -158,3 +158,33 @@ def test_worker_ask_pauses_with_structured_question(tmp_path):
     out = Worker(spec, wt, tmp_path, task, client=_AskClient(), cfg={"backoff_s": 0}).run("")
     assert out.status == "paused" and out.code == "AK-TASK-WAITING"
     assert out.question["question"] == "Use the old API?" and out.question["options"] == ["yes", "no"]
+
+
+def test_accept_lands_worktree_changes_on_task_branch(repo):
+    """Issue #14: external-backend tasks leave changes uncommitted, so the branch that
+    accept tells the supervisor to merge has nothing on it. Accept must land the
+    verified working-tree changes on the task branch first."""
+    tid, wt = _task(repo)
+    (wt / "a.py").write_text("A = 2\n", encoding="utf-8")
+    (wt / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+    (wt / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+    (wt / "ignored.log").write_text("noise\n", encoding="utf-8")
+    accepted = tasks.decide(repo, tid, True)
+    assert accepted["accepted"] and accepted.get("committed"), accepted
+    assert tasks._git(repo, "show", f"agentkit/{tid}:a.py") == "A = 2\n"
+    assert tasks._git(repo, "show", f"agentkit/{tid}:new.py") == "NEW = 1\n"
+    tree = tasks._git(repo, "ls-tree", "-r", "--name-only", f"agentkit/{tid}")
+    assert "ignored.log" not in tree
+    # the documented next step now actually merges the work
+    tasks._git(repo, "merge", "-q", f"agentkit/{tid}")
+    assert (repo / "a.py").read_text(encoding="utf-8") == "A = 2\n"
+    assert (repo / "new.py").read_text(encoding="utf-8") == "NEW = 1\n"
+
+
+def test_accept_with_clean_worktree_commits_nothing(repo):
+    """Issue #14 guardrail: a no-change task must not gain a manufactured empty commit."""
+    tid, _ = _task(repo)
+    base = tasks._git(repo, "rev-parse", f"agentkit/{tid}").strip()
+    accepted = tasks.decide(repo, tid, True)
+    assert accepted["accepted"] and not accepted.get("committed")
+    assert tasks._git(repo, "rev-parse", f"agentkit/{tid}").strip() == base
