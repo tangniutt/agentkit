@@ -1047,6 +1047,12 @@ def create(ctx: Ctx, a) -> dict:
                           f"configure workers.{backend}.price_in/price_out or remove --budget-usd",
                           "agentkit task create --help", code="AK-USAGE")
     baseline_must_fail = not bool(getattr(a, "allow_baseline_pass", False))
+    reviewer = getattr(a, "reviewer", None) or None
+    same_reviewer = bool(reviewer) and reviewer in {backend, model_name}
+    if same_reviewer and (cfg.get("tasks") or {}).get("require_distinct_reviewer"):
+        raise AKError(f"reviewer '{reviewer}' is the same as the worker",
+                      "[tasks] require_distinct_reviewer is on: the reviewer must differ from the worker (self-review is a known false-pass risk)",
+                      "agentkit task create --help", code="AK-CONFIG")
     h = content_hash(goal_text, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs)
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
@@ -1057,6 +1063,8 @@ def create(ctx: Ctx, a) -> dict:
         warnings.append(f"{len(dirty)} uncommitted change(s) are NOT visible to the worker (worktree starts at HEAD)")
     if attachment_specs:
         warnings.append("image attachments will be sent to the selected model and may contain sensitive information")
+    if same_reviewer:
+        warnings.append(f"reviewer '{reviewer}' is the same as the worker; self-review is a known false-pass risk (declare a distinct --reviewer)")
     if backend == "builtin":
         _require_builtin_sandbox(cfg, creating=True)
     _ensure_state_ignored(root)
@@ -1104,6 +1112,8 @@ def create(ctx: Ctx, a) -> dict:
             t["skills"] = skills_meta
         if docs_meta:
             t["docs"] = docs_meta
+        if reviewer:
+            t["reviewer"] = reviewer
         from . import sandbox as S
 
         smode = S.mode(cfg)
@@ -1997,9 +2007,13 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "") -> dict:
         else:
             t.update(rejected=True, rejected_at=time.time(), rejection_reason=(reason or "rejected by supervisor")[:500])
         save(root, t)
-    return {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
-            "verdict": t.get("verdict"), "merged": False, "committed": landed[:12] if landed else None,
-            "next": f"review task diff {tid}, then merge agentkit/{t['branch'].split('/', 1)[-1]} yourself"}
+    out = {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
+           "verdict": t.get("verdict"), "merged": False, "committed": landed[:12] if landed else None,
+           "next": f"review task diff {tid}, then merge agentkit/{t['branch'].split('/', 1)[-1]} yourself"}
+    rv = t.get("reviewer")
+    if rv and rv in {t.get("backend"), t.get("model")}:
+        out["warnings"] = [f"reviewer '{rv}' is the same as the worker; self-review is a known false-pass risk"]
+    return out
 
 
 def _ids(root: Path, ids: list) -> list:
