@@ -15,7 +15,7 @@ import pytest
 from agentkit import release
 from agentkit.core import AKError, Ctx
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 
 
 def _project(root: Path, version: str = VERSION):
