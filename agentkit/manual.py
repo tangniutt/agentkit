@@ -204,11 +204,11 @@ QUICK_START = [
 ]
 
 MODES = {
-    "direct": "you read/edit/run with the tools, no model needed; every byte you read costs YOUR (expensive) tokens. "
+    "direct": "you read/edit/run, no model needed; every byte you read costs YOUR (expensive) tokens. "
               "Choose for small/precise edits, hard reasoning, no model configured, or workers keep failing.",
     "delegate": "task create: a cheap/free worker spends its own tokens in an isolated worktree; you pay ~200-600 "
                 "(create + wait + ≤300-token report). Choose for clear goals with a test check, multi-file or exploratory "
-                "work. Measured: worker 42k-70k vs supervisor 181-235 tokens per real multi-file task.",
+                "work. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
     "hybrid": "hard part direct, rest delegated; trust the verifier's verdict, never the worker's claim.",
 }
 
@@ -228,8 +228,8 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
 
 COMPRESSION = ("C-08: run and check output is filtered per command (data.filtered{filter,lines,raw}); lines with "
                "error/fail/assert/traceback are never dropped. Unfiltered (redacted) text: agentkit logs RUN --raw "
-               "(RUN = filtered.raw or a check's log), or run --raw. Worker context: repeated results become same_as_turn, "
-               "old results age to one-line summaries. Tune/disable in .agentkit/config.toml [compress].")
+               "(RUN = filtered.raw or a check's log), or run --raw. Worker context: repeated results become same_as_turn; "
+               "old ones age to one-line summaries. Tune/disable in .agentkit/config.toml [compress].")
 
 NOTATION = "args: name:type, ? optional, * zero+, + one+, =default, ! required, [r] repeatable, flags are bool"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
