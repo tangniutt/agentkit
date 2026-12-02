@@ -1391,28 +1391,47 @@ def run_task(root: Path, tid: str) -> None:
                     error_code="AK-CONFIG", why=credential_error)
         _close_task_credential(root, t, "credential_denied")
         return
-    # Fix 2: auto-retry loop for stuck workers (keyed on stopped=="stuck")
+    # Fix 2 / issue #34: handoff loop for stuck and round-exhausted workers
+    from .worker import resume_context
+
     max_handoffs = int((cfg.get("worker") or {}).get("max_handoffs", 2))
     auto_retries = t.get("auto_retries", 0)
+
+    def retry_rounds(limit: int) -> int:
+        # floor keeps successive segments usable: min(max_rounds, max(15, max_rounds // 2))
+        return min(limit, max(15, limit // 2))
+
+    def next_segment(prev, retry_resume: str):
+        """Same worker class as the first segment, resumed in the same worktree with the compacted
+        transcript. Each segment gets its own round budget: rescale against the previous segment's
+        cap (40->20->15->15), so a retried-rounds segment can still make progress."""
+        nonlocal worker
+        budget_rounds = retry_rounds(worker.max_rounds)
+        retry_cfg = dict(wcfg, max_rounds=budget_rounds)
+        events.emit("auto_retry", step=worker.rounds, retry=auto_retries, stopped=stopped,
+                    max_rounds=budget_rounds)
+        if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
+            worker = cls(cfg, t, wt, d, **backend_options, on_progress=progress,
+                         check_stop=lambda: state["stop"], events=events, max_rounds=budget_rounds)
+        else:
+            worker = Worker(spec, wt, root, t, on_progress=progress, transcript=d / "transcript.jsonl",
+                            cfg=retry_cfg, check_stop=lambda: state["stop"], events=events,
+                            client=prev.client)
+        return worker.run(brief_txt, resume=retry_resume)
+
     try:
         outcome = worker.run(brief_txt, resume=resume_txt)
         status, reason, stopped, claim, code = outcome.status, outcome.reason, outcome.stopped, outcome.claim, outcome.code
-        # Retry loop: if stuck and retries remain, resume with a compacted transcript and halved budget
-        while stopped == "stuck" and auto_retries < max_handoffs and not state["stop"]:
-            from .worker import resume_context
-
+        # Retry loop: resume a compacted transcript with a fresh per-segment round budget
+        while stopped in ("stuck", "rounds") and auto_retries < max_handoffs and not state["stop"]:
             auto_retries += 1
             update(root, tid, auto_retries=auto_retries)
-            retry_max_rounds = max(1, worker.max_rounds // 2)
-            retry_cfg = dict(wcfg, max_rounds=retry_max_rounds)
             retry_resume = resume_context(d / "transcript.jsonl", wt, t["base"],
-                                          {**t, "reason": f"auto-retry {auto_retries}: stuck"})
-            events.emit("auto_retry", step=worker.rounds, retry=auto_retries, max_rounds=retry_max_rounds)
-            worker = Worker(spec, wt, root, t, on_progress=progress, transcript=d / "transcript.jsonl",
-                            cfg=retry_cfg, check_stop=lambda: state["stop"], events=events,
-                            client=worker.client)
-            outcome = worker.run(brief_txt, resume=retry_resume)
+                                          {**t, "reason": f'auto-retry {auto_retries}: {stopped}'})
+            prev = worker
+            outcome = next_segment(prev, retry_resume)
             status, reason, stopped, claim, code = outcome.status, outcome.reason, outcome.stopped, outcome.claim, outcome.code
+            t = load(root, tid)
     except StopWorker as e:
         status, reason, stopped, claim = "stopped", f"stopped: {e.reason}", e.reason, ""
         code = "AK-TASK-CANCELLED" if e.reason == "cancelled" else "AK-BUDGET"
