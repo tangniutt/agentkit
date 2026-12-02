@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.7
+
+Released 2026-12-03.
+
+- Memory curator: `agentkit memory curate` runs a proposal-only maintenance pass over the project memory store (a worker model reviews task outcomes and the entry inventory, then proposes add/update/delete/noop actions with reasons and an evidence grade). It never writes entries itself; `memory curate --apply FILE` is the manager's explicit approval step. Plus `memory.update_entry` for curator-driven updates.
+
 ## 0.2.6
 
 Released 2026-12-02.
