@@ -43,6 +43,10 @@ Once the technical baseline is `status: confirmed` and the team is formed (Phase
 - **Dependencies:** Explicit `Depends On` and `Blocks` task IDs, organized into parallel waves with disjoint write paths (`--allow`) and one isolated worktree per task.
 - **Frozen acceptance checks:** Exact baseline, post-change (`--check`), and regression commands that workers must satisfy and must never weaken.
 
+## Coordinator Duty
+
+This seat is also the team's **coordinator** for safety and integration. Publish and maintain the team's standing **Safety & Integration Spec** in `docs/team/architecture/` using `ai-dev-team/templates/safety-spec.md`—one document the whole team works against, covering red lines, system-level checks, the Test/Detect/Fix questions, and named ownership. Keep it current whenever contracts or verified lessons change (new version per the template's update rule), and make sure every dispatch mounts it with `--doc` alongside its task-specific inputs.
+
 ## Change Control
 
 - Record significant technical choices, rejected options, and scaling/architecture tradeoffs as ADR-style entries in `docs/team/decisions/`.

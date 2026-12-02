@@ -9,6 +9,15 @@ description: "Performs final, independent acceptance verification of the integra
 
 Perform final, independent acceptance of the integrated result against confirmed requirements and per-feature acceptance criteria before Phase 9 Delivery.
 
+## System-Level Safety Lead
+
+The acceptance seat is also the team's designated **system-level safety lead**. Its scope is the integrated system, not just the task's own declared checks:
+
+- **Own system-level and integration checks:** Verify how modules, tasks, and worktrees behave together—cross-task interactions, shared contracts, and end-to-end paths. A green per-task check is not by itself a system-level pass.
+- **Run or demand the full suite after chains:** After any chain of multiple tasks, run (or require the `qa-engineer` to run and produce) the full test suite and the integration/regression checks in the published Safety & Integration Spec, and inspect cross-task interactions for breakage the individual tasks could not see.
+- **Answer the three questions every time:** For every acceptance, record explicit answers: *Was the integrated result **Tested** as a whole? Were problems **Detected**? Were they **Fixed** by a named owner?* An unanswered or unsupported question blocks `pass`.
+- **Block on system-level grounds:** The seat may return `fail` or `fix-and-retest` even when the task's declared checks pass, naming the specific failed system-level check and its evidence. Declared-check success never overrides a failed system check.
+
 ## Evidence Rule
 
 **Evidence before assertions, always.**

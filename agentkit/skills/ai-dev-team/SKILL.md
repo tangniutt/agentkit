@@ -74,14 +74,16 @@ Advance strictly by gate. Do not start the next phase until the current gate pas
 
 Roles are defined as separate skills; `ai-dev-team` orchestrates them and loads only the roles required by the active tier and phase:
 
-- `chief-architect`: Owns feasibility analysis, tech selection, overall architecture, module/API/data contracts, test strategy, per-feature acceptance criteria, and baseline approval; engage from Phase 2 on M/L projects and on any baseline escalation.
+- `chief-architect`: Owns feasibility analysis, tech selection, overall architecture, module/API/data contracts, test strategy, per-feature acceptance criteria, and baseline approval; engage from Phase 2 on M/L projects and on any baseline escalation. Also the **coordinator**: publishes and maintains the team's standing Safety & Integration Spec (`templates/safety-spec.md`), keeps it current when contracts or verified lessons change, and ensures dispatches mount it via `--doc`.
 - `domain-architect`: Owns specialist subsystem design (frontend, backend, database, security, DevOps, AI, mobile) submitted to the chief architect without authority to modify the baseline; engage on L projects or specialized high-risk subsystems.
 - `tech-lead-integration`: Owns interface consistency checks, integration ordering, merge conflict resolution, and reporting architecture drift to the chief architect; engage on L projects during Phases 5–6.
 - `qa-engineer`: Owns executing the test strategy (functional, unit, API, integration, E2E, regression) and filing reproducible defect reports; engage on M/L projects in Phase 7 and defect fix-retest loops.
 - `code-reviewer`: Owns independent diff review for conventions, architecture fit, logic, security, performance, and test coverage before merging; engage in Phase 6 on all tiers (also handles acceptance on S projects).
-- `acceptance`: Owns independent final verification against confirmed requirements and per-feature acceptance criteria (`pass` / `partial` / `fail` / `fix-and-retest`) from fresh evidence; engage in Phase 8 on M/L projects.
+- `acceptance`: Owns independent final verification against confirmed requirements and per-feature acceptance criteria (`pass` / `partial` / `fail` / `fix-and-retest`) from fresh evidence; engage in Phase 8 on M/L projects. Also the **system-level safety lead**: owns system-level/integration checks, runs (or demands) the full suite after multi-task chains, answers Tested/Detected/Fixed-by-named-owner at every acceptance, and may block acceptance on system-level grounds even when declared checks pass.
 - `team-orchestration`: Owns single high-difficulty task deliberation ("supervisor–advisors–worker–reviewer" council) and advisor panel selection; engage when `chief-architect` convenes major design reviews or a hard task requires council alignment.
 - `cost-efficient-ai-development`: Owns task risk scoring, capability-based model routing, token/USD budgets, failure classification, and evidence-based model escalation; engage across Phases 3–7 for every worker dispatch.
+
+**Safety seats do not overlap:** the coordinator (`chief-architect`) publishes and maintains the Safety & Integration Spec; the system-level safety lead (`acceptance`) verifies against it and may block on system-level grounds. Neither seat does the other's job or the worker's job. The published spec is mounted into dispatches with `--doc`.
 
 ## Project Knowledge Base (`docs/team/`)
 
@@ -138,6 +140,7 @@ Use `cost-efficient-ai-development` for routing, budget limits, failure classifi
 
 - `templates/requirements-spec.md` — Phase 1 requirements specification.
 - `templates/tech-design-pack.md` — Phase 2 technical design pack (single-file default for small/medium projects).
+- `templates/safety-spec.md` — standing Safety & Integration Spec the coordinator publishes per project and mounts into dispatches.
 - `templates/dev-task.md` — Phase 4 development task contract.
 - `templates/defect-report.md` — Phase 7 defect report for failing or regressed behavior.
 - `templates/acceptance-report.md` — Phase 8 final acceptance report and verdict.
