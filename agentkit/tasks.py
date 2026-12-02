@@ -42,6 +42,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
+from . import supervisor as SV
 from . import verify as V
 from .config import config_error, load_config, model_configured, saved_credentials_allowed
 from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, require_config, room_for
@@ -2128,6 +2129,157 @@ def _ids(root: Path, ids: list) -> list:
     return [load(root, i)["id"] for i in ids]
 
 
+# ---------------------------------------------------------------- external stall supervisor (fix C part 2b, #34)
+
+SUPERVISOR_CHECK_SECONDS = 30.0  # at most one supervisor check per task per 30 s
+DEFAULT_PER_ROUND_COST = 30.0  # seconds; only used before a segment has any measured round
+
+
+def _supervisor_kill(pid) -> None:
+    """Kill a segment's whole process group (the same pattern ``recover`` uses)."""
+    try:
+        os.killpg(int(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _snapshot_dict(snap) -> dict:
+    return {"transcript_bytes": snap.transcript_bytes, "transcript_mtime": snap.transcript_mtime,
+            "diff_fingerprint": snap.diff_fingerprint}
+
+
+def _snapshot_from(record):
+    if not isinstance(record, dict):
+        return None
+    try:
+        return SV.Snapshot(int(record["transcript_bytes"]), float(record["transcript_mtime"]),
+                           str(record["diff_fingerprint"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def supervise_one(root: Path, task: dict, now, *, kill=None, resume_fn=None) -> Optional[dict]:
+    """Decide from outside whether one running segment is stalled (issue #34).
+
+    Growth-only signals (transcript bytes/mtime + worktree diff fingerprint) from
+    ``agentkit.supervisor``; process liveness is never treated as progress. On a
+    confirmed stall at 2x the expected segment time: kill the process group, let
+    ``recover`` mark the task interrupted, then either resume it (up to
+    ``MAX_SUPERVISOR_RESUMES``) or fail it with the stall evidence bundle.
+    ``kill`` and ``resume_fn`` are injectable so tests need no processes.
+    """
+    S = SV
+
+    if not task or task.get("status") != "running" or not task.get("id"):
+        return None
+    cfg = load_config(root)
+    wcfg = cfg.get("worker") or {}
+    enabled = wcfg.get("supervisor_enabled", True)
+    if enabled is False or (isinstance(enabled, str) and enabled.strip().lower() == "false"):
+        return None
+    tid = task["id"]
+    try:
+        now = float(now)
+    except (TypeError, ValueError):
+        return None
+    last_check = task.get("supervisor_last_check")
+    try:
+        if last_check is not None and now - float(last_check) < SUPERVISOR_CHECK_SECONDS:
+            return None
+    except (TypeError, ValueError):
+        pass
+    d = tpath(root, tid)
+    current = S.snapshot(d / "transcript.jsonl", root / task["worktree"])
+    previous = _snapshot_from(task.get("supervisor_snapshot"))
+    fields = {"supervisor_last_check": now, "supervisor_snapshot": _snapshot_dict(current)}
+    try:
+        last_growth = float(task.get("supervisor_last_growth") or task.get("started") or now)
+    except (TypeError, ValueError):
+        last_growth = now
+    if task.get("supervisor_last_growth") is None:
+        fields["supervisor_last_growth"] = last_growth
+    if S.advanced(previous, current):
+        last_growth = now
+        fields["supervisor_last_growth"] = now
+        growth_times = list(task.get("supervisor_growth_times") or [])
+        growth_times.append(now)
+        fields["supervisor_growth_times"] = growth_times[-10:]
+    try:
+        rounds = int(task.get("rounds") or 0)
+    except (TypeError, ValueError):
+        rounds = 0
+    try:
+        started = float(task.get("started") or now)
+    except (TypeError, ValueError):
+        started = now
+    elapsed = max(0.0, now - started)
+    per_round = elapsed / rounds if rounds > 0 and elapsed > 0 else DEFAULT_PER_ROUND_COST
+    backend = task.get("backend", "builtin")
+    try:
+        max_rounds = int(((cfg.get("workers") or {}).get(backend) or {}).get("max_rounds")
+                         or wcfg.get("max_rounds") or 40)
+    except (TypeError, ValueError):
+        max_rounds = 40
+    max_rounds = max(1, max_rounds)
+    task_size = max(1, len(str(task.get("goal") or "")))
+    baseline = S.expected_seconds(task_size, max_rounds, per_round)
+    try:
+        backoff_until = float(task["backoff_until"]) if task.get("backoff_until") is not None else None
+    except (TypeError, ValueError):
+        backoff_until = None
+    verdict = S.check(now, last_growth, baseline, backoff_until)
+    fields["supervisor_verdict"] = verdict
+    if verdict != "stalled":
+        update(root, tid, **fields)
+        return {"id": tid, "verdict": verdict, "action": "none"}
+    pid = task.get("pid")
+    if not pid:
+        update(root, tid, **fields)
+        return {"id": tid, "verdict": verdict, "action": "no-pid"}
+    killer = kill or _supervisor_kill
+    killer(pid)
+    try:
+        recover(root)
+    except Exception:
+        pass
+    fresh = load(root, tid)
+    if fresh.get("status") in ACTIVE:
+        # the kill did not take effect; do not count it as a stall action
+        fresh.update(fields)
+        save(root, fresh)
+        return {"id": tid, "verdict": verdict, "action": "kill-failed"}
+    evidence = S.stall_evidence(now=now, last_growth_time=last_growth, baseline=baseline, current=current,
+                                growth_times=task.get("supervisor_growth_times") or (),
+                                log_path=d / "worker.log")
+    decision = S.resume_decision(fresh, evidence)
+    if decision.get("action") == "resume":
+        S.record_resume(fresh, decision)
+        fresh.update(fields)
+        fresh["supervisor_last_growth"] = now  # the resumed segment starts its own clock
+        save(root, fresh)
+        runner = resume_fn or resume
+        args = SimpleNamespace(ids=[tid], model=None, backend=None, budget_tokens=None,
+                               budget_usd=None, budget_minutes=None)
+        try:
+            runner(Ctx(root=root, cwd=root, config=load_config(root)), args)
+        except Exception:
+            pass  # interrupted is recoverable by hand; never break the wait loop
+        return {"id": tid, "verdict": verdict, "action": "resume",
+                "supervisor_resumes": S.supervisor_resumes(fresh)}
+    fresh.update(fields)
+    fresh.update(status="failed", ended=now, error_code="AK-STALL", component="supervisor",
+                 reason=(f"stalled: no growth for {round(now - last_growth)}s "
+                         f"(baseline {round(baseline)}s, supervisor resume cap reached)"),
+                 stall_evidence=evidence)
+    save(root, fresh)
+    try:
+        EventLog(root, tid, "task").emit("stalled", step=fresh.get("rounds"), component="supervisor",
+                                         error_code="AK-STALL", action="fail")
+    except Exception:
+        pass
+    return {"id": tid, "verdict": verdict, "action": "fail", "evidence": evidence}
+
+
 def cmd_task(ctx: Ctx, a) -> Result:
     root = ctx.root
     sub = a.task_cmd
@@ -2156,6 +2308,13 @@ def cmd_task(ctx: Ctx, a) -> Result:
         while True:
             if not config_bad:
                 schedule(root)
+                for tid in a.ids:
+                    try:
+                        cur = load(root, tid)
+                        if cur.get("status") == "running":
+                            supervise_one(root, cur, time.time())
+                    except Exception:
+                        pass
             ts = [load(root, i) for i in a.ids]
             if all(t["status"] in TERMINAL for t in ts) or time.monotonic() >= deadline:
                 break
