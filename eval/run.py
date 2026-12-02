@@ -259,7 +259,7 @@ def table(rows: list, title: str) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m eval.run")
     ap.add_argument("--real", action="store_true", help="worker mode against a real model (needs --base-url etc.)")
-    ap.add_argument("--backend", choices=["builtin", "codex", "opencode", "qoder", "cursor"], default="builtin",
+    ap.add_argument("--backend", choices=["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"], default="builtin",
                     help="worker backend; external backends require --worker-config and run serially")
     ap.add_argument("--base-url")
     ap.add_argument("--model-id")

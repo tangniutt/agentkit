@@ -77,8 +77,9 @@ def cmd_doctor(ctx: Ctx, a) -> Result:
     checks.append(_check("sandbox_network_policy", network_ok, network_label,
                          "use true, false, or an array of bare hostnames/IP addresses"))
     from . import codeintel
-    from .backends import (codex_available, codex_config, cursor_available, cursor_config,
-                           opencode_available, opencode_config, qoder_available, qoder_config, qoder_config_dir)
+    from .backends import (claude_code_available, claude_code_config, codex_available, codex_config,
+                           cursor_available, cursor_config, opencode_available, opencode_config, qoder_available,
+                           qoder_config, qoder_config_dir)
 
     saved_allowed = saved_credentials_allowed(ctx.config)
     checks.append(_check("saved_credentials", True,
@@ -118,6 +119,18 @@ def cmd_doctor(ctx: Ctx, a) -> Result:
         cavail = cursor_available(ctx.config)
         checks.append(_check("cursor_backend", cavail, "configured; CURSOR_API_KEY required" if cavail else "not found",
                              "set workers.cursor.command, install Cursor CLI, then set CURSOR_API_KEY"))
+    if claude_code_config(ctx.config):
+        aavail = claude_code_available(ctx.config)
+        akey = str(claude_code_config(ctx.config).get("key_env") or "")
+        if akey and not os.environ.get(akey):
+            afix = f"export {akey}=..."
+        elif akey:
+            afix = None
+        else:
+            afix = "optional: set workers.claude_code.key_env or use the Claude Code CLI's own saved login"
+        checks.append(_check("claude_code_backend", aavail,
+                             "configured" + (f"; {akey} required" if akey else "; CLI saved login") if aavail else "not found",
+                             "set workers.claude_code.command or install Claude Code CLI" if not aavail else afix))
     ccfg = ctx.config.get("codeintel") or {}
     cmode = codeintel._backend(ccfg)
     checks.append(_check("codeintel", cmode != "xerj" or codeintel.xerj_available(ccfg),
@@ -151,14 +164,15 @@ def cmd_doctor(ctx: Ctx, a) -> Result:
     if ctx.config.get("_error"):
         checks.append(_check("config_parse", False, ctx.config["_error"][:160], "fix the TOML syntax in .agentkit/config.toml"))
     external = bool(codex_config(ctx.config) or opencode_config(ctx.config) or qoder_config(ctx.config)
-                    or cursor_config(ctx.config))
+                    or cursor_config(ctx.config) or claude_code_config(ctx.config))
     dispatch = (bool(model) or external) and os.name == "posix"
     by_name = {check["name"]: check for check in checks}
     direct_required = {"python>=3.10", "write_permission", "disk_space", "config_parse", "config_values"}
     direct_ready = all(check["ok"] for check in checks if check["name"] in direct_required)
     worker_ready = any(by_name.get(f"model:{name}", {}).get("ok", False) for name in all_models(ctx.config))
     for backend, table in (("codex", codex_config(ctx.config)), ("opencode", opencode_config(ctx.config)),
-                           ("qoder", qoder_config(ctx.config)), ("cursor", cursor_config(ctx.config))):
+                           ("qoder", qoder_config(ctx.config)), ("cursor", cursor_config(ctx.config)),
+                           ("claude_code", claude_code_config(ctx.config))):
         if table:
             worker_ready = worker_ready or by_name.get(f"{backend}_backend", {}).get("ok", False)
     dispatch_ready = bool(dispatch and direct_ready and worker_ready and

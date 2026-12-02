@@ -69,13 +69,24 @@ allow_unsandboxed = false  # test-only escape hatch; keep false in production
 
 [workers.cursor]
 command = ["agent"]     # official Cursor CLI; used when transport = "cli"
-transport = "cli"       # cli | sdk; sdk requires the optional cursor-sdk package
+transport = "cli"      # cli | sdk; sdk requires the optional cursor-sdk package
 model = ""             # optional Cursor model id; required when transport = "sdk"
 key_env = "CURSOR_API_KEY"
 config_dir = ""        # empty uses XDG_CONFIG_HOME/agentkit/cursor; never store credentials here
 max_rounds = 40
 allow_unsandboxed = false
 # CLI stream-json has no token/cost fields; SDK reports usage when the runtime provides it.
+
+[workers.claude_code]
+command = ["claude"]   # official Claude Code CLI (or a launcher serving the Anthropic API); argv, never a shell string
+model = ""             # optional default Claude Code model id (aliases like sonnet are accepted)
+key_env = ""           # optional env var whose value is passed as ANTHROPIC_API_KEY
+allowed_tools = "Read,Glob,Grep,Edit,Write,Bash"
+max_rounds = 40
+price_in = 0.0         # optional fallback USD per million input tokens
+price_out = 0.0        # optional fallback USD per million output tokens
+cost_known = false     # true only when this CLI's reported cost is confirmed to be authoritative
+allow_unsandboxed = false  # test-only escape hatch; keep false in production
 
 [sandbox]
 mode = "auto"          # auto | required: fail closed without bubblewrap; policy: explicit no process jail; off: test-only

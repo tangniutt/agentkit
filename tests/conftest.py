@@ -10,6 +10,9 @@ import pytest
 
 KEYS = {"ok", "data", "error", "truncated", "next"}
 
+# the checkout this test file belongs to; subprocesses must import THIS code
+WORKTREE_ROOT = Path(__file__).resolve().parent.parent
+
 # tests (and in-process eval runs) must never write the uninstall registry into the real home
 import tempfile as _tempfile  # noqa: E402
 
@@ -26,6 +29,10 @@ class AK:
         if budget is not None:
             argv += ["--budget", str(budget)]
         e = dict(self.env)
+        # The subprocess runs with cwd in a tmp dir, so an editable install would resolve
+        # to whichever checkout registered it. Force it to import this checkout instead
+        # (both by prepending PYTHONPATH and, for python -m, by running from the root).
+        e["PYTHONPATH"] = os.pathsep.join(p for p in (str(WORKTREE_ROOT), e.get("PYTHONPATH")) if p)
         if env:
             e.update(env)
         p = subprocess.run(argv, cwd=str(cwd or self.cwd), input=stdin, capture_output=True, text=True,
