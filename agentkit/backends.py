@@ -143,6 +143,36 @@ def cursor_config(cfg: dict) -> dict:
     return ((cfg or {}).get("workers") or {}).get("cursor") or {}
 
 
+def claude_code_config(cfg: dict) -> dict:
+    return ((cfg or {}).get("workers") or {}).get("claude_code") or {}
+
+
+def claude_code_available(cfg: dict) -> bool:
+    try:
+        command = _command(claude_code_config(cfg), "claude_code", "claude")
+    except ValueError:
+        return False
+    return shutil.which(command[0]) is not None or Path(command[0]).is_file()
+
+
+def claude_code_prices(cfg: dict) -> tuple[float, float]:
+    table = claude_code_config(cfg)
+    try:
+        prices = float(table.get("price_in") or 0), float(table.get("price_out") or 0)
+    except (TypeError, ValueError) as e:
+        raise ValueError("workers.claude_code prices must be non-negative numbers") from e
+    if any(x < 0 for x in prices):
+        raise ValueError("workers.claude_code prices must be non-negative numbers")
+    return prices
+
+
+def claude_code_usd_budget_known(cfg: dict) -> bool:
+    declared = claude_code_config(cfg).get("cost_known", False)
+    if not isinstance(declared, bool):
+        raise ValueError("workers.claude_code.cost_known must be true or false")
+    return declared or any(claude_code_prices(cfg))
+
+
 def cursor_available(cfg: dict) -> bool:
     table = cursor_config(cfg)
     transport = str(table.get("transport") or "cli")
@@ -206,6 +236,9 @@ def backend_capabilities(name: str, cfg: Optional[dict] = None, transport: Optio
         return _capabilities(name, "sdk" if sdk else "jsonl", headless=True, streaming=True,
                              session_resume=True, api_key=True, usage_reporting=sdk,
                              cost_reporting=sdk, cancel=True)
+    if name == "claude_code":
+        return _capabilities(name, "jsonl", headless=True, streaming=True, session_resume=True,
+                             api_key=True, usage_reporting=True, cost_reporting=False, cancel=True)
     raise ValueError(f"unknown worker backend: {name}")
 
 
@@ -1158,6 +1191,249 @@ class QoderBackend:
         if not self.completed:
             return Outcome("failed", "qodercli ended without a successful result", code="AK-MODEL-BAD-RESPONSE")
         return Outcome("submitted", "qodercli completed", claim=self.claim)
+
+
+class ClaudeCodeBackend:
+    """Official Claude Code CLI, headless (`claude -p`) with streaming JSON events."""
+
+    name = "claude_code"
+
+    def capabilities(self) -> dict:
+        return backend_capabilities(self.name)
+
+    def __init__(self, cfg: dict, task: dict, worktree: Path, task_dir: Path, *,
+                 credential_env: str = "", credential_value: str = "",
+                 on_progress: Callable[[dict], None] = lambda d: None,
+                 check_stop: Callable[[], Optional[str]] = lambda: None,
+                 events=None, max_rounds: int = 40):
+        self.cfg = claude_code_config(cfg)
+        self.credential_env = credential_env
+        self.credential_value = credential_value
+        self.task = task
+        self.worktree = worktree
+        self.task_dir = task_dir
+        self.on_progress = on_progress
+        self.check_stop = check_stop
+        self.events = events
+        self.max_rounds = max(1, int(max_rounds))
+        table = self.cfg
+        self.price_in = float(table.get("price_in") or 0) if "price_in" in table else claude_code_prices(cfg)[0]
+        self.price_out = float(table.get("price_out") or 0) if "price_out" in table else claude_code_prices(cfg)[1]
+        self.declared_cost_known = table.get("cost_known", False)
+        if not isinstance(self.declared_cost_known, bool):
+            raise ValueError("workers.claude_code.cost_known must be true or false")
+        allowed = table.get("allowed_tools", "Read,Glob,Grep,Edit,Write,Bash")
+        if not isinstance(allowed, str):
+            raise ValueError("workers.claude_code.allowed_tools must be a comma-separated string")
+        self.allowed_tools = allowed.strip()
+        prior = task.get("prior") or {}
+        self.tokens_in = int(prior.get("tokens_in") or 0)
+        self.tokens_out = int(prior.get("tokens_out") or 0)
+        self.usd = float(prior.get("usd") or 0)
+        self.prior_usd = self.usd
+        self.cost_known = (bool(self.price_in or self.price_out) or bool(self.declared_cost_known)) and \
+            bool(task.get("cost_known", True))
+        self.rounds = int(prior.get("rounds") or 0)
+        self.compactions = 0
+        self.repairs = 0
+        self.denied: list = []
+        self.last_component = "claude_code"
+        self.last_step = 0
+        self.session_id = str(task.get("backend_session") or "")
+        self.turn_id = ""
+        self.item_id = ""
+        self.initialized = False
+        self.completed = False
+        self.claim = ""
+        self.error = ""
+
+    def stats(self) -> dict:
+        return {"rounds": self.rounds, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
+                "usd": round(self.usd, 6), "cost_known": self.cost_known,
+                "compactions": self.compactions, "repairs": self.repairs,
+                "compression": {"deduped": 0, "aged": 0, "saved_chars": 0, "style": "off", "backend": "claude_code"}}
+
+    def _ev(self, event: str, **extra):
+        self.last_step = self.rounds
+        extra.setdefault("session_id", self.session_id or None)
+        extra.setdefault("turn_id", self.turn_id or None)
+        extra.setdefault("item_id", self.item_id or None)
+        if self.events is not None:
+            self.events.emit(event, component="claude_code", step=self.rounds, **extra)
+
+    def _prompt(self, brief: str, resume: Optional[str]) -> str:
+        task = self.task
+        lines = [
+            "You are an AgentKit external worker running in an isolated git worktree.",
+            "Make the smallest change that satisfies the goal. Do not commit or push.",
+            "Run the acceptance checks yourself; AgentKit will independently re-run them.",
+            "",
+            "GOAL:",
+            task["goal"],
+            "",
+            "ACCEPTANCE CHECKS:",
+            *[f"- {c}" for c in task.get("checks") or []],
+            "",
+            "ALLOWED PATHS: " + (", ".join(task.get("allow") or []) or "(any)"),
+            "",
+            "PROJECT MEMORY (brief):",
+            brief or "(none)",
+        ]
+        if resume:
+            lines += ["", "RESUME CONTEXT:", resume]
+        return "\n".join(lines) + "\n"
+
+    def _over_budget(self) -> Optional[str]:
+        budget = self.task.get("budget") or {}
+        if budget.get("tokens") and self.tokens_in + self.tokens_out >= int(budget["tokens"]):
+            return "budget"
+        if budget.get("usd") and self.cost_known and self.usd >= float(budget["usd"]):
+            return "budget"
+        return None
+
+    @staticmethod
+    def _number(value) -> float:
+        try:
+            number = float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, number) if math.isfinite(number) else 0.0
+
+    @staticmethod
+    def _result_message(event: dict, fallback: str) -> str:
+        data = event.get("result")
+        if isinstance(data, dict):
+            return str(data.get("message") or data.get("error") or fallback)
+        return str(data or event.get("error") or fallback)
+
+    def _consume(self, event: dict):
+        kind = event.get("type")
+        session = str(event.get("session_id") or "")
+        if session and session != self.session_id:
+            self.session_id = session
+            self._ev("backend_session", session_id=session)
+        if kind == "system" and event.get("subtype") == "init":
+            self.initialized = True
+            self._ev("backend_init", model=str(event.get("model") or ""),
+                     tools=list(event.get("tools") or []),
+                     permission_mode=str(event.get("permissionMode") or ""))
+        elif kind == "assistant":
+            self.rounds += 1
+            message = event.get("message") or {}
+            self.turn_id = str(message.get("id") or event.get("uuid") or
+                              f"{self.session_id or 'claude_code'}:turn:{self.rounds}")
+            self.item_id = ""
+            self._ev("model_call")
+            self.on_progress(self.stats())
+            for part in message.get("content") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    self.item_id = str(part.get("id") or self.item_id)
+                    self.claim = str(part.get("text") or "")[:500]
+                elif part.get("type") == "tool_use":
+                    self.item_id = str(part.get("id") or self.item_id)
+                    self._ev("tool", tool=str(part.get("name") or "unknown"), status="requested")
+            if self.rounds > self.max_rounds:
+                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds", code="AK-WORKER-ROUNDS")
+        elif kind == "result":
+            self.completed = True
+            usage = event.get("usage") or {}
+            current_in = int(self._number(usage.get("input_tokens")) + self._number(usage.get("cache_read_input_tokens")) +
+                             self._number(usage.get("cache_creation_input_tokens")))
+            current_out = int(self._number(usage.get("output_tokens")))
+            self.tokens_in += current_in
+            self.tokens_out += current_out
+            reported = self._number(event.get("total_cost_usd"))
+            if reported > 0:
+                self.usd += reported
+                self.cost_known = True
+            elif self.price_in or self.price_out:
+                self.usd += (current_in * self.price_in + current_out * self.price_out) / 1_000_000
+                self.cost_known = True
+            elif not self.declared_cost_known:
+                self.cost_known = False
+            self.item_id = ""
+            self._ev("model_usage", input_tokens=self.tokens_in, output_tokens=self.tokens_out,
+                     cached_input_tokens=int(self._number(usage.get("cache_read_input_tokens"))),
+                     reported_cost=self._number(event.get("total_cost_usd")), usd=round(self.usd, 6))
+            self.on_progress(self.stats())
+            if event.get("subtype") == "error_max_turns":
+                return Outcome("stopped", "claude code reached max turns", stopped="rounds", code="AK-WORKER-ROUNDS")
+            if event.get("is_error") or event.get("subtype") != "success":
+                return _failure(self._result_message(event, f"claude code result: {event.get('subtype')}"))
+            self.claim = str(event.get("result") or self.claim)[:500]
+            over = self._over_budget()
+            if over:
+                return Outcome("stopped", "budget exceeded", stopped=over, code="AK-BUDGET")
+        return None
+
+    def run(self, brief: str, resume: Optional[str] = None) -> Outcome:
+        command = _command(self.cfg, "claude_code", "claude")
+        model = str(self.task.get("model") or self.cfg.get("model") or "").strip()
+        args = [*command, "-p", self._prompt(brief, resume), "--output-format", "stream-json", "--verbose"]
+        if self.allowed_tools:
+            args += ["--allowedTools", self.allowed_tools]
+        if self.max_rounds:
+            args += ["--max-turns", str(self.max_rounds)]
+        if model:
+            args += ["--model", model]
+        if self.session_id and self.task.get("resumes"):
+            args += ["--resume", self.session_id]
+        env = dict(os.environ)
+        if self.credential_value:
+            env["ANTHROPIC_API_KEY"] = self.credential_value
+        elif self.credential_env and os.environ.get(self.credential_env):
+            env["ANTHROPIC_API_KEY"] = os.environ[self.credential_env]
+        else:
+            key_env = str(self.cfg.get("key_env") or "")
+            if key_env and os.environ.get(key_env):
+                env["ANTHROPIC_API_KEY"] = os.environ[key_env]
+        stopped = self.check_stop()
+        if stopped:
+            return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
+                           code="AK-TASK-CANCELLED" if stopped == "cancelled" else "AK-BUDGET")
+        event_log = self.task_dir / "claude-code-events.jsonl"
+        err_log = self.task_dir / "claude-code-stderr.log"
+        with open(err_log, "wb") as err, open(event_log, "a", encoding="utf-8") as transcript:
+            proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=err, env=env,
+                                    start_new_session=os.name == "posix")
+            try:
+                for raw in proc.stdout:
+                    stop = self.check_stop()
+                    if stop:
+                        return Outcome("stopped", f"stopped: {stop}", stopped=stop,
+                                       code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET")
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    transcript.write(redact_text(line) + "\n")
+                    transcript.flush()
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    outcome = self._consume(event)
+                    if outcome:
+                        return outcome
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    CodexBackend._kill(proc)
+                    return Outcome("paused", "claude did not exit after its event stream", code="AK-MODEL-TIMEOUT")
+            finally:
+                CodexBackend._kill(proc)
+        if self.error:
+            return _failure(self.error)
+        if proc.returncode != 0:
+            tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
+            return Outcome("failed", f"claude exited {proc.returncode}: {tail}".strip()[:500], code="AK-WORKER-CRASH")
+        if not self.completed:
+            return Outcome("failed", "claude ended without a result event", code="AK-MODEL-BAD-RESPONSE")
+        return Outcome("submitted", "claude code completed", claim=self.claim)
 
 
 class CursorBackend:

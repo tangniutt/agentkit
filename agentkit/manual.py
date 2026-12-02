@@ -110,7 +110,7 @@ SPEC: dict = {
     "task resume": {"do": "resume; batch paused",
                     "out": "id,status,resumes,handoff?,models? (next: task wait)",
                     "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit task resume t1a2b3c"},
-    "task handoff": {"do": "handoff; keep budgets",
+    "task handoff": {"do": "handoff; keep budgets; --backend claude_code for big tasks",
                      "out": "id,status,resumes,from_model,to_model,handoffs",
                      "err": ["AK-TASK-STATE", "AK-BUDGET"],
                      "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit task handoff t1a2b3c --model worker-b"},

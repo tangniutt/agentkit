@@ -316,8 +316,8 @@ def test_mcp_legacy_initialize_and_current_tools(repo):
             assert "required" not in tool["inputSchema"]
             assert tool["annotations"]["readOnlyHint"] is False
     schemas = {t["name"]: t["inputSchema"] for t in tools}
-    assert schemas["agentkit_task_create"]["properties"]["backend"]["enum"] == ["builtin", "codex", "opencode", "qoder", "cursor"]
-    assert schemas["agentkit_task_handoff"]["properties"]["backend"]["enum"] == ["builtin", "codex", "opencode", "qoder", "cursor"]
+    assert schemas["agentkit_task_create"]["properties"]["backend"]["enum"] == ["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"]
+    assert schemas["agentkit_task_handoff"]["properties"]["backend"]["enum"] == ["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"]
     assert schemas["agentkit_credential_show"]["required"] == ["target"]
     assert schemas["agentkit_credential_revoke"]["required"] == ["target"]
 
@@ -336,7 +336,7 @@ def test_mcp_tool_call_resource_and_errors(repo):
     assert "ok" in out[0]["result"]["structuredContent"]
     capabilities = json.loads(out[1]["result"]["contents"][0]["text"])
     assert "agentkit_doctor" in capabilities["tools"]
-    assert set(capabilities["backends"]) == {"builtin", "codex", "opencode", "qoder", "cursor"}
+    assert set(capabilities["backends"]) == {"builtin", "codex", "opencode", "qoder", "cursor", "claude_code"}
     assert capabilities["backends"]["cursor"]["usage_reporting"] is False
     assert capabilities["backend_variants"]["cursor_cli"]["usage_reporting"] is False
     assert capabilities["backend_variants"]["cursor_sdk"]["usage_reporting"] is True

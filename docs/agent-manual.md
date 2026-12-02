@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1758 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4974 tokens).
+JSON form: `agentkit manual` (overview, ~1759 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4980 tokens).
 
 ## Quick start (supervisor)
 
@@ -587,7 +587,7 @@ resume; batch paused
 
 ### `agentkit task handoff`
 
-handoff; keep budgets
+handoff; keep budgets; --backend claude_code for big tasks
 
 | arg | type | default | notes |
 |---|---|---|---|

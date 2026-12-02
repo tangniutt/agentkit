@@ -341,12 +341,14 @@ def schedule(root: Path) -> None:
             if smode not in ("off", "policy"):
                 try:
                     backend = t.get("backend", "builtin")
-                    if backend in ("codex", "opencode", "qoder", "cursor"):
-                        from .backends import codex_config, cursor_config, opencode_config, qoder_config
+                    if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
+                        from .backends import (claude_code_config, codex_config, cursor_config,
+                                               opencode_config, qoder_config)
 
                         backend_cfg = (codex_config(cfg) if backend == "codex" else
                                        opencode_config(cfg) if backend == "opencode" else
-                                       qoder_config(cfg) if backend == "qoder" else cursor_config(cfg))
+                                       qoder_config(cfg) if backend == "qoder" else
+                                       claude_code_config(cfg) if backend == "claude_code" else cursor_config(cfg))
                         _check_credential_policy(cfg, backend, backend_cfg, root, "schedule", t["id"])
                     domains = S.network_domains(cfg)
                     import agentkit
@@ -601,11 +603,12 @@ def selected_worker_env(cfg: dict, backend: str, model: str, *, include_secret: 
         if all_models(cfg):
             source = pick(cfg, model).key_env
     else:
-        from .backends import codex_config, cursor_config, opencode_config, qoder_config
+        from .backends import claude_code_config, codex_config, cursor_config, opencode_config, qoder_config
 
         wcfg = (codex_config(cfg) if backend == "codex" else
                 opencode_config(cfg) if backend == "opencode" else
-                qoder_config(cfg) if backend == "qoder" else cursor_config(cfg))
+                qoder_config(cfg) if backend == "qoder" else
+                claude_code_config(cfg) if backend == "claude_code" else cursor_config(cfg))
         if backend == "qoder":
             dedicated = str(wcfg.get("key_env") or "")
             source = dedicated if dedicated and os.environ.get(dedicated) else "QODER_PERSONAL_ACCESS_TOKEN"
@@ -702,11 +705,19 @@ def _check_credential_policy(cfg: dict, backend: str, wcfg: dict, root: Path, co
         path = Path(str(wcfg["config_dir"])).expanduser()
         path = path.resolve() if path.is_absolute() else (root / path).resolve()
         _check_backend_config_dir(path, root, "Cursor", allowed)
+    elif backend == "claude_code":
+        key_env = str(wcfg.get("key_env") or "")
+        if key_env and not os.environ.get(key_env):
+            raise AKError(f"environment variable {key_env} is not set",
+                          "Claude Code receives its dedicated key as ANTHROPIC_API_KEY; "
+                          "without one it uses the CLI's own saved login",
+                          f"export {key_env}=...  then  agentkit task {command} {tid} --backend claude_code"
+                          .replace("  ", " "), code="AK-MODEL-KEYENV")
 
 
 def _credential_descriptor(cfg: dict, backend: str, model: str, root: Path) -> dict | None:
     from . import credentials as C
-    from .backends import codex_config, cursor_config, opencode_config, opencode_state_paths, qoder_config, qoder_config_dir
+    from .backends import claude_code_config, codex_config, cursor_config, opencode_config, opencode_state_paths, qoder_config, qoder_config_dir
     from .models import all_models, pick
 
     provider, auth_kind, ref_kind, ref = backend, "api_key", "env", ""
@@ -720,7 +731,8 @@ def _credential_descriptor(cfg: dict, backend: str, model: str, root: Path) -> d
     else:
         wcfg = (codex_config(cfg) if backend == "codex" else
                 opencode_config(cfg) if backend == "opencode" else
-                qoder_config(cfg) if backend == "qoder" else cursor_config(cfg))
+                qoder_config(cfg) if backend == "qoder" else
+                claude_code_config(cfg) if backend == "claude_code" else cursor_config(cfg))
         if backend == "qoder":
             dedicated = str(wcfg.get("key_env") or "")
             if dedicated and os.environ.get(dedicated):
@@ -830,11 +842,12 @@ def _ensure_task_credential(root: Path, cfg: dict, task: dict, *, allow_bind: bo
 
 
 def _strip_worker_credentials(cfg: dict, backend: str, model: str, root: Path) -> None:
-    from .backends import codex_config, cursor_config, opencode_config, qoder_config
+    from .backends import claude_code_config, codex_config, cursor_config, opencode_config, qoder_config
     from .models import all_models
 
     names = {m.key_env for m in all_models(cfg).values() if m.key_env}
-    for table in (codex_config(cfg), opencode_config(cfg), qoder_config(cfg), cursor_config(cfg)):
+    for table in (codex_config(cfg), opencode_config(cfg), qoder_config(cfg), cursor_config(cfg),
+                  claude_code_config(cfg)):
         key_env = str(table.get("key_env") or "")
         if key_env:
             names.add(key_env)
@@ -953,8 +966,9 @@ def create(ctx: Ctx, a) -> dict:
 
     cfg = ctx.config
     backend = getattr(a, "backend", "builtin") or "builtin"
-    if backend not in ("builtin", "codex", "opencode", "qoder", "cursor"):
-        raise AKError("unknown worker backend", "use builtin, codex, opencode, qoder or cursor", "agentkit task create --help", code="AK-USAGE")
+    if backend not in ("builtin", "codex", "opencode", "qoder", "cursor", "claude_code"):
+        raise AKError("unknown worker backend", "use builtin, codex, opencode, qoder, cursor or claude_code",
+                      "agentkit task create --help", code="AK-USAGE")
     if backend == "builtin" and (not model_configured(cfg) or not M.all_models(cfg)):
         raise AKError(
             "direct mode: no worker model configured",
@@ -984,11 +998,11 @@ def create(ctx: Ctx, a) -> dict:
     except ValueError as e:
         raise AKError(str(e), "fix [sandbox] network allowlist", "agentkit doctor", code="AK-CONFIG")
     spec = None
-    if backend in ("codex", "opencode", "qoder", "cursor"):
+    if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
         from . import backends as B
         from . import sandbox as S
 
-        label = backend.capitalize()
+        label = "Claude Code" if backend == "claude_code" else backend.capitalize()
         wcfg = getattr(B, f"{backend}_config")(cfg)
         if not getattr(B, f"{backend}_available")(cfg):
             raise AKError(f"{backend} executable not found", f"set workers.{backend}.command or install {label} CLI",
@@ -1018,6 +1032,8 @@ def create(ctx: Ctx, a) -> dict:
                 B.opencode_usd_budget_known(cfg)
             elif backend == "qoder":
                 B.qoder_usd_budget_known(cfg)
+            elif backend == "claude_code":
+                B.claude_code_usd_budget_known(cfg)
         except ValueError as e:
             raise AKError(str(e), f"fix [workers.{backend}]", "agentkit doctor", code="AK-CONFIG")
     else:
@@ -1042,12 +1058,14 @@ def create(ctx: Ctx, a) -> dict:
         raise AKError("Cursor stream-json does not report token usage",
                       "use --budget-minutes; token budgets require a backend with usage events",
                       "agentkit task create --help", code="AK-USAGE")
-    if backend in ("codex", "opencode", "qoder", "cursor") and budget["usd"]:
+    if backend in ("codex", "opencode", "qoder", "cursor", "claude_code") and budget["usd"]:
         from . import backends as B
 
         known = (any(B.codex_prices(cfg)) if backend == "codex" else
                  B.opencode_usd_budget_known(cfg) if backend == "opencode" else
-                 B.qoder_usd_budget_known(cfg) if backend == "qoder" else B.cursor_usd_budget_known(cfg))
+                 B.qoder_usd_budget_known(cfg) if backend == "qoder" else
+                 B.claude_code_usd_budget_known(cfg) if backend == "claude_code" else
+                 B.cursor_usd_budget_known(cfg))
         if not known:
             raise AKError(f"{backend.capitalize()} cost is unknown",
                           f"configure workers.{backend}.price_in/price_out or remove --budget-usd",
@@ -1248,13 +1266,14 @@ def run_task(root: Path, tid: str) -> None:
     if credential_value:
         register_secret(credential_value)
     spec = None
-    if backend in ("codex", "opencode", "qoder", "cursor"):
-        from .backends import codex_config, cursor_config, opencode_config, qoder_config
+    if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
+        from .backends import claude_code_config, codex_config, cursor_config, opencode_config, qoder_config
 
         clean = scrubbed_env(cfg)
         wcfg = (codex_config(cfg) if backend == "codex" else
                 opencode_config(cfg) if backend == "opencode" else
-                qoder_config(cfg) if backend == "qoder" else cursor_config(cfg))
+                qoder_config(cfg) if backend == "qoder" else
+                claude_code_config(cfg) if backend == "claude_code" else cursor_config(cfg))
     else:
         spec = pick(cfg, t["model"])
         clean = scrubbed_env(cfg)
@@ -1328,11 +1347,12 @@ def run_task(root: Path, tid: str) -> None:
         except Exception:
             pass
 
-    if backend in ("codex", "opencode", "qoder", "cursor"):
-        from .backends import CodexBackend, CursorBackend, OpenCodeBackend, QoderBackend
+    if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
+        from .backends import ClaudeCodeBackend, CodexBackend, CursorBackend, OpenCodeBackend, QoderBackend
 
         cls = (CodexBackend if backend == "codex" else OpenCodeBackend if backend == "opencode"
-               else QoderBackend if backend == "qoder" else CursorBackend)
+               else QoderBackend if backend == "qoder" else
+               ClaudeCodeBackend if backend == "claude_code" else CursorBackend)
         backend_options = {"root": root} if backend in ("qoder", "cursor") else {}
         if credential_value:
             backend_options.update(credential_env=credential_env, credential_value=credential_value)
@@ -1352,7 +1372,7 @@ def run_task(root: Path, tid: str) -> None:
         pass
     resume_txt = None
     if t.get("resumes"):
-        if backend in ("codex", "opencode", "qoder", "cursor"):
+        if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
             diff = subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", t["base"], "--"],
                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
             resume_txt = "Continue from the existing worktree and current diff. Do not repeat completed work.\n" + diff[:6000]
@@ -2180,7 +2200,7 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
     requested_backend = getattr(a, "backend", None)
     if handoff and not requested_model and not requested_backend:
         raise AKError("handoff needs --model or --backend", "choose another worker model or backend",
-                      f"agentkit task handoff {tid} --backend codex|opencode|qoder|cursor", code="AK-USAGE")
+                      f"agentkit task handoff {tid} --backend codex|opencode|qoder|cursor|claude_code", code="AK-USAGE")
     with locked(root):
         recover(root)
         t = load(root, tid)
@@ -2195,14 +2215,15 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
         old_model = t["model"]
         old_backend = t.get("backend", "builtin")
         target_backend = requested_backend or old_backend
-        if target_backend not in ("builtin", "codex", "opencode", "qoder", "cursor"):
-            raise AKError("unknown worker backend", "use builtin, codex, opencode, qoder or cursor", "agentkit task resume --help", code="AK-USAGE")
+        if target_backend not in ("builtin", "codex", "opencode", "qoder", "cursor", "claude_code"):
+            raise AKError("unknown worker backend", "use builtin, codex, opencode, qoder, cursor or claude_code",
+                          "agentkit task resume --help", code="AK-USAGE")
         spec = None
-        if target_backend in ("codex", "opencode", "qoder", "cursor"):
+        if target_backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
             from . import backends as B
             from . import sandbox as S
 
-            label = target_backend.capitalize()
+            label = "Claude Code" if target_backend == "claude_code" else target_backend.capitalize()
             wcfg = getattr(B, f"{target_backend}_config")(ctx.config)
             if not getattr(B, f"{target_backend}_available")(ctx.config):
                 raise AKError(f"{target_backend} executable not found",
@@ -2228,6 +2249,8 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
                     B.opencode_usd_budget_known(ctx.config)
                 elif target_backend == "qoder":
                     B.qoder_usd_budget_known(ctx.config)
+                elif target_backend == "claude_code":
+                    B.claude_code_usd_budget_known(ctx.config)
             except ValueError as e:
                 raise AKError(str(e), f"fix [workers.{target_backend}]", "agentkit doctor", code="AK-CONFIG")
             key_env = str(wcfg.get("key_env") or ("CURSOR_API_KEY" if target_backend == "cursor" else ""))
@@ -2235,7 +2258,7 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
                 raise AKError(f"environment variable {key_env} is not set", f"{label} reads its key from it",
                               f"export {key_env}=...  then  agentkit task {command} {tid}", code="AK-MODEL-KEYENV")
         else:
-            if old_backend in ("codex", "opencode", "qoder", "cursor") and not requested_model:
+            if old_backend in ("codex", "opencode", "qoder", "cursor", "claude_code") and not requested_model:
                 raise AKError("switching to builtin needs --model", "choose a configured AgentKit model",
                               f"agentkit task {command} {tid} --model NAME", code="AK-USAGE")
             spec = M.pick(ctx.config, requested_model or old_model)
@@ -2264,12 +2287,13 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
             raise AKError("Cursor stream-json does not report token usage",
                           "use --budget-minutes; token budgets require a backend with usage events",
                           f"agentkit task {command} {tid}", code="AK-USAGE")
-        if target_backend in ("codex", "opencode", "qoder", "cursor") and budget["usd"]:
+        if target_backend in ("codex", "opencode", "qoder", "cursor", "claude_code") and budget["usd"]:
             from . import backends as B
 
             known = (any(B.codex_prices(ctx.config)) if target_backend == "codex" else
                      B.opencode_usd_budget_known(ctx.config) if target_backend == "opencode" else
-                     B.qoder_usd_budget_known(ctx.config) if target_backend == "qoder"
+                     B.qoder_usd_budget_known(ctx.config) if target_backend == "qoder" else
+                     B.claude_code_usd_budget_known(ctx.config) if target_backend == "claude_code"
                      else B.cursor_usd_budget_known(ctx.config))
             if not known:
                 raise AKError(f"{target_backend.capitalize()} cost is unknown",
