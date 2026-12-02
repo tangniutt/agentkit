@@ -233,8 +233,12 @@ class Worker:
         self.check_stop = check_stop
         self.tool_budget = int(cfg.get("tool_budget", 1500))
         self.max_rounds = int(cfg.get("max_rounds", 40))
-        self.stuck_rounds = int(cfg.get("stuck_rounds", 10))
+        # D2: a fixed stuck_rounds=10 shadowed the explore watchdog at max_rounds=40 (nudge at
+        # explore_limit=13 never fired). Scale the default with the round budget; explicit cfg wins.
+        self.stuck_explicit = "stuck_rounds" in cfg
+        self.stuck_rounds = int(cfg["stuck_rounds"]) if self.stuck_explicit else max(10, min(25, self.max_rounds // 4))
         self.explore_limit = int(cfg.get("explore_limit", self.max_rounds // 3))
+        self.check_commands = [str(c) for c in (task.get("checks") or []) if str(c).strip()]
         self.same_error_limit = int(cfg.get("same_error_limit", 3))
         self.max_format_errors = int(cfg.get("max_format_errors", 3))
         b = task.get("budget") or {}
@@ -664,6 +668,7 @@ class Worker:
 
             finished = None
             new_info = False
+            ran_check = False
             for tc, name, args in prepared:
                 self.item_id = str(tc.get("id") or self.item_id)
                 stop = self.check_stop()
@@ -685,6 +690,8 @@ class Worker:
                          "blocking": bool(args.get("blocking", True))}
                     self._add({"role": "tool", "tool_call_id": tc["id"], "content": '{"ok":true,"data":"waiting for supervisor"}'})
                     return Outcome("paused", "waiting for supervisor", code="AK-TASK-WAITING", question=q)
+                if name == "run" and any(cmd and cmd in str(args.get("command") or "") for cmd in self.check_commands):
+                    ran_check = True
                 tt = time.monotonic()
                 env = self.run_tool(name, args)
                 self._ev("tool", f"tool:{name}", time.monotonic() - tt,
@@ -717,16 +724,23 @@ class Worker:
             if fp != last_fp:
                 last_fp, no_change, changed_once = fp, 0, True
                 last_err, same_err = None, 0
-            elif not changed_once and new_info:
-                # still exploring before the first edit and this round learned something new (a file range or
-                # search not seen before): not stuck. Found on NVIDIA NIM dogfood: a 10-round exploration of a
-                # 200-line file was failed as "stuck" (not resumable); max_rounds still bounds exploration.
-                explore_rounds += 1
+            elif new_info or ran_check:
+                # Productive round: new information (a file range/search not seen before, also after the
+                # first edit) or a run of a declared check command resets the no-diff budget. Re-reads and
+                # repeated identical calls stay unproductive.
+                no_change = 0
+                if not changed_once:
+                    explore_rounds += 1
             else:
                 no_change += 1
                 if not changed_once:
                     explore_rounds += 1
-                if no_change >= self.stuck_rounds:
+                    # D2 ordering: before the first edit the no-diff stop must not preempt the explore
+                    # nudge. An explicit stuck_rounds is honored as-is (tests and users rely on it).
+                    budget = self.stuck_rounds if self.stuck_explicit else max(self.stuck_rounds, self.explore_limit)
+                else:
+                    budget = self.stuck_rounds
+                if no_change >= budget:
                     return Outcome("failed", f"stuck: no new diff in {no_change} rounds", stopped="stuck")
 
 

@@ -344,6 +344,24 @@ def test_explore_watchdog_stops_endless_exploration(ak, repo, fake):
 
 
 @pytest.mark.requires_bwrap
+def test_explore_nudge_fires_before_stuck_stop(ak, repo, fake):
+    """D2: at max_rounds 40 the no-diff stuck budget (10) used to kill a low-new-info explorer
+    before the explore nudge (explore_limit 13) could fire, making the explore protection dead
+    code. Re-reading the same range stays unproductive, but the nudge must arrive first."""
+    project(repo, ak, fake, cfg="max_handoffs = 0\n")
+    (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(40)))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "notes")
+    fake.add("[NUDGE]", [{"call": "read", "args": {"spec": "notes.txt:1-5"}}])
+    tid = create(ak, "fix add [NUDGE]")
+    s = wait(ak, tid)
+    reqs = fake.requests_for("[NUDGE]")
+    nudged = [i for i, r in enumerate(reqs) if "Write your changes now" in json.dumps(r["body"]["messages"])]
+    assert nudged, "explore nudge never fired before the task stopped"
+    assert s["status"] == "failed" and "stuck" in s["why"], s
+
+
+@pytest.mark.requires_bwrap
 def test_stuck_worker_auto_retries_before_failing(ak, repo, fake):
     """Issue #33 Fix 2: a stuck worker is automatically retried (resume transcript, halved budget),
     up to max_handoffs times, before the task finally fails."""
