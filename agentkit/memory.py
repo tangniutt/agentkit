@@ -8,6 +8,7 @@ Front matter values are JSON (a valid subset of YAML flow style) so parsing need
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -155,22 +156,38 @@ def upsert_auto(ctx: Ctx, mid: str, title: str, category: str, body: str):
 # ---------------------------------------------------------------- search
 
 
+def _index_fingerprint(mems: list) -> str:
+    """Hash of the indexed entry set (ids + updated stamps) so the on-disk index can be reused."""
+    h = hashlib.sha256()
+    for m in sorted(mems, key=lambda m: str(m.get("id", ""))):
+        h.update(json.dumps([m.get("id", ""), m.get("updated", "")], ensure_ascii=False).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def _fts_search(ctx: Ctx, mems: list, query: str) -> Optional[list]:
     try:
-        db = sqlite3.connect(str(_dir(ctx) / "index.sqlite"))
-        db.execute("DROP TABLE IF EXISTS mem")
-        db.execute("CREATE VIRTUAL TABLE mem USING fts5(id UNINDEXED, title, body, category)")
-        db.executemany("INSERT INTO mem VALUES (?,?,?,?)",
-                       [(m["id"], m.get("title", ""), m.get("body", ""), m.get("category", "")) for m in mems])
         words = [w for w in re.findall(r"\w+", query, flags=re.UNICODE) if w]
         if not words:
             return []
-        q = " OR ".join('"' + w.replace('"', "") + '"*' for w in words)
-        rows = db.execute(
-            "SELECT id, snippet(mem, 2, '[', ']', '…', 12) FROM mem WHERE mem MATCH ? ORDER BY bm25(mem) LIMIT 50", (q,)
-        ).fetchall()
-        db.commit()
-        db.close()
+        db = sqlite3.connect(str(_dir(ctx) / "index.sqlite"))
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+            fp = _index_fingerprint(mems)
+            row = db.execute("SELECT v FROM meta WHERE k = 'fingerprint'").fetchone()
+            if not row or row[0] != fp:
+                db.execute("DROP TABLE IF EXISTS mem")
+                db.execute("CREATE VIRTUAL TABLE mem USING fts5(id UNINDEXED, title, body, category)")
+                db.executemany("INSERT INTO mem VALUES (?,?,?,?)",
+                               [(m["id"], m.get("title", ""), m.get("body", ""), m.get("category", "")) for m in mems])
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('fingerprint', ?)", (fp,))
+                db.commit()
+            q = " OR ".join('"' + w.replace('"', "") + '"*' for w in words)
+            rows = db.execute(
+                "SELECT id, snippet(mem, 2, '[', ']', '…', 12) FROM mem WHERE mem MATCH ? ORDER BY bm25(mem) LIMIT 50", (q,)
+            ).fetchall()
+        finally:
+            db.close()
         return rows
     except sqlite3.Error:
         return None
@@ -187,6 +204,28 @@ def _grep_search(mems: list, query: str) -> list:
             scored.append((sc, m["id"], m["body"][max(0, i - 40): i + 80].replace("\n", " ")))
     scored.sort(key=lambda x: -x[0])
     return [(mid, snip) for _, mid, snip in scored]
+
+
+def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5) -> list:
+    """Rank memories against a task query and return up to `limit` full entry dicts.
+
+    Pre-filters by category when given; unmatched entries are dropped."""
+    mems = load_all(ctx)
+    if categories:
+        wanted = set(categories)
+        mems = [m for m in mems if m.get("category") in wanted]
+    rows = _fts_search(ctx, mems, query)
+    if rows is None:
+        rows = _grep_search(mems, query)
+    by_id = {m["id"]: m for m in mems}
+    out = []
+    for mid, _snip in rows:
+        m = by_id.get(mid)
+        if m is not None:
+            out.append(m)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _line(ctx: Ctx, m: dict) -> str:
