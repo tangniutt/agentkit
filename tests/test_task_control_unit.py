@@ -10,7 +10,7 @@ from agentkit.cli import build_parser
 from agentkit.config import load_config
 from agentkit.core import AKError, Ctx
 from agentkit.models import ModelSpec
-from agentkit.worker import Worker
+from agentkit.worker import Worker, resume_context
 from conftest import git
 
 
@@ -258,9 +258,66 @@ def test_accept_lands_staged_deletions(repo):
 
 
 def test_accept_with_clean_worktree_commits_nothing(repo):
-    """Issue #14 guardrail: a no-change task must not gain a manufactured empty commit."""
+    """Issue #14 guardrail: a no-change task must not gain a manufactured commit."""
     tid, _ = _task(repo)
     base = tasks._git(repo, "rev-parse", f"agentkit/{tid}").strip()
     accepted = tasks.decide(repo, tid, True)
     assert accepted["accepted"] and not accepted.get("committed")
     assert tasks._git(repo, "rev-parse", f"agentkit/{tid}").strip() == base
+
+
+class _ScriptClient:
+    """Replays scripted tool calls and keeps every request so tests can inspect the messages."""
+
+    def __init__(self, calls):
+        self.calls = list(calls)
+        self.requests = []
+
+    def chat(self, messages, tools=None, timeout=None, max_tokens=None):
+        self.requests.append({"messages": list(messages), "tools": tools})
+        if self.calls:
+            name, args = self.calls.pop(0)
+            tcs = [{"id": f"c{len(self.requests)}", "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)}}]
+        else:
+            tcs = []
+        return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": tcs},
+                             "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+
+def test_finish_gate_requires_check_run(tmp_path):
+    """W3: a finish without the declared check having run is refused once; the next request
+    carries a gate message and nothing is submitted. After the check runs, finish is accepted."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    spec = ModelSpec(name="fake", base_url="http://127.0.0.1:1/v1", model_id="fake")
+    task = {"id": "t123abc", "goal": "fix", "checks": ["true"], "allow": [], "model": "fake", "budget": {}}
+    client = _ScriptClient([("finish", {"summary": "done"}), ("run", {"command": "true"}), ("finish", {"summary": "done"})])
+    out = Worker(spec, wt, tmp_path, task, client=client, cfg={"backoff_s": 0, "max_rounds": 20}).run("")
+    assert out.status == "submitted", out.status
+    gate = client.requests[1]["messages"][-1]
+    assert gate["role"] == "user" and "true" in gate["content"] and "finish" in gate["content"]
+    last_asst = [m for m in client.requests[2]["messages"] if m.get("role") == "assistant"][-1]
+    assert [tc["function"]["name"] for tc in last_asst["tool_calls"]] == ["run"]
+
+
+def test_plan_recorded_and_in_resume(tmp_path):
+    """W3: plan text is stored on the worker and survives into the resume summary."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "a.py").write_text("A = 1\n", encoding="utf-8")
+    git(wt, "init", "-q", "-b", "main")
+    git(wt, "add", ".")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+    spec = ModelSpec(name="fake", base_url="http://127.0.0.1:1/v1", model_id="fake")
+    task = {"id": "t123abc", "goal": "fix", "checks": [], "allow": [], "model": "fake", "budget": {}}
+    transcript = tmp_path / "transcript.jsonl"
+    steps = "1. read a.py\n2. edit a.py"
+    client = _ScriptClient([("plan", {"plan": steps}), ("finish", {"summary": "done"})])
+    worker = Worker(spec, wt, tmp_path, task, client=client, transcript=transcript,
+                    cfg={"backoff_s": 0, "max_rounds": 20})
+    out = worker.run("")
+    assert out.status == "submitted" and worker.plan_text == steps
+    ctx = resume_context(transcript, wt, "HEAD", {**task, "status": "paused"})
+    assert "Plan:" in ctx and steps in ctx

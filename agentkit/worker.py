@@ -55,6 +55,8 @@ TOOLS_SPEC = [
      {"query": "string", "prefix": "string", "k": "integer"}, ["query"]),
     ("code_defs", "Find symbol definitions with the configured code-intelligence backend.",
      {"symbol": "string", "prefix": "string", "k": "integer", "kind": "string", "lang": "string"}, ["symbol"]),
+    ("plan", "Record your numbered plan before working. On long tasks call this FIRST; it is kept for resumes.",
+     {"plan": "string"}, ["plan"]),
     ("finish", "Call when you believe the goal is met. Your claim is NOT trusted: the checks are re-run independently.",
      {"summary": "string"}, ["summary"]),
 ]
@@ -93,6 +95,8 @@ Rules:
 - Be frugal: prefer search / read with line ranges over reading whole files.
 - Batch: you MAY and SHOULD emit several independent tool calls in one reply. Group reads, searches and greps
   that do not depend on each other into one round instead of one call per round.
+- On tasks with a large round budget (max_rounds >= 20) call `plan` as your FIRST action: list the numbered
+  steps, then work them.
 - Prefer a few large, complete edits over many small ones.
 - Once an edit is determined, write it. Never end a round having only read when an edit is already determined,
   and make the first edit within the first 3 rounds after you know what to change.
@@ -276,6 +280,11 @@ class Worker:
         self.style_min_files = int(self.ccfg.get("style_min_files", STYLE_MIN_FILES))
         self.style_after_chars = int(self.ccfg.get("style_after_chars", STYLE_AFTER_CHARS))
         self.style_at: Optional[str] = None  # "start" | "round N" | None (never sent)
+        # W3: plan artifact + self-test gate (both one-shot).
+        self.plan_text = ""
+        self._plan_nudged = False
+        self._ran_check = False
+        self._gate_fired = False
 
     def capabilities(self) -> dict:
         from .backends import builtin_capabilities
@@ -437,6 +446,12 @@ class Worker:
                     if s(key):
                         argv += [flag, str(s(key))]
                 return self._cli(argv)
+            if name == "plan":
+                steps = str(s("plan", "")).strip()
+                if not steps:
+                    return _err("plan needs the numbered plan")
+                self.plan_text = steps[:4000]
+                return {"ok": True, "data": "plan recorded", "error": None, "truncated": False, "next": None}
         finally:
             for p in tmpfiles:
                 try:
@@ -669,6 +684,7 @@ class Worker:
             finished = None
             new_info = False
             ran_check = False
+            saw_plan = False
             for tc, name, args in prepared:
                 self.item_id = str(tc.get("id") or self.item_id)
                 stop = self.check_stop()
@@ -692,6 +708,7 @@ class Worker:
                     return Outcome("paused", "waiting for supervisor", code="AK-TASK-WAITING", question=q)
                 if name == "run" and any(cmd and cmd in str(args.get("command") or "") for cmd in self.check_commands):
                     ran_check = True
+                    self._ran_check = True
                 tt = time.monotonic()
                 env = self.run_tool(name, args)
                 self._ev("tool", f"tool:{name}", time.monotonic() - tt,
@@ -700,7 +717,9 @@ class Worker:
                 from .context import result_key
 
                 rk = result_key(name, args, env)
-                if (rk is None and env.get("ok")) or (rk is not None and rk not in seen_results):
+                if name == "plan" and env.get("ok"):
+                    saw_plan = new_info = True
+                elif (rk is None and env.get("ok")) or (rk is not None and rk not in seen_results):
                     new_info = True
                 if rk is not None:
                     seen_results.add(rk)
@@ -718,7 +737,19 @@ class Worker:
                     err_round = self.rounds
                     if same_err >= self.same_error_limit:
                         return Outcome("failed", f"stuck: same error {same_err}x: {sig[:120]}", stopped="stuck")
+            if (self.max_rounds >= 20 and self.rounds == self.start_round + 1
+                    and not self._plan_nudged and not self.plan_text and not saw_plan):
+                self._plan_nudged = True
+                self._add({"role": "user", "content": "Call the plan tool first: list the steps, then work them."})
             if finished is not None:
+                if self.check_commands and not self._ran_check and not self._gate_fired:
+                    # W3 self-test gate: a finish that never ran a declared check is refused once.
+                    self._gate_fired = True
+                    self._add({"role": "user", "content":
+                               "You called finish but never ran the declared check(s): "
+                               + "; ".join(self.check_commands)
+                               + ". Run them now with the run tool, fix any failures, then call finish."})
+                    continue
                 return Outcome("submitted", "worker called finish", claim=finished)
             fp = self.diff_fingerprint()
             if fp != last_fp:
@@ -756,6 +787,7 @@ def resume_context(transcript: Optional[Path], wt: Path, base: str, task: dict, 
     of an interrupted turn, and sidesteps provider-specific state (e.g. Gemini thought signatures
     are only valid inside the conversation that produced them)."""
     calls, results, last_text, segments = {}, {}, "", 0
+    last_plan = ""
     order: list = []
     if transcript and transcript.exists():
         for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -774,6 +806,11 @@ def resume_context(transcript: Optional[Path], wt: Path, base: str, task: dict, 
                     cid = tc.get("id") or f"_{len(order)}"
                     calls[cid] = (fn.get("name", "?"), str(fn.get("arguments", ""))[:100])
                     order.append(cid)
+                    if fn.get("name") == "plan":
+                        try:
+                            last_plan = str((json.loads(fn.get("arguments") or "{}") or {}).get("plan") or "")
+                        except (ValueError, TypeError, AttributeError):
+                            last_plan = ""
             elif role == "tool":
                 results[m.get("tool_call_id")] = _outcome(str(m.get("content", "")))
     lines = []
@@ -802,6 +839,8 @@ def resume_context(transcript: Optional[Path], wt: Path, base: str, task: dict, 
             f"GOAL: {task['goal']}\nThe worktree still holds your earlier changes. Do not redo work that is already in the diff;"
             f" continue from here, run the checks, then call finish.\n")
     body = "ACTIONS SO FAR (compacted):\n" + ("\n".join(lines) or "- none") + "\n"
+    if last_plan:
+        body += f"Plan:\n{last_plan[:1500]}\n"
     if last_text:
         body += f"YOUR LAST NOTE: {last_text[:300]}\n"
     body += "CHANGED FILES:\n" + (stat or "(none)") + "\n"
