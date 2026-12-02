@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import memory, tasks
-from .core import AKError, Ctx, atomic_write, dumps, redact_text
+from .core import AKError, Ctx, atomic_write, dumps
+from .redact import redact_text
 
 BODY_CHARS = 400
 MAX_TOKENS = 2000
