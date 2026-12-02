@@ -91,6 +91,11 @@ Rules:
 - Run the checks yourself with `run` before calling `finish`. Your claim is not trusted: the verifier re-runs
   the checks in a clean worktree and flags suspicious changes.
 - Be frugal: prefer search / read with line ranges over reading whole files.
+- Batch: you MAY and SHOULD emit several independent tool calls in one reply. Group reads, searches and greps
+  that do not depend on each other into one round instead of one call per round.
+- Prefer a few large, complete edits over many small ones.
+- Once an edit is determined, write it. Never end a round having only read when an edit is already determined,
+  and make the first edit within the first 3 rounds after you know what to change.
 - Commands run from the worktree root: use relative paths; never cd to an absolute path.
 {style}
 GOAL:
@@ -614,7 +619,7 @@ class Worker:
                         # say so, instead of the generic error (the reasoning itself is never sent back)
                         self._ev("output_cut", "model", what=f"finish_reason=length, reasoning {len(reasoning_text(msg))} chars")
                         self._add({"role": "user", "content": "Error: your reply hit the output token limit before any tool "
-                                   "call. Think briefly, then respond with one tool call (use `finish` when done)."})
+                                   "call. Think briefly, then respond with tool calls (use `finish` when done)."})
                     else:
                         self._add({"role": "user", "content": "Error: no tool call. Respond with a tool call (use `finish` when done)."})
                     continue

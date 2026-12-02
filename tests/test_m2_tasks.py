@@ -276,6 +276,30 @@ def test_tool_call_in_text_is_repaired(ak, repo, fake):
 
 
 @pytest.mark.requires_bwrap
+def test_multi_call_round_executes_all(ak, repo, fake):
+    """One assistant reply with two independent calls: both run and both results land in that round."""
+    project(repo, ak, fake)
+    fake.add("[MULTI]", [
+        {"calls": [{"call": "read", "args": {"spec": "calc.py"}},
+                   {"call": "read", "args": {"spec": "tests/test_calc.py"}}]},
+        {"call": "edit", "args": {"path": "calc.py", "old": "a - b", "new": "a + b"}},
+        {"call": "finish", "args": {"summary": "fixed"}}])
+    tid = create(ak, "fix add [MULTI]")
+    s = wait(ak, tid)
+    assert s["status"] == "done" and s["verdict"] == "pass"
+    # The round that issued the two reads must carry both tool results back to the model.
+    reqs = fake.requests_for("[MULTI]")
+    round_two = reqs[1]["body"]["messages"]
+    assistant = [m for m in round_two if m.get("role") == "assistant" and len(m.get("tool_calls") or []) == 2]
+    assert len(assistant) == 1
+    ids = [tc["id"] for tc in assistant[0]["tool_calls"]]
+    results = [m for m in round_two if m.get("role") == "tool" and m.get("tool_call_id") in ids]
+    assert len(results) == 2
+    assert all(json.loads(m["content"]).get("ok") for m in results)
+    assert any("return a - b" in m["content"] for m in results)
+
+
+@pytest.mark.requires_bwrap
 def test_stuck_no_new_diff(ak, repo, fake):
     # max_handoffs = 0 isolates the stuck detector from the Fix 2 auto-retry (issue #33)
     project(repo, ak, fake, cfg="stuck_rounds = 3\nmax_handoffs = 0\n")
