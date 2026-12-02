@@ -519,8 +519,10 @@ def _ensure_state_ignored(root: Path):
         gi.write_text(have.rstrip("\n") + "\n" + "\n".join(add) + "\n")
 
 
-def task_changes(wt: Path, base: str) -> dict:
-    ch = V._git_changes(wt, base)
+def task_changes(wt: Path, base: str, declared: list | None = None, main_root: Path | None = None) -> dict:
+    main_root = main_root or wt
+    declared = V._declared_links(main_root) if declared is None else declared
+    ch = V._git_changes(wt, base, declared, main_root)
     return {p: s for p, s in ch.items() if not _JUNK.search(p)}
 
 
@@ -1156,6 +1158,7 @@ def create(ctx: Ctx, a) -> dict:
         branch = f"agentkit/{tid}"
         wt.parent.mkdir(parents=True, exist_ok=True)
         _git(root, "worktree", "add", "-q", "-b", branch, str(wt), base)
+        V.link_declared(root, wt)  # [worktree] link: dependencies stay in the main checkout
         # tool config for the worker: [run]/[output] only, never models
         sub = {k: cfg[k] for k in ("run", "output") if k in cfg}
         if sub:
@@ -1748,7 +1751,8 @@ def verify_task(root: Path, tid: str) -> dict:
         raise AKError("task worktree is gone", "it was cleaned", "agentkit task create ... to run again")
     t0 = time.monotonic()
     base = t["base"]
-    changes = task_changes(wt, base)
+    declared = V._declared_links(root)
+    changes = task_changes(wt, base, declared, root)
     tmp = Path(tempfile.mkdtemp(prefix="agentkit-taskverify-"))
     clean = tmp / "wt"
     artifacts = []
@@ -1763,6 +1767,7 @@ def verify_task(root: Path, tid: str) -> dict:
         baseline_required = bool(acceptance.get("baseline_must_fail", True))
         baseline_checks = []
         if baseline_required and t.get("checks"):
+            V.link_declared(root, clean, declared)  # baseline must resolve dependencies too
             baseline_checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env)
             _git(clean, "reset", "--hard", base)
             _git(clean, "clean", "-fdx")
@@ -1776,6 +1781,7 @@ def verify_task(root: Path, tid: str) -> dict:
                 if dst.exists() or dst.is_symlink():
                     dst.unlink()
                 shutil.copy2(src, dst)
+        V.link_declared(root, clean, declared)  # environment only: never part of `changes`
         artifacts = I.scan_artifacts(clean)
         checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env) if t.get("checks") else []
     finally:
@@ -2103,7 +2109,7 @@ def _land_task_changes(root: Path, t: dict) -> Optional[str]:
     base_sha = _git(wt, "rev-parse", str(base), check=False).strip()
     if not head or not base_sha or head != base_sha:
         return None
-    changes = V._git_changes(wt, base_sha)
+    changes = V._git_changes(wt, base_sha, V._declared_links(root), root)
     if not changes:
         return None
     paths = sorted(changes)

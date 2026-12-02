@@ -53,11 +53,42 @@ def _git(root: Path, *args, check=True, raw=False) -> str | bytes:
     return r.stdout
 
 
-def _git_changes(root: Path, base: str) -> dict:
+def _declared_links(root: Path) -> list:
+    """Repo-relative dependency paths declared as environment in `.agentkit/config.toml`.
+
+    `[worktree] link = ["node_modules"]`: these exist only in the main checkout and are
+    symlinked into task worktrees and verify's copy. They are never worker changes.
+    """
+    from .config import load_config
+
+    raw = (load_config(root).get("worktree") or {}).get("link")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        rel = os.path.normpath(item.strip().replace("\\", "/")).replace(os.sep, "/")
+        if not rel or rel == "." or rel.startswith("../") or os.path.isabs(item) or rel.startswith("/"):
+            continue
+        out.append(rel)
+    return out
+
+
+def _is_declared_link(path: Path, rel: str, main_root: Path, declared: list) -> bool:
+    """True when `path` at relative `rel` is a symlink pointing at the declared path in the main checkout."""
+    if rel not in declared or not path.is_symlink():
+        return False
+    return os.path.realpath(path) == os.path.realpath(main_root / rel)
+
+
+def _git_changes(root: Path, base: str, ignore_links: list | None = None,
+                 main_root: Path | None = None) -> dict:
     """path -> status for working tree vs base, including untracked files.
 
     NUL-delimited bytes avoid Git's C-style path quoting. Renames keep the
     historical report/copy behavior: D for the old path and A for the new one.
+    Declared links that are still symlinks to the main checkout are environment, not changes.
     """
     out = {}
     fields = _git(root, "diff", "--name-status", "-z", "--find-renames", base, "--", raw=True).split(b"\0")
@@ -80,7 +111,41 @@ def _git_changes(root: Path, base: str) -> dict:
     for path in _git(root, "ls-files", "--others", "--exclude-standard", "-z", raw=True).split(b"\0"):
         if path:
             out.setdefault(os.fsdecode(path), "A")
-    return {k: v for k, v in out.items() if not k.startswith(".agentkit/") and not _JUNK.search(k)}
+    main_root = main_root or root
+    declared = list(ignore_links or [])
+    # only paths that are *still* symlinks to the main checkout are environment; a real
+    # replacement at the same path is an ordinary worker change.
+    linked = [d for d in declared if _is_declared_link(root / d, d, main_root, declared)]
+
+    def declared_link(path: str) -> bool:
+        return any(path == d or path.startswith(d + "/") for d in linked)
+
+    return {k: v for k, v in out.items()
+            if not k.startswith(".agentkit/") and not _JUNK.search(k)
+            and not declared_link(k)}
+
+
+def link_declared(main_root: Path, dest_root: Path, declared: list | None = None) -> list:
+    """Symlink each declared dependency path that exists in the main checkout into `dest_root`.
+
+    Environment setup only: missing sources are skipped, and an existing destination is
+    left alone (a real file there is a worker change and must not be overwritten).
+    Returns the relative paths actually linked.
+    """
+    declared = _declared_links(main_root) if declared is None else declared
+    linked = []
+    for rel in declared:
+        src = main_root / rel
+        dst = dest_root / rel
+        if not src.exists() or dst.exists() or dst.is_symlink():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(src.resolve(), dst, target_is_directory=src.is_dir())
+        except (OSError, NotImplementedError):
+            continue
+        linked.append(rel)
+    return linked
 
 
 def _snapshot_changes(ctx: Ctx) -> dict:
@@ -117,13 +182,14 @@ def _inside_worktree(root: Path, rel: str) -> tuple[Path, Path]:
 
 
 def _prepare_copy(ctx: Ctx, tmp: Path, base: str) -> tuple[Path, dict, str]:
+    declared = _declared_links(ctx.root)
     if ctx.is_git and shutil.which("git"):
         head_ok = subprocess.run(["git", "-C", str(ctx.root), "rev-parse", "--verify", base], capture_output=True).returncode == 0
         if head_ok:
             wt = tmp / "wt"
             _git(ctx.root, "worktree", "add", "--detach", "--force", str(wt), base)
             try:
-                changes = _git_changes(ctx.root, base)
+                changes = _git_changes(ctx.root, base, declared, ctx.root)
                 for rel, st in changes.items():
                     _, src_real = _inside_worktree(ctx.root, rel)
                     dst, _ = _inside_worktree(wt, rel)
@@ -139,10 +205,14 @@ def _prepare_copy(ctx: Ctx, tmp: Path, base: str) -> tuple[Path, dict, str]:
                 # cmd_verify cannot clean up a worktree that _prepare_copy never returns.
                 _cleanup(ctx, wt, "git-worktree")
                 raise
+            link_declared(ctx.root, wt, declared)  # environment only: never part of `changes`
             return wt, changes, "git-worktree"
     # non-git (or no commits yet): copy non-ignored files
     cp = tmp / "copy"
+    declared_set = set(declared)
     for rel in list_files(ctx, ctx.root):
+        if rel in declared_set or any(rel.startswith(d + "/") for d in declared_set):
+            continue  # declared dependency trees stay in the main checkout
         _, src_real = _inside_worktree(ctx.root, rel)
         dst, _ = _inside_worktree(cp, rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -153,7 +223,10 @@ def _prepare_copy(ctx: Ctx, tmp: Path, base: str) -> tuple[Path, dict, str]:
         except OSError:
             pass
     cp.mkdir(exist_ok=True)
-    return cp, _snapshot_changes(ctx), "temp-copy"
+    changes = {p: s for p, s in _snapshot_changes(ctx).items()
+               if p not in declared_set and not any(p.startswith(d + "/") for d in declared_set)}
+    link_declared(ctx.root, cp, declared)
+    return cp, changes, "temp-copy"
 
 
 def _cleanup(ctx: Ctx, where: Path, mode: str):
@@ -322,6 +395,7 @@ def base_flags(changes: dict, cmds: list, checks: list, verdict: str, dep_roots:
 def _prepare_base(ctx: Ctx, tmp: Path, base: str) -> Path:
     wt = tmp / "base"
     _git(ctx.root, "worktree", "add", "--detach", "--force", str(wt), base)
+    link_declared(ctx.root, wt)  # baseline checks must resolve declared dependencies too
     return wt
 
 

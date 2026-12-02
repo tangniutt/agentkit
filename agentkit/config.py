@@ -36,6 +36,10 @@ max_handoffs = 2       # model switches per task
 [worker]
 supervisor_enabled = true  # external stall detection: a segment with no growth at 2x its expected time is killed and resumed (max 2)
 
+[worktree]
+link = []              # repo-relative dependency dirs that live only in the main checkout (e.g. ["node_modules"]);
+                       # task worktrees and verify's clean copy symlink them in; never counted as worker changes
+
 [workers.codex]
 command = ["codex"]    # argv, never a shell string
 model = ""             # optional default Codex model id
@@ -132,6 +136,7 @@ _RULES = {
               "max_handoffs": ("nonnegative_int", "an integer >= 0"),
               "min_free_mb": ("nonnegative_int", "an integer >= 0")},
     "worker": {"supervisor_enabled": ("bool", "a boolean")},
+    "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
     "compress": {"enabled": ("bool", "a boolean"),
