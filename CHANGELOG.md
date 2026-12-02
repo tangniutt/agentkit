@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.9
+
+Released 2026-12-03.
+
+- Declared worktree links: a project config `[worktree] link = ["node_modules"]` makes task worktrees and verify's clean copy symlink dependency directories from the main checkout. Declared links are environment, never worker changes (a real replacement at the same path is still an ordinary change). Fixes verification for JS/TS projects, where checks previously died in the clean copy with missing-dependency errors.
+- Task budgets are visible: `task create` results and `task status` now show the effective budget (including the 30-minute default when no budget is given).
+- Memory curator, observer half of skill evolution: curate proposals now include structured observations (correction / thrashing / repetition / skill failure / blind spot, with evidence, scope and confidence) and full skill-change proposals (add/edit/delete). Still proposal-only - the manager verifies and decides.
+
 ## 0.2.8
 
 Released 2026-12-03.
