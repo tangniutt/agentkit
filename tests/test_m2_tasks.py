@@ -110,7 +110,8 @@ def test_lean_create_and_wait_with_inline_report(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[LEAN]", FIX)
     r = ak("task", "create", "fix add [LEAN]", "--check", CHECK)
-    assert set(r["data"]) == {"id", "status", "deduped"} and r["data"]["deduped"] is False
+    assert set(r["data"]) == {"id", "status", "deduped", "budget"} and r["data"]["deduped"] is False
+    assert r["data"]["budget"]["minutes"] == 30
     assert r["next"].startswith("agentkit task wait " + r["data"]["id"])
     w = ak("task", "wait", r["data"]["id"], "--timeout", "90")
     d = w["data"]
@@ -127,6 +128,29 @@ def test_lean_create_and_wait_with_inline_report(ak, repo, fake):
     assert "round_details" not in d and "round_details" not in full
     detailed = ak("task", "report", r["data"]["id"], "--details", budget=4000)["data"]
     assert detailed["round_details"] == details
+
+
+def test_create_and_status_show_default_budget(ak, repo, fake):
+    """The effective budget (incl. the 30-minute default) is visible in create and status."""
+    project(repo, ak, fake, cfg='[sandbox]\nmode = "policy"\n')
+    fake.add("[BUDGET-DEF]", FIX)
+    r = ak("task", "create", "fix add [BUDGET-DEF]", "--check", CHECK)
+    assert r["ok"], r
+    assert r["data"]["budget"] == {"tokens": 0, "usd": 0, "minutes": 30}
+    st = ak("task", "status", r["data"]["id"])["data"]
+    assert st["budget"] == {"tokens": 0, "usd": 0, "minutes": 30}
+    assert wait(ak, r["data"]["id"])["verdict"] == "pass"
+
+
+def test_create_and_status_show_explicit_budget(ak, repo, fake):
+    project(repo, ak, fake, cfg='[sandbox]\nmode = "policy"\n')
+    fake.add("[BUDGET-EXP]", FIX)
+    r = ak("task", "create", "fix add [BUDGET-EXP]", "--check", CHECK,
+           "--budget-minutes", "7", "--budget-tokens", "3000")
+    assert r["ok"], r
+    assert r["data"]["budget"] == {"tokens": 3000, "usd": 0, "minutes": 7}
+    st = ak("task", "status", r["data"]["id"])["data"]
+    assert st["budget"] == {"tokens": 3000, "usd": 0, "minutes": 7}
 
 
 def test_task_refuses_non_git_and_empty_repo(ak, repo, fake):

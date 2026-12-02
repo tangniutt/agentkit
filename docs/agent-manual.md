@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1722 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4976 tokens).
+JSON form: `agentkit manual` (overview, ~1722 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4978 tokens).
 
 ## Quick start (supervisor)
 
@@ -523,7 +523,7 @@ dispatch; --memory pack
 | `--backend` | str | `builtin` | worker backend |
 | `--fresh` | bool |  | bypass dedupe; new run |
 
-- **Output `data`:** `id,status,deduped,reused?,attachments?,verdict?,warnings?`
+- **Output `data`:** `id,status,deduped,reused?,budget,attachments?,verdict?,warnings?`
 - **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** tokens, net, exec, state
 - **Example:** `agentkit task create x --check true`
@@ -536,7 +536,7 @@ dispatch; --memory pack
 |---|---|---|---|
 | `ids` | str |  | zero or more |
 
-- **Output `data`:** `id,status,verdict?,rounds,tok,s,idle_s?,queue?,code?,at?,log?`
+- **Output `data`:** `id,status,budget,verdict?,rounds,tok,s,idle_s?,queue?,code?,at?,log?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
 - **Example:** `agentkit task status t1a2b3c`

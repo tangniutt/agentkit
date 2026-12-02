@@ -1199,7 +1199,7 @@ def create(ctx: Ctx, a) -> dict:
     schedule(root)
     t = load(root, tid)
     # C-06: lean output. model / branch are known to the host (branch = agentkit/<id>); next goes in the envelope
-    out = {"id": tid, "status": t["status"], "deduped": False}
+    out = {"id": tid, "status": t["status"], "deduped": False, "budget": t.get("budget")}
     qp = queue_pos(root, tid)
     if qp:
         out["queue_pos"] = qp
@@ -1922,6 +1922,8 @@ def learn(root: Path, t: dict) -> None:
 
 def compact_status(root: Path, t: dict) -> dict:
     s = {"id": t["id"], "status": t["status"]}
+    if t.get("budget"):
+        s["budget"] = t["budget"]
     if t["status"] == "queued":
         s["pos"] = queue_pos(root, t["id"])
     if t.get("verdict"):
