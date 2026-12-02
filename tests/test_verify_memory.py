@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -332,3 +333,30 @@ def test_verify_auto_memory_skips_suspicious_runs(ak, repo):
     ak("verify", "--check", "true")
     body = ak("memory", "show", "verified-checks")["data"]["body"]
     assert "pytest" in body and "`true`" not in body
+
+
+# ---------------------------------------------------------------- lock files
+
+
+def test_base_flags_ignore_pure_lock_files(tmp_path: Path):
+    from agentkit.verify import base_flags
+
+    (tmp_path / "package-lock.json").write_text("{}")
+    changes = {"package-lock.json": "M"}
+    cmds = ["python package-lock.json"]
+    checks = [{"cmd": cmds[0], "result": "pass"}]
+    flags = {f["flag"] for f in base_flags(changes, cmds, checks, "pass", [tmp_path])}
+    assert "check_script_modified" not in flags
+    assert "test_config_modified" not in flags
+
+
+def test_base_flags_still_flag_package_json(tmp_path: Path):
+    from agentkit.verify import base_flags
+
+    (tmp_path / "package.json").write_text("{}")
+    changes = {"package.json": "M"}
+    cmds = ["npm test"]
+    checks = [{"cmd": cmds[0], "result": "pass"}]
+    flags = {f["flag"] for f in base_flags(changes, cmds, checks, "pass", [tmp_path])}
+    assert "check_script_modified" in flags
+    assert "test_config_modified" in flags

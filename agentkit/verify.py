@@ -34,6 +34,11 @@ _TEST_PATH = re.compile(
 _TEST_CONFIG = re.compile(
     r"(^|/)(pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml|package\.json|jest\.config\.[jt]s|vitest\.config\.[jt]s|Makefile|\.github/workflows/[^/]+|noxfile\.py|go\.mod|Cargo\.toml)$"
 )
+# Pure dependency artifacts: no check scripts battery, no test config — never suspicious.
+_LOCK_BASENAMES = frozenset({
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "Pipfile.lock", "Cargo.lock", "go.sum", "composer.lock",
+})
 _NOT_FOUND = re.compile(r"command not found|not recognized as an internal|No module named", re.I)
 _INTERPRETER_FILE_MISSING = re.compile(r"can't open file|cannot open .*No such file", re.I)
 _INTERPRETERS = {"python", "python3", "py", "node", "ruby", "perl", "php", "bash", "sh", "zsh", "fish", "pwsh", "powershell"}
@@ -282,6 +287,11 @@ def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None,
     return checks
 
 
+def _is_pure_lock(path: str) -> bool:
+    """True for dependency lock files — pure artifacts, never a check script or test config."""
+    return path.rsplit("/", 1)[-1] in _LOCK_BASENAMES
+
+
 def base_flags(changes: dict, cmds: list, checks: list, verdict: str, dep_roots: list) -> list:
     """Suspicious-change flags shared by verify (M-10) and task reports (M-15)."""
     flags = []
@@ -296,10 +306,12 @@ def base_flags(changes: dict, cmds: list, checks: list, verdict: str, dep_roots:
     for c in cmds:
         for r in dep_roots:
             deps |= _check_paths(c, r)
-    touched_check = sorted(p for p in changes if p in deps or any(d.endswith("/") and p.startswith(d) for d in deps))
+    deps = {d for d in deps if not _is_pure_lock(d)}
+    touched_check = sorted(p for p in changes if not _is_pure_lock(p)
+                           and (p in deps or any(d.endswith("/") and p.startswith(d) for d in deps)))
     if touched_check:
         flags.append({"flag": "check_script_modified", "paths": touched_check[:3]})
-    cfg = [p for p in changes if _TEST_CONFIG.search(p)]
+    cfg = [p for p in changes if _TEST_CONFIG.search(p) and not _is_pure_lock(p)]
     if cfg:
         flags.append({"flag": "test_config_modified", "paths": cfg[:3]})
     if verdict == "pass" and any(c.get("why") == "no tests collected" for c in checks):
