@@ -180,6 +180,23 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
     return m
 
 
+def update_entry(ctx: Ctx, mid: str, title: Optional[str] = None, body: Optional[str] = None,
+                 category: Optional[str] = None) -> dict:
+    """Change title/body/category in place; pinned, dispatches, anchors, related, created are preserved."""
+    m = get(ctx, mid)
+    if category is not None:
+        if category not in CATEGORIES:
+            raise AKError(f"bad category: {category}", f"use one of {', '.join(CATEGORIES)}", None, code="AK-MEMORY")
+        m["category"] = category
+    if title is not None:
+        m["title"] = redact_text(title)
+    if body is not None:
+        m["body"] = redact_text(body)
+    m["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    _write(ctx, m)
+    return m
+
+
 def upsert_auto(ctx: Ctx, mid: str, title: str, category: str, body: str):
     add(ctx, title, body, category, pinned=True, mid=mid, source="auto")
 
@@ -342,6 +359,12 @@ def cmd_memory(ctx: Ctx, a) -> Result:
         return Result(sk, tr, ctx.with_args({"--offset": a.offset + len(taken)}) if tr else None)
     if sub == "brief":
         return brief(ctx)
+    if sub == "curate":
+        from . import curator
+
+        if getattr(a, "apply", None):
+            return Result(curator.apply_proposal(ctx, a.apply))
+        return Result(curator.propose(ctx, getattr(a, "task", None), getattr(a, "model", None)))
     raise AKError(f"unknown memory subcommand {sub}", "", "agentkit memory list")
 
 

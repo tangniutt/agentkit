@@ -1,0 +1,321 @@
+# Copyright 2026 tangniutt and contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Memory curator: a proposal-only maintenance pass over the project memory store.
+
+A dedicated model reviews task outcomes and the entries in .agentkit/memory/ and PROPOSES
+add / update / delete actions. It never writes entries: proposals land in
+.agentkit/curator/proposals/ and a human or manager applies one explicitly with
+`agentkit memory curate --apply FILE`. The only code path that writes memory entries is
+apply_proposal().
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Optional
+
+from . import memory, tasks
+from .core import AKError, Ctx, atomic_write, dumps, redact_text
+
+BODY_CHARS = 400
+MAX_TOKENS = 2000
+EVIDENCE = ("single", "verified")
+CATEGORIES = memory.CATEGORIES
+
+SYSTEM_PROMPT = """You are the memory curator for a coding agent's project memory store.
+Review the entries and task evidence and propose maintenance actions.
+
+Rules:
+- A failure lesson records the root-cause class [dispatch|worker-capability|harness|infrastructure|upstream],
+  the exact dead end that was hit, and what not to retry.
+- A success records only a REUSABLE recipe; otherwise propose nothing.
+- Prefer update over add; delete entries that a newer entry supersedes.
+- Every proposed entry carries evidence: "single" (seen once) or "verified" (reproduced).
+- Do not invent memory ids; update/delete ids must exist in the inventory.
+
+Output ONLY a JSON object, no prose and no markdown fences:
+{"actions": [{"op": "add|update|delete|noop", "id": "...", "category": "...", "title": "...",
+  "body": "...", "evidence": "single|verified", "reason": "..."}],
+ "skill_suggestions": [{"skill": "...", "change": "...", "reason": "..."}], "notes": "..."}"""
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def _clip(text, n: int) -> str:
+    s = str(text or "")
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def _entry_brief(ctx: Ctx, m: dict) -> dict:
+    return {
+        "id": m.get("id", ""), "title": m.get("title", ""), "category": m.get("category", ""),
+        "pinned": bool(m.get("pinned")), "dispatches": int(m.get("dispatches") or 0),
+        "updated": m.get("updated"), "stale_anchors": memory.stale_anchors(ctx, m),
+        "body": _clip(m.get("body", ""), BODY_CHARS),
+    }
+
+
+def _task_evidence(ctx: Ctx, task_id: str) -> dict:
+    t = tasks.load(ctx.root, task_id)
+    rep: dict = {}
+    rp = tasks.tpath(ctx.root, task_id) / "report.json"
+    if rp.exists():
+        try:
+            rep = json.loads(rp.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            rep = {}
+    checks = [{"cmd": _clip(c.get("cmd", ""), 160), "result": c.get("result"), "why": _clip(c.get("why", ""), 160)}
+              for c in (rep.get("checks") or []) if isinstance(c, dict)]
+    report = {"verdict": rep.get("verdict"), "changed": (rep.get("changed") or [])[:20],
+              "checks": checks[:12], "suspicious": rep.get("suspicious"), "cost": rep.get("cost"),
+              "error": rep.get("error"), "why": _clip(rep.get("why", ""), 300), "stopped": rep.get("stopped")}
+    return {
+        "id": task_id, "type": t.get("type"), "model": t.get("model"), "goal": _clip(t.get("goal", ""), 800),
+        "status": t.get("status"), "verdict": t.get("verdict"), "rounds": t.get("rounds"),
+        "tokens": t.get("tokens"), "stopped": t.get("stopped"), "reason": _clip(t.get("reason", ""), 300),
+        "report": report,
+    }
+
+
+def build_evidence(ctx: Ctx, task_id: Optional[str] = None) -> dict:
+    """Entry inventory (bodies clipped), stale flags, and the task report + outcome entry when given."""
+    entries = [_entry_brief(ctx, m) for m in memory.load_all(ctx)]
+    ev: dict = {"entries": entries, "count": len(entries)}
+    if task_id:
+        ev["task"] = _task_evidence(ctx, task_id)
+        try:
+            ev["outcome"] = _entry_brief(ctx, memory.get(ctx, f"outcome-{task_id}"))
+        except AKError:
+            ev["outcome"] = None
+    return ev
+
+
+# ---------------------------------------------------------------- parsing / validation
+
+
+def _parse_json(text: str):
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = s.split("\n", 1)[1] if "\n" in s else ""
+        if s.rstrip().endswith("```"):
+            s = s.rstrip()[:-3]
+        s = s.strip()
+    try:
+        return json.loads(s)
+    except ValueError:
+        pass
+    i, j = s.find("{"), s.rfind("}")
+    if i >= 0 and j > i:
+        try:
+            return json.loads(s[i:j + 1])
+        except ValueError:
+            pass
+    return None
+
+
+def _validate(entries: list, doc) -> dict:
+    """Split model output into executable actions and invalid ones; never raises on bad actions."""
+    ids = {e.get("id") for e in entries}
+    actions: list = []
+    invalid: list = []
+    seen_add: set = set()
+    raw = doc.get("actions") if isinstance(doc, dict) else None
+    for a in raw if isinstance(raw, list) else []:
+        if not isinstance(a, dict):
+            invalid.append({"action": a, "why": "action is not an object"})
+            continue
+        op = str(a.get("op") or "").strip().lower()
+        reason = _clip(a.get("reason", ""), 300)
+        if op == "noop":
+            actions.append({"op": "noop", "id": a.get("id"), "reason": reason})
+            continue
+        if op not in ("add", "update", "delete"):
+            invalid.append({"action": a, "why": f"unknown op '{op}'"})
+            continue
+        mid = a.get("id")
+        if op in ("update", "delete"):
+            if not isinstance(mid, str) or mid not in ids:
+                invalid.append({"action": a, "why": f"no memory entry with id '{str(mid)[:60]}'"})
+                continue
+            if op == "delete":
+                actions.append({"op": "delete", "id": mid, "reason": reason})
+                continue
+            if not any(a.get(k) not in (None, "") for k in ("title", "body", "category")):
+                invalid.append({"action": a, "why": "update has no title, body or category"})
+                continue
+            if a.get("category") is not None and a.get("category") not in CATEGORIES:
+                invalid.append({"action": a, "why": f"bad category '{a.get('category')}'"})
+                continue
+            actions.append({"op": "update", "id": mid, "title": a.get("title"), "body": a.get("body"),
+                            "category": a.get("category"), "reason": reason})
+            continue
+        title, body = a.get("title"), a.get("body")
+        if not isinstance(title, str) or not title.strip() or not isinstance(body, str) or not body.strip():
+            invalid.append({"action": a, "why": "add needs a non-empty title and body"})
+            continue
+        cat = a.get("category") or "project-info"
+        if cat not in CATEGORIES:
+            invalid.append({"action": a, "why": f"bad category '{cat}'"})
+            continue
+        new_id = mid or memory.slugify(title)
+        if new_id in ids or new_id in seen_add:
+            invalid.append({"action": a, "why": f"id '{new_id}' already exists"})
+            continue
+        seen_add.add(new_id)
+        evidence = a.get("evidence") if a.get("evidence") in EVIDENCE else "single"
+        actions.append({"op": "add", "id": new_id, "category": cat, "title": title, "body": body,
+                        "evidence": evidence, "reason": reason})
+    skills = [s for s in (doc.get("skill_suggestions") if isinstance(doc, dict) else []) or []
+              if isinstance(s, dict)]
+    notes = _clip(doc.get("notes", "") if isinstance(doc, dict) else "", 1000)
+    return {"actions": actions, "invalid": invalid, "skill_suggestions": skills, "notes": notes}
+
+
+# ---------------------------------------------------------------- propose
+
+
+def _resolve_spec(ctx: Ctx, model_name: Optional[str]):
+    from .models import pick
+
+    cfg = ctx.config or {}
+    if model_name:
+        return pick(cfg, model_name)
+    mcfg = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
+    name = mcfg.get("curator_model")
+    return pick(cfg, str(name)) if name else pick(cfg)
+
+
+def _proposal_path(ctx: Ctx, task_id: Optional[str]) -> Path:
+    d = ctx.state("curator", "proposals")
+    stem = _utc_now() + (f"-{task_id}" if task_id else "")
+    p = d / f"{stem}.json"
+    n = 1
+    while p.exists():
+        p = d / f"{stem}-{n}.json"
+        n += 1
+    return p
+
+
+def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] = None,
+            client=None) -> dict:
+    """Ask the curator model for maintenance actions and write them to a proposal file (never applies)."""
+    ev = build_evidence(ctx, task_id)
+    spec = None
+    if client is None:
+        spec = _resolve_spec(ctx, model_name)
+        from .models import ChatClient
+
+        client = ChatClient(spec)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": dumps(ev)}]
+    text = ""
+    try:
+        resp = client.chat(messages, timeout=None, max_tokens=MAX_TOKENS)
+        msg = (resp.get("choices") or [{}])[0].get("message") or {}
+        text = str(msg.get("content") or "")
+    except Exception as e:  # model failure: keep the evidence, do not crash the supervisor
+        text = ""
+        model_err = _clip(e, 300)
+    else:
+        model_err = None
+    parsed = _parse_json(text)
+    norm = _validate(ev["entries"], parsed)
+    by_op = {op: sum(1 for a in norm["actions"] if a["op"] == op) for op in ("add", "update", "delete", "noop")}
+    doc = {
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "task": task_id, "model": (spec.name if spec else None),
+        "actions": [_redact_action(a) for a in norm["actions"]],
+        "invalid": [{"why": _clip(i["why"], 300), "action": _redact_obj(i["action"])} for i in norm["invalid"]],
+        "skill_suggestions": [_redact_obj(s) for s in norm["skill_suggestions"]],
+        "notes": redact_text(norm["notes"]),
+    }
+    if parsed is None:
+        doc["parse_error"] = "model output was not a JSON object"
+        doc["raw"] = redact_text(text)[:2000]
+    if model_err:
+        doc["model_error"] = redact_text(model_err)
+    path = _proposal_path(ctx, task_id)
+    atomic_write(path, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
+    out = {"proposal": ctx.rel(path), "actions": len(norm["actions"]), "invalid": len(norm["invalid"]),
+           "by_op": by_op, "skill_suggestions": len(norm["skill_suggestions"]),
+           "parse_error": parsed is None, "requires_apply": True}
+    if model_err:
+        out["model_error"] = redact_text(model_err)
+    return out
+
+
+def _redact_obj(obj):
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_obj(v) for v in obj]
+    return redact_text(obj) if isinstance(obj, str) else obj
+
+
+def _redact_action(a: dict) -> dict:
+    return _redact_obj({k: v for k, v in a.items() if v is not None})
+
+
+# ---------------------------------------------------------------- apply
+
+
+def _readable(ctx: Ctx, path: str) -> Path:
+    p = Path(os.path.expanduser(str(path)))
+    if not p.is_absolute():
+        p = ctx.cwd / p
+    real = Path(os.path.abspath(str(p))).resolve(strict=False)
+    if real != ctx.root and ctx.root not in real.parents:
+        raise AKError(f"proposal outside repo root: {path}", f"paths are limited to {ctx.root}",
+                      "agentkit memory list", code="AK-MEMORY")
+    return real
+
+
+def apply_proposal(ctx: Ctx, path: str) -> dict:
+    """Execute the valid actions of a proposal file. The only code path that writes memory entries."""
+    p = _readable(ctx, path)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise AKError(f"no proposal at {path}", "run agentkit memory curate first", "agentkit memory curate",
+                      code="AK-MEMORY")
+    except (ValueError, UnicodeError):
+        raise AKError("proposal is not valid JSON", "apply the file written by agentkit memory curate",
+                      "agentkit memory curate", code="AK-MEMORY")
+    if not isinstance(doc, dict):
+        raise AKError("proposal is not a JSON object", "apply the file written by agentkit memory curate",
+                      "agentkit memory curate", code="AK-MEMORY")
+    norm = _validate([_entry_brief(ctx, m) for m in memory.load_all(ctx)], doc)
+    applied, skipped = [], [{"op": i.get("action", {}).get("op") if isinstance(i.get("action"), dict) else None,
+                             "why": i["why"]} for i in norm["invalid"]]
+    for a in norm["actions"]:
+        op = a["op"]
+        if op == "noop":
+            skipped.append({"op": "noop", "id": a.get("id"), "why": "noop"})
+            continue
+        try:
+            if op == "add":
+                memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator")
+            elif op == "update":
+                memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
+                                    category=a.get("category"))
+            else:
+                mp = memory._memory_path(ctx, a["id"])
+                if not mp.exists():
+                    raise AKError(f"no memory '{a['id']}'", "it disappeared since the proposal was written", None,
+                                  code="AK-MEMORY")
+                mp.unlink()
+        except (AKError, OSError) as e:
+            skipped.append({"op": op, "id": a.get("id"), "why": _clip(e, 200)})
+            continue
+        applied.append({"op": op, "id": a.get("id")})
+    doc["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    doc["applied"] = len(applied)
+    doc["skipped_count"] = len(skipped)
+    atomic_write(p, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
+    return {"proposal": ctx.rel(p), "applied": len(applied), "skipped": len(skipped),
+            "actions": applied, "skipped_actions": skipped, "applied_at": doc["applied_at"]}

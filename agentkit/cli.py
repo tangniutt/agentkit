@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--base", default="HEAD", help="git ref the clean worktree starts from")
     v.add_argument("--receipt", action="store_true", help="rerun checks on the base commit and write an EvidenceReceipt")
 
-    mem = sub.add_parser("memory", help="project memory: add|list|search|show|forget|brief")
+    mem = sub.add_parser("memory", help="project memory: add|list|search|show|forget|brief|curate")
     ms = mem.add_subparsers(dest="mem_cmd", parser_class=_Parser)
     ma = ms.add_parser("add")
     ma.add_argument("title")
@@ -142,6 +142,10 @@ def build_parser() -> argparse.ArgumentParser:
     mf = ms.add_parser("forget")
     mf.add_argument("id")
     ms.add_parser("brief")
+    mc = ms.add_parser("curate", help="propose memory maintenance; --apply FILE writes the changes")
+    mc.add_argument("--task", help="task id whose report and outcome entry inform the proposal")
+    mc.add_argument("--model", help="curator model (default: [memory] curator_model, else the worker default)")
+    mc.add_argument("--apply", metavar="FILE", help="apply a proposal file written by a previous curate run")
 
     dr = sub.add_parser("doctor", help="self check with fix hints")
     dr.add_argument("--online", action="store_true", help="also call each configured model once")
