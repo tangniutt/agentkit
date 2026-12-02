@@ -1126,6 +1126,7 @@ def create(ctx: Ctx, a) -> dict:
         warnings.append("image attachments will be sent to the selected model and may contain sensitive information")
     if same_reviewer:
         warnings.append(f"reviewer '{reviewer}' is the same as the worker; self-review is a known false-pass risk (declare a distinct --reviewer)")
+    memory_pack = _select_memory_pack(ctx, a)
     if backend == "builtin":
         _require_builtin_sandbox(cfg, creating=True)
     _ensure_state_ignored(root)
@@ -1142,7 +1143,6 @@ def create(ctx: Ctx, a) -> dict:
                     if queue_pos(root, t["id"]):
                         d["queue_pos"] = queue_pos(root, t["id"])
                     return d
-        memory_pack = _select_memory_pack(ctx, a)
         free = shutil.disk_usage(str(root)).free // (1024 * 1024)
         min_free = int((cfg.get("tasks") or {}).get("min_free_mb", 200))
         if free < min_free:

@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1759 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4998 tokens).
+JSON form: `agentkit manual` (overview, ~1755 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4978 tokens).
 
 ## Quick start (supervisor)
 
@@ -485,31 +485,31 @@ remove model
 
 ### `agentkit task create`
 
-dispatch; fail-to-pass; --memory/--memory-category pack
+dispatch; --memory pack
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `goal` | str |  | optional; what the worker must achieve |
-| `--goal` | str |  | same as the positional goal |
-| `--check` | str |  | repeatable; acceptance command, e.g. 'pytest -q' |
-| `--allow-baseline-pass` | bool |  | baseline checks may pass (default: must fail) |
+| `--goal` | str |  | same as positional goal |
+| `--check` | str |  | repeatable; acceptance command |
+| `--allow-baseline-pass` | bool |  | allow checks that pass at base |
 | `--allow` | str |  | repeatable; glob/dir the worker may change |
 | `--attach` | str |  | repeatable; image attachment |
 | `--skill` | str |  | repeatable; mount bundled skill |
 | `--doc` | str |  | repeatable; mount project doc |
-| `--memory` | str |  | repeatable; memory id for the worker pack |
-| `--memory-category` | str |  | repeatable; pack from this memory category |
+| `--memory` | str |  | repeatable; memory id for pack |
+| `--memory-category` | str |  | repeatable; pack from memory category |
 | `--reviewer` | str |  | reviewer != worker |
-| `--budget-tokens` | int |  | worker token budget |
-| `--budget-usd` | float |  | USD budget (needs prices) |
-| `--budget-minutes` | float |  | time budget (minutes) |
-| `--tier` | str |  | low\|mid\|high: pick a model by tier |
-| `--model` | str |  | worker model id or name |
+| `--budget-tokens` | int |  | stop after N worker tokens |
+| `--budget-usd` | float |  | stop after N USD |
+| `--budget-minutes` | float |  | stop after N minutes |
+| `--tier` | str |  | low\|mid\|high model tier |
+| `--model` | str |  | builtin or backend model id |
 | `--backend` | str | `builtin` | worker backend |
-| `--fresh` | bool |  | bypass task content dedupe and create a new run |
+| `--fresh` | bool |  | bypass dedupe; new run |
 
 - **Output `data`:** `id,status,deduped,reused?,attachments?,verdict?,warnings?`
-- **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-USAGE` (bad command line arguments)
+- **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** tokens, net, exec, state
 - **Example:** `agentkit task create x --check true`
 
@@ -589,7 +589,7 @@ resume; batch paused
 
 ### `agentkit task handoff`
 
-handoff; keep budgets; --backend claude_code for big tasks
+handoff; keep budgets
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -649,7 +649,7 @@ answer a worker question and resume
 
 ### `agentkit task accept`
 
-accept a verified pass; --force also takes needs_review if checks pass; no merge
+accept verified pass (no merge); --force takes needs_review
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -692,7 +692,7 @@ remove finished worktrees/branches
 
 ### `agentkit goal create`
 
-create bounded Goal over one task
+bounded Goal over one task
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -978,7 +978,7 @@ redacted bug-report archive
 
 ### `agentkit feedback`
 
-draft only; --improve adds evidence; dedup first
+draft only; --improve adds evidence
 
 | arg | type | default | notes |
 |---|---|---|---|
