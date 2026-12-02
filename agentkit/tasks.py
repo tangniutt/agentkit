@@ -1827,8 +1827,8 @@ def learn(root: Path, t: dict) -> None:
     lines = [f"- {m} | {typ}: {c['pass']} pass / {c['fail']} fail" for m, by in sorted(stats.items()) for typ, c in sorted(by.items())]
     memory.add(ctx, "Worker model results by task type", "\n".join(lines[-20:]), "tools-models", pinned=False,
                mid="model-stats", source="auto")
+    why = t.get("reason") or ""
     if not passed:
-        why = t.get("reason") or ""
         if rep.get("verdict") == "fail":
             bad = [c for c in rep.get("checks", []) if c.get("result") != "pass"]
             why = f"check failed: {bad[0]['cmd'][:60]} -> {str(bad[0].get('why', ''))[:80]}" if bad else why
@@ -1842,6 +1842,19 @@ def learn(root: Path, t: dict) -> None:
         known.append(f"- {time.strftime('%Y-%m-%d')} {t.get('type')} via {t['model']}: {why[:140]}")
         memory.add(ctx, "Recent task failure reasons", "\n".join(known[-8:]), "lessons", pinned=False,
                    mid="task-failures", source="auto")
+    goal_line = " ".join(str(t.get("goal") or "").splitlines()[0].split())[:60] if t.get("goal") else ""
+    body = [f"task: {t.get('type', 'other')} via {t.get('backend', 'builtin')}/{t['model']}",
+            f"verdict: {t.get('verdict') or t.get('status')}",
+            f"rounds: {t.get('rounds', 0)} tokens: {t.get('tokens', 0)}"]
+    changed = rep.get("changed") or []
+    body.append("changed:" if changed else "changed: (none)")
+    body.extend(changed[:10])
+    if not passed:
+        body.append(f"pitfall: {why[:200]}")
+        if t.get("stopped"):
+            body.append(f"stopped: {str(t['stopped'])[:120]}")
+    memory.add(ctx, f"Outcome {t['id']}: {goal_line}", "\n".join(body)[:800],
+               "project-info" if passed else "lessons", pinned=False, mid=f"outcome-{t['id']}", source="auto")
     update(root, t["id"], learned=True)
 
 

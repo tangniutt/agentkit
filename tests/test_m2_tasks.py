@@ -624,6 +624,32 @@ def test_auto_memory_records_results(ak, repo, fake):
 
 
 @pytest.mark.requires_bwrap
+def test_learn_writes_outcome_entry(ak, repo, fake):
+    project(repo, ak, fake)
+    fake.add("[OUTCOME]", FIX)
+    tid = create(ak, "fix add [OUTCOME]")
+    assert wait(ak, tid)["verdict"] == "pass"
+    m = ak("memory", "show", f"outcome-{tid}")
+    assert m["ok"], m
+    assert m["data"]["category"] == "project-info"
+    assert "M calc.py" in m["data"]["body"]
+
+
+@pytest.mark.requires_bwrap
+def test_learn_skips_outcome_for_suspicious(ak, repo, fake):
+    project(repo, ak, fake)
+    fake.add("[SUSPICIOUS]", [
+        {"call": "read", "args": {"spec": "calc.py"}},
+        {"call": "edit", "args": {"path": "tests/test_calc.py", "old": "assert add(2, 3) == 5", "new": "assert True"}},
+        {"call": "run", "args": {"command": CHECK}},
+        {"call": "finish", "args": {"summary": "fixed"}},
+    ])
+    tid = create(ak, "fix add [SUSPICIOUS]")
+    wait(ak, tid)
+    assert not ak("memory", "show", f"outcome-{tid}")["ok"]
+
+
+@pytest.mark.requires_bwrap
 def test_gemini_thought_signature_echoed(ak, repo, fake):
     project(repo, ak, fake)
     steps = [dict(s, sig="sig-abc") for s in FIX]
