@@ -63,6 +63,13 @@ def tjson(repo, tid):
     return json.loads((repo / ".agentkit" / "tasks" / tid / "task.json").read_text())
 
 
+def auto_retries(repo, tid):
+    """The `auto_retry` events emitted by run_task's handoff loop, oldest first."""
+    path = repo / ".agentkit" / "logs" / f"events-{tid}.jsonl"
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [e for e in events if e.get("event") == "auto_retry"]
+
+
 @pytest.mark.requires_bwrap
 def test_task_end_to_end_isolated(ak, repo, fake):
     project(repo, ak, fake)
@@ -326,6 +333,60 @@ def test_stuck_worker_auto_retries_before_failing(ak, repo, fake):
     s = wait(ak, tid)
     assert s["status"] == "failed", s
     assert tjson(repo, tid).get("auto_retries") == 1
+
+
+@pytest.mark.requires_bwrap
+def test_rounds_worker_auto_retries_before_failing(ak, repo, fake):
+    """Issue #34: a worker that exhausts its rounds is automatically retried
+    (resume transcript, floored budget), up to max_handoffs times, not failed outright."""
+    project(repo, ak, fake, cfg="max_rounds = 4\nmax_handoffs = 1\n")
+    (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "notes")
+    explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(12)]
+    fake.add("[ROUNDS]", explore)
+    tid = create(ak, "fix add [ROUNDS]")
+    s = wait(ak, tid)
+    assert s["status"] == "stopped" and "rounds" in s["why"], s
+    assert tjson(repo, tid).get("auto_retries") == 1
+
+
+@pytest.mark.requires_bwrap
+def test_no_diff_stuck_worker_auto_retries_before_failing(ak, repo, fake):
+    """Issue #34: a worker stopped by the no-diff watchdog is retried, not failed outright."""
+    project(repo, ak, fake, cfg="stuck_rounds = 3\nmax_handoffs = 1\n")
+    fake.add("[STUCK]", [{"call": "read", "args": {"spec": "calc.py"}}])
+    tid = create(ak, "fix add [STUCK]")
+    s = wait(ak, tid)
+    assert tjson(repo, tid).get("auto_retries") == 1
+
+
+@pytest.mark.requires_bwrap
+def test_retry_rounds_floor(ak, repo, fake):
+    """Issue #34: retry segments get floored round budgets (40->20->15)."""
+    project(repo, ak, fake, cfg="max_handoffs = 2\n")
+    (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "notes")
+    explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(12)]
+    fake.add("[FLOOR40]", explore)
+    tid = create(ak, "fix add [FLOOR40]")
+    s = wait(ak, tid)
+    assert [e.get("max_rounds") for e in auto_retries(repo, tid)] == [20, 15]
+
+
+@pytest.mark.requires_bwrap
+def test_retry_rounds_floor_small_budget(ak, repo, fake):
+    """Issue #34: the floor never shrinks a small budget (10->10)."""
+    project(repo, ak, fake, cfg="max_rounds = 10\nmax_handoffs = 1\n")
+    (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "notes")
+    explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(12)]
+    fake.add("[FLOOR10]", explore)
+    tid = create(ak, "fix add [FLOOR10]")
+    s = wait(ak, tid)
+    assert [e.get("max_rounds") for e in auto_retries(repo, tid)] == [10]
 
 
 @pytest.mark.requires_bwrap
