@@ -962,6 +962,42 @@ def _mount_reading(ctx: Ctx, a) -> tuple[str, list, list]:
     return "\n".join(parts) + f"\n\nGOAL:\n{a.goal}", skills_meta, docs_meta
 
 
+def _select_memory_pack(ctx: Ctx, a) -> list:
+    """Resolve --memory/--memory-category (or auto-select by goal) into entry ids.
+
+    Explicit ids must exist (AK-USAGE otherwise); categories alone pick by
+    select_for_task(goal, categories); neither flag auto-selects by goal."""
+    from . import memory
+
+    ids = list(getattr(a, "memory", None) or [])
+    categories = list(getattr(a, "memory_category", None) or [])
+    if ids:
+        for mid in ids:
+            try:
+                memory.get(ctx, mid)
+            except AKError:
+                raise AKError(f"unknown memory id '{mid}'", "id not found; see agentkit memory list",
+                              "agentkit memory list", code="AK-USAGE") from None
+        return list(dict.fromkeys(ids))
+    if categories:
+        return [m["id"] for m in memory.select_for_task(ctx, a.goal, categories)]
+    return [m["id"] for m in memory.select_for_task(ctx, a.goal)]
+
+
+def _record_memory_dispatches(ctx: Ctx, ids) -> list:
+    """Count one dispatch per pack entry; return ids that now qualify for pinning (>= 3)."""
+    from . import memory
+
+    picked = []
+    for mid in ids:
+        try:
+            if memory.note_dispatch(ctx, mid) >= 3:
+                picked.append(mid)
+        except AKError:
+            pass
+    return picked
+
+
 def create(ctx: Ctx, a) -> dict:
     from . import images as I, models as M
 
@@ -1106,6 +1142,7 @@ def create(ctx: Ctx, a) -> dict:
                     if queue_pos(root, t["id"]):
                         d["queue_pos"] = queue_pos(root, t["id"])
                     return d
+        memory_pack = _select_memory_pack(ctx, a)
         free = shutil.disk_usage(str(root)).free // (1024 * 1024)
         min_free = int((cfg.get("tasks") or {}).get("min_free_mb", 200))
         if free < min_free:
@@ -1137,6 +1174,8 @@ def create(ctx: Ctx, a) -> dict:
             t["skills"] = skills_meta
         if docs_meta:
             t["docs"] = docs_meta
+        if memory_pack:
+            t["memory_pack"] = memory_pack
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -1147,6 +1186,10 @@ def create(ctx: Ctx, a) -> dict:
         t["sandbox_status"] = SandboxStatus(sandbox_id=f"sandbox-{tid}", task_id=tid, provider=provider,
                                             state="pending", capabilities=caps).to_dict()
         t.update(_bind_task_credential(t, cfg, backend, model_name, root))
+        if memory_pack:
+            pin_suggested = _record_memory_dispatches(ctx, memory_pack)
+            if pin_suggested:
+                t["memory_pin_suggested"] = pin_suggested
         save(root, t)
         EventLog(root, tid, "task").emit("created", step=0, model=model_name or backend, backend=backend,
                                          cli_run=ctx.run_id or None)
@@ -1371,6 +1414,14 @@ def run_task(root: Path, tid: str) -> None:
         brief_txt = dumps(b.data)
     except Exception:
         pass
+    if t.get("memory_pack"):
+        try:
+            pack_budget = int((cfg.get("memory") or {}).get("pack_tokens", 2000))
+            pack = memory.pack_text(Ctx(root=root, cwd=root), t["memory_pack"], pack_budget)
+            if pack:
+                brief_txt += "\n\nMemory pack for this task:\n" + pack
+        except Exception:
+            pass
     resume_txt = None
     if t.get("resumes"):
         if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
@@ -1787,6 +1838,8 @@ def verify_task(root: Path, tid: str) -> dict:
         report["why"] = "baseline checks did not fail as required; acceptance cannot prove this task"
     if t.get("claim"):
         report["claim_untrusted"] = t["claim"][:120]
+    if t.get("memory_pin_suggested"):
+        report["memory_pin_suggested"] = t["memory_pin_suggested"]
     if t.get("question"):
         report["question"] = t["question"]
         report["waiting"] = True

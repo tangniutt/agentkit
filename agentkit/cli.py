@@ -186,6 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--attach", action="append", default=[], help="image attachment")
     tc.add_argument("--skill", action="append", default=[], help="mount bundled skill")
     tc.add_argument("--doc", action="append", default=[], help="mount project doc")
+    tc.add_argument("--memory", action="append", default=[], help="memory id for the worker pack")
+    tc.add_argument("--memory-category", action="append", default=[], help="pack from this memory category")
     tc.add_argument("--reviewer", help="reviewer != worker")
     tc.add_argument("--budget-tokens", type=int, help="stop after this many worker tokens")
     tc.add_argument("--budget-usd", type=float, help="stop after this many USD (needs model prices)")

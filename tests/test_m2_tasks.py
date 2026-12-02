@@ -689,3 +689,27 @@ def test_dirty_tree_warning_and_status_list(ak, repo, fake):
     wait(ak, r["data"]["id"])
     lst = ak("task", "status")["data"]
     assert lst["total"] == 1 and lst["tasks"][0]["id"] == r["data"]["id"]
+
+
+@pytest.mark.requires_bwrap
+def test_create_with_memory_pack_reaches_worker(ak, repo, fake):
+    project(repo, ak, fake)
+    body = "Always run the calc tests with PYTHONPATH=src."
+    assert ak("memory", "add", "Calc tests", body, "-c", "tools-models", "--id", "run-tests")["ok"]
+    fake.add("[MEMPACK]", FIX)
+    tid = create(ak, "fix add [MEMPACK]", "--memory", "run-tests")
+    st = ak("task", "status", tid)["data"]
+    assert st["id"] == tid
+    rec = tjson(repo, tid)
+    assert rec["memory_pack"] == ["run-tests"]
+    assert wait(ak, tid)["verdict"] == "pass"
+    first = fake.requests_for("[MEMPACK]")[0]["body"]["messages"][0]["content"]
+    assert "Memory pack for this task:" in first and body in first
+    show = ak("memory", "show", "run-tests")["data"]
+    assert "dispatches" not in show
+
+
+def test_create_rejects_unknown_memory_id(ak, repo, fake):
+    project(repo, ak, fake)
+    r = ak("task", "create", "fix add [NOMEM]", "--check", CHECK, "--memory", "does-not-exist")
+    assert not r["ok"] and r["error"]["code"] == "AK-USAGE"

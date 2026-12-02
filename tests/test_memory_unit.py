@@ -55,3 +55,26 @@ def test_fts_index_persists_and_refreshes(tmp_path):
     rows = memory._fts_search(ctx, memory.load_all(ctx), "bubblewrap")
     assert rows is not None
     assert any(mid == "sandbox-escape" for mid, _ in rows)
+
+
+def test_pack_text_keeps_entries_whole_and_notes_omissions(tmp_path):
+    ctx = _ctx(tmp_path)
+    memory.add(ctx, "A", "x" * 100, "lessons", mid="alpha")
+    memory.add(ctx, "B", "y" * 100, "lessons", mid="beta")
+    pack = memory.pack_text(ctx, ["alpha", "beta"], budget_tokens=30)
+    assert "## A (alpha)" in pack and "x" * 100 in pack
+    assert "## B (beta)" not in pack and "yyy" not in pack
+    assert "(1 more entries omitted by the pack budget)" in pack
+    tiny = memory.pack_text(ctx, ["alpha", "beta"], budget_tokens=5)
+    assert tiny == "(2 more entries omitted by the pack budget)"
+
+
+def test_note_dispatch_counts_without_touching_updated(tmp_path):
+    ctx = _ctx(tmp_path)
+    m = memory.add(ctx, "Watchdog", "facts", "lessons", mid="watchdog")
+    assert memory.note_dispatch(ctx, "watchdog") == 1
+    assert memory.note_dispatch(ctx, "watchdog") == 2
+    again = memory.get(ctx, "watchdog")
+    assert again["dispatches"] == 2
+    assert again["updated"] == m["updated"]
+    assert again["body"].rstrip() == m["body"].rstrip()

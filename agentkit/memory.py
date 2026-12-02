@@ -64,7 +64,7 @@ def _memory_path(ctx: Ctx, mid: str) -> Path:
 
 
 def _write(ctx: Ctx, m: dict):
-    keys = ["id", "title", "category", "pinned", "related", "anchors", "source", "created", "updated"]
+    keys = ["id", "title", "category", "pinned", "related", "anchors", "source", "created", "updated", "dispatches"]
     lines = ["---"]
     for k in keys:
         if k in m and m[k] is not None:
@@ -76,6 +76,37 @@ def _write(ctx: Ctx, m: dict):
 
 def load_all(ctx: Ctx) -> list:
     return [_parse(p) for p in sorted(_dir(ctx).glob("*.md"))]
+
+
+def note_dispatch(ctx: Ctx, mid: str) -> int:
+    """Count one dispatch that carried this entry, keeping its 'updated' stamp (content unchanged)."""
+    m = get(ctx, mid)
+    n = int(m.get("dispatches") or 0) + 1
+    m["dispatches"] = n
+    _write(ctx, m)
+    return n
+
+
+def pack_text(ctx: Ctx, ids, budget_tokens: int = 2000) -> str:
+    """Render the given entries whole ('## <title> (<id>)' + body) within budget_tokens*4 chars.
+
+    Stops at an entry boundary; entries left out are reported as a trailing note."""
+    limit = max(0, int(budget_tokens)) * 4
+    mems = []
+    for mid in ids or []:
+        try:
+            mems.append(get(ctx, mid))
+        except AKError:
+            continue
+    parts, used = [], 0
+    for i, m in enumerate(mems):
+        block = f"## {m.get('title', '')} ({m['id']})\n{m.get('body', '').rstrip()}\n"
+        if used + len(block) > limit:
+            parts.append(f"({len(mems) - i} more entries omitted by the pack budget)")
+            break
+        parts.append(block)
+        used += len(block)
+    return "\n".join(parts)
 
 
 def get(ctx: Ctx, mid: str) -> dict:

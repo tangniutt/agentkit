@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1759 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4984 tokens).
+JSON form: `agentkit manual` (overview, ~1759 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4998 tokens).
 
 ## Quick start (supervisor)
 
@@ -485,29 +485,31 @@ remove model
 
 ### `agentkit task create`
 
-dispatch; fail-to-pass
+dispatch; fail-to-pass; --memory/--memory-category pack
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `goal` | str |  | optional; what the worker must achieve |
 | `--goal` | str |  | same as the positional goal |
 | `--check` | str |  | repeatable; acceptance command, e.g. 'pytest -q' |
-| `--allow-baseline-pass` | bool |  | allow checks that already pass on the base commit (default: baseline must fail) |
+| `--allow-baseline-pass` | bool |  | baseline checks may pass (default: must fail) |
 | `--allow` | str |  | repeatable; glob/dir the worker may change |
 | `--attach` | str |  | repeatable; image attachment |
 | `--skill` | str |  | repeatable; mount bundled skill |
 | `--doc` | str |  | repeatable; mount project doc |
+| `--memory` | str |  | repeatable; memory id for the worker pack |
+| `--memory-category` | str |  | repeatable; pack from this memory category |
 | `--reviewer` | str |  | reviewer != worker |
-| `--budget-tokens` | int |  | stop after this many worker tokens |
-| `--budget-usd` | float |  | stop after this many USD (needs model prices) |
-| `--budget-minutes` | float |  | stop after this many minutes |
+| `--budget-tokens` | int |  | worker token budget |
+| `--budget-usd` | float |  | USD budget (needs prices) |
+| `--budget-minutes` | float |  | time budget (minutes) |
 | `--tier` | str |  | low\|mid\|high: pick a model by tier |
-| `--model` | str |  | builtin name, Codex id, OpenCode provider/model, Qoder model, or Cursor model |
+| `--model` | str |  | worker model id or name |
 | `--backend` | str | `builtin` | worker backend |
 | `--fresh` | bool |  | bypass task content dedupe and create a new run |
 
 - **Output `data`:** `id,status,deduped,reused?,attachments?,verdict?,warnings?`
-- **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state)
+- **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-USAGE` (bad command line arguments)
 - **Side effects:** tokens, net, exec, state
 - **Example:** `agentkit task create x --check true`
 

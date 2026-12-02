@@ -95,7 +95,7 @@ SPEC: dict = {
                    "fx": ["tokens", "net"], "ex": "agentkit model test cheap"},
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
-    "task create": {"do": "dispatch; fail-to-pass",
+    "task create": {"do": "dispatch; --memory/--memory-category pack",
                     "out": "id,status,deduped,reused?,attachments?,verdict?,warnings?",
                     "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE"],
                     "fx": ["tokens", "net", "exec", "state"],
