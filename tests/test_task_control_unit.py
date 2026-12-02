@@ -3,10 +3,12 @@
 """Task diff, steering, questions and supervisor decisions."""
 import json
 
+import pytest
+
 from agentkit import sandbox, tasks
 from agentkit.cli import build_parser
 from agentkit.config import load_config
-from agentkit.core import Ctx
+from agentkit.core import AKError, Ctx
 from agentkit.models import ModelSpec
 from agentkit.worker import Worker
 from conftest import git
@@ -140,6 +142,48 @@ def test_accept_requires_pass_and_reject_records_reason(repo):
     assert accepted["accepted"] and not accepted["merged"]
     rejected = tasks.decide(repo, tid, False, "wrong approach")
     assert rejected["rejected"] and tasks.load(repo, tid)["rejection_reason"] == "wrong approach"
+
+
+def _receipt(repo, tid, checks):
+    d = repo / ".agentkit" / "tasks" / tid
+    flags = [{"flag": "tests_modified", "paths": ["tests/x.py"]}]
+    (d / "receipt.json").write_text(
+        json.dumps({"checks": checks, "suspicious": flags}), encoding="utf-8")
+    return flags
+
+
+def test_accept_force_needs_review_all_checks_pass(repo):
+    tid, _ = _task(repo, verdict="needs_review")
+    flags = _receipt(repo, tid, [{"result": "pass"}, {"result": "pass"}])
+    out = tasks.decide(repo, tid, True, force=True)
+    assert out["accepted"]
+    rec = tasks.load(repo, tid)
+    assert rec["suspicious_override"] == {"forced": True, "flags": flags}
+
+
+def test_accept_force_refuses_failed_check(repo):
+    tid, _ = _task(repo, verdict="needs_review")
+    _receipt(repo, tid, [{"result": "pass"}, {"result": "fail"}])
+    with pytest.raises(AKError) as exc:
+        tasks.decide(repo, tid, True, force=True)
+    assert exc.value.code == "AK-TASK-STATE"
+
+
+def test_accept_force_needs_review_without_force_refuses(repo):
+    tid, _ = _task(repo, verdict="needs_review")
+    _receipt(repo, tid, [{"result": "pass"}])
+    with pytest.raises(AKError) as exc:
+        tasks.decide(repo, tid, True)
+    assert exc.value.code == "AK-TASK-STATE"
+
+
+def test_accept_force_cli_dispatch(repo):
+    tid, _ = _task(repo, verdict="needs_review")
+    flags = _receipt(repo, tid, [{"result": "pass"}])
+    ctx = Ctx(root=repo, cwd=repo, config=load_config(repo))
+    accepted = tasks.cmd_task(ctx, build_parser().parse_args(["task", "accept", tid, "--force"]))
+    assert accepted.data["accepted"]
+    assert tasks.load(repo, tid)["suspicious_override"] == {"forced": True, "flags": flags}
 
 
 class _AskClient:

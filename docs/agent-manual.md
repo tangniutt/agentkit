@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools for AI agents + optional cheap worker with i
 
 Global options: --budget N (output tokens, default 2000), --human (text), --root DIR; anywhere on the line.
 
-JSON form: `agentkit manual` (overview, ~1759 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4980 tokens).
+JSON form: `agentkit manual` (overview, ~1759 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4984 tokens).
 
 ## Quick start (supervisor)
 
@@ -647,16 +647,17 @@ answer a worker question and resume
 
 ### `agentkit task accept`
 
-record acceptance of a verified pass; does not merge
+accept a verified pass; --force also takes needs_review if checks pass; no merge
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `id` | str |  |  |
+| `--force` | bool |  | accept a needs_review task whose checks all passed; records suspicious_override |
 
 - **Output `data`:** `id,accepted,verdict,merged(false),next`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** state
-- **Example:** `agentkit task accept t1a2b3c`
+- **Example:** `agentkit task accept t1a2b3c --force`
 
 ### `agentkit task reject`
 

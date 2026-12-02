@@ -230,6 +230,8 @@ def build_parser() -> argparse.ArgumentParser:
     ta.add_argument("text")
     tac = ts.add_parser("accept")
     tac.add_argument("id")
+    tac.add_argument("--force", action="store_true",
+                     help="accept a needs_review task whose checks all passed; records suspicious_override")
     trej = ts.add_parser("reject")
     trej.add_argument("id")
     trej.add_argument("reason", nargs="?")

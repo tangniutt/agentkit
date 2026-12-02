@@ -2195,7 +2195,7 @@ def cmd_task(ctx: Ctx, a) -> Result:
         out = answer(ctx, a.id, a.text)
         return Result(out, False, ctx.next_cmd("task", "wait", out["id"], "--timeout", "600"))
     if sub == "accept":
-        return Result(decide(root, a.id, True))
+        return Result(decide(root, a.id, True, force=getattr(a, "force", False)))
     if sub == "reject":
         return Result(decide(root, a.id, False, a.reason or ""))
     if sub == "cancel":
