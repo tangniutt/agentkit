@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8
+
+Released 2026-12-03.
+
+- ai-dev-team skills pack: two structural seats adopted from the "Aligning AI Teams" findings (diffusion of responsibility in agent teams). The acceptance seat is now the designated system-level safety lead (owns integration checks, runs or demands the full suite after multi-task chains, answers Tested/Detected/Fixed at every acceptance, may block on system-level grounds); the chief-architect seat gains the coordinator duty (publishes and maintains the standing Safety & Integration Spec); new templates/safety-spec.md.
+
 ## 0.2.7
 
 Released 2026-12-03.
