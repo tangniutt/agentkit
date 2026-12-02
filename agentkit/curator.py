@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -23,13 +24,20 @@ from .redact import redact_text
 
 BODY_CHARS = 400
 MAX_TOKENS = 2000
+SKILL_DESC_CHARS = 240
+SKILL_FIELD_CHARS = 400
 EVIDENCE = ("single", "verified")
 CATEGORIES = memory.CATEGORIES
+OBS_TYPES = ("correction", "thrashing", "repetition", "failure", "blind_spot")
+CONFIDENCE = ("low", "medium", "high")
+SKILL_OPS = ("add", "edit", "delete")
+SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
 SYSTEM_PROMPT = """You are the memory curator for a coding agent's project memory store.
-Review the entries and task evidence and propose maintenance actions.
+Review the entries and task evidence and propose maintenance actions. You also observe finished work for
+skill-relevant signals and propose skill changes. You never change anything yourself: proposals only.
 
-Rules:
+Memory rules:
 - A failure lesson records the root-cause class [dispatch|worker-capability|harness|infrastructure|upstream],
   the exact dead end that was hit, and what not to retry.
 - A success records only a REUSABLE recipe; otherwise propose nothing.
@@ -37,10 +45,28 @@ Rules:
 - Every proposed entry carries evidence: "single" (seen once) or "verified" (reproduced).
 - Do not invent memory ids; update/delete ids must exist in the inventory.
 
+Observation triggers (record only what the evidence shows):
+(a) correction: the user or manager corrected an approach.
+(b) thrashing: the same step needed 3+ tries; record the working path and the dead ends.
+(c) repetition: a similar workflow succeeded a second time with no skill covering it -> new-skill candidate.
+(d) failure: following an existing skill errored, was outdated, or misfired.
+(e) blind_spot: the process itself missed something.
+
+Recording principles: principles, not diary; state the why; never record one-off preferences, momentary
+numbers (prices, quotas, versions) or any secret. "new: <candidate name>" is a skill that does not exist
+yet and must not duplicate one in the skills inventory.
+
 Output ONLY a JSON object, no prose and no markdown fences:
 {"actions": [{"op": "add|update|delete|noop", "id": "...", "category": "...", "title": "...",
   "body": "...", "evidence": "single|verified", "reason": "..."}],
- "skill_suggestions": [{"skill": "...", "change": "...", "reason": "..."}], "notes": "..."}"""
+ "observations": [{"skill": "<bundled name or 'new: <candidate>'>",
+   "type": "correction|thrashing|repetition|failure|blind_spot", "what_happened": "...",
+   "evidence": "<short excerpt or reference>", "proposed_change": "<section to add/edit/delete, and to what>",
+   "scope": "<when it holds / does not hold>", "confidence": "low|medium|high",
+   "evidence_grade": "single|verified"}],
+ "skill_suggestions": [{"skill": "<bundled skill>", "op": "add|edit|delete", "change": "...",
+   "reason": "...", "evidence": "...", "scope": "...", "confidence": "low|medium|high"}],
+ "notes": "..."}"""
 
 
 def _utc_now() -> str:
@@ -83,10 +109,42 @@ def _task_evidence(ctx: Ctx, task_id: str) -> dict:
     }
 
 
+def _skill_description(text: str) -> str:
+    m = re.search(r"^---\s*$(.*?)^---\s*$", text, re.M | re.S)
+    if m:
+        dm = re.search(r"^description:\s*(.+)$", m.group(1), re.M)
+        if dm:
+            return _clip(dm.group(1).strip().strip('"\'')[:SKILL_DESC_CHARS], SKILL_DESC_CHARS)
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith(("#", "---")):
+            return _clip(s, SKILL_DESC_CHARS)
+    return ""
+
+
+def _skills_inventory() -> list:
+    """Bundled skills (name + first line of the description) so the curator can judge against what exists."""
+    inv: list = []
+    try:
+        dirs = sorted(p for p in SKILLS_DIR.iterdir() if p.is_dir())
+    except OSError:
+        return inv
+    for d in dirs:
+        p = d / "SKILL.md"
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        inv.append({"name": d.name, "description": _skill_description(text)})
+    return inv
+
+
 def build_evidence(ctx: Ctx, task_id: Optional[str] = None) -> dict:
-    """Entry inventory (bodies clipped), stale flags, and the task report + outcome entry when given."""
+    """Entry inventory (bodies clipped), stale flags, bundled skills, and the task report + outcome entry when given."""
     entries = [_entry_brief(ctx, m) for m in memory.load_all(ctx)]
-    ev: dict = {"entries": entries, "count": len(entries)}
+    ev: dict = {"entries": entries, "count": len(entries), "skills": _skills_inventory()}
     if task_id:
         ev["task"] = _task_evidence(ctx, task_id)
         try:
@@ -119,7 +177,7 @@ def _parse_json(text: str):
     return None
 
 
-def _validate(entries: list, doc) -> dict:
+def _validate(entries: list, doc, skill_names=None) -> dict:
     """Split model output into executable actions and invalid ones; never raises on bad actions."""
     ids = {e.get("id") for e in entries}
     actions: list = []
@@ -171,10 +229,101 @@ def _validate(entries: list, doc) -> dict:
         evidence = a.get("evidence") if a.get("evidence") in EVIDENCE else "single"
         actions.append({"op": "add", "id": new_id, "category": cat, "title": title, "body": body,
                         "evidence": evidence, "reason": reason})
-    skills = [s for s in (doc.get("skill_suggestions") if isinstance(doc, dict) else []) or []
-              if isinstance(s, dict)]
+    if skill_names is None:
+        skill_names = {s["name"] for s in _skills_inventory()}
+    skills, bad_skills = _validate_skill_suggestions(
+        doc.get("skill_suggestions") if isinstance(doc, dict) else None, skill_names)
+    observations, bad_obs = _validate_observations(doc.get("observations") if isinstance(doc, dict) else None,
+                                                   skill_names)
+    invalid += [{"kind": "skill", **i} for i in bad_skills] + [{"kind": "observation", **i} for i in bad_obs]
     notes = _clip(doc.get("notes", "") if isinstance(doc, dict) else "", 1000)
-    return {"actions": actions, "invalid": invalid, "skill_suggestions": skills, "notes": notes}
+    return {"actions": actions, "invalid": invalid, "skill_suggestions": skills,
+            "observations": observations, "notes": notes}
+
+
+def _skill_field(obj: dict, key: str, n: int = SKILL_FIELD_CHARS, required: bool = False) -> Optional[str]:
+    v = obj.get(key)
+    if not isinstance(v, str) or (required and not v.strip()):
+        return None if required else ""
+    return _clip(v, n)
+
+
+def _validate_skill_suggestions(raw, skill_names: set) -> tuple:
+    """Full skill-change proposals. An edit/delete must name a bundled skill; an add must not collide."""
+    out: list = []
+    bad: list = []
+    for s in raw if isinstance(raw, list) else []:
+        if not isinstance(s, dict):
+            bad.append({"action": s, "why": "skill proposal is not an object"})
+            continue
+        name = s.get("skill")
+        if not isinstance(name, str) or not name.strip():
+            bad.append({"action": s, "why": "skill proposal has no skill name"})
+            continue
+        name = name.strip()
+        op = str(s.get("op") or "edit").strip().lower()
+        target = name[4:].strip() if name.lower().startswith("new:") else name
+        if op not in SKILL_OPS:
+            bad.append({"action": s, "why": f"unknown skill op '{op}'"})
+            continue
+        change = _skill_field(s, "change", required=True)
+        if change is None:
+            bad.append({"action": s, "why": f"skill {op} proposal has no change"})
+            continue
+        if op in ("edit", "delete"):
+            if target not in skill_names:
+                bad.append({"action": s, "why": f"no bundled skill named '{_clip(target, 60)}'"})
+                continue
+        elif target in skill_names:
+            bad.append({"action": s, "why": f"skill '{_clip(target, 60)}' already exists"})
+            continue
+        conf = s.get("confidence") if s.get("confidence") in CONFIDENCE else "low"
+        out.append({"skill": target, "op": op, "change": change,
+                    "reason": _skill_field(s, "reason"), "evidence": _skill_field(s, "evidence"),
+                    "scope": _skill_field(s, "scope"), "confidence": conf})
+    return out, bad
+
+
+def _validate_observations(raw, skill_names: set) -> tuple:
+    """Structured skill observations. Malformed ones are listed as invalid, never fatal."""
+    out: list = []
+    bad: list = []
+    for o in raw if isinstance(raw, list) else []:
+        if not isinstance(o, dict):
+            bad.append({"action": o, "why": "observation is not an object"})
+            continue
+        name = o.get("skill")
+        if not isinstance(name, str) or not name.strip():
+            bad.append({"action": o, "why": "observation has no skill"})
+            continue
+        name = name.strip()
+        otype = str(o.get("type") or "").strip().lower()
+        if otype not in OBS_TYPES:
+            bad.append({"action": o, "why": f"unknown observation type '{_clip(otype, 40)}'"})
+            continue
+        what = _skill_field(o, "what_happened", required=True)
+        change = _skill_field(o, "proposed_change", required=True)
+        if what is None or change is None:
+            bad.append({"action": o, "why": "observation needs what_happened and proposed_change"})
+            continue
+        if name.lower().startswith("new:"):
+            cand = name[4:].strip()
+            if not cand:
+                bad.append({"action": o, "why": "new: observation has no candidate name"})
+                continue
+            if cand in skill_names:
+                bad.append({"action": o, "why": f"skill '{_clip(cand, 60)}' already exists"})
+                continue
+            name = f"new: {cand}"
+        elif name not in skill_names:
+            bad.append({"action": o, "why": f"no bundled skill named '{_clip(name, 60)}'"})
+            continue
+        conf = o.get("confidence") if o.get("confidence") in CONFIDENCE else "low"
+        grade = o.get("evidence_grade") if o.get("evidence_grade") in EVIDENCE else "single"
+        out.append({"skill": name, "type": otype, "what_happened": what,
+                    "evidence": _skill_field(o, "evidence"), "proposed_change": change,
+                    "scope": _skill_field(o, "scope"), "confidence": conf, "evidence_grade": grade})
+    return out, bad
 
 
 # ---------------------------------------------------------------- propose
@@ -225,13 +374,16 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
     else:
         model_err = None
     parsed = _parse_json(text)
-    norm = _validate(ev["entries"], parsed)
+    skill_names = {s["name"] for s in ev["skills"]}
+    norm = _validate(ev["entries"], parsed, skill_names)
     by_op = {op: sum(1 for a in norm["actions"] if a["op"] == op) for op in ("add", "update", "delete", "noop")}
     doc = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "task": task_id, "model": (spec.name if spec else None),
         "actions": [_redact_action(a) for a in norm["actions"]],
-        "invalid": [{"why": _clip(i["why"], 300), "action": _redact_obj(i["action"])} for i in norm["invalid"]],
+        "invalid": [{"why": _clip(i["why"], 300), **({"kind": i["kind"]} if i.get("kind") else {}),
+                     "action": _redact_obj(i["action"])} for i in norm["invalid"]],
+        "observations": [_redact_obj(o) for o in norm["observations"]],
         "skill_suggestions": [_redact_obj(s) for s in norm["skill_suggestions"]],
         "notes": redact_text(norm["notes"]),
     }
@@ -243,7 +395,8 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
     path = _proposal_path(ctx, task_id)
     atomic_write(path, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
     out = {"proposal": ctx.rel(path), "actions": len(norm["actions"]), "invalid": len(norm["invalid"]),
-           "by_op": by_op, "skill_suggestions": len(norm["skill_suggestions"]),
+           "by_op": by_op, "observations": len(norm["observations"]),
+           "skill_suggestions": len(norm["skill_suggestions"]),
            "parse_error": parsed is None, "requires_apply": True}
     if model_err:
         out["model_error"] = redact_text(model_err)

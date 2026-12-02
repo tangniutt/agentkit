@@ -76,6 +76,51 @@ def test_propose_invalid_action_is_listed_not_fatal(tmp_path):
     assert sorted(m["id"] for m in memory.load_all(ctx)) == ["release-checklist", "watchdog-lessons"]
 
 
+def test_propose_round_trips_observations(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    obs = [
+        {"skill": "acceptance", "type": "failure", "what_happened": "The acceptance skill ran checks before the build.",
+         "evidence": "report.json checks[0]", "proposed_change": "Edit 'Steps': run the build before checks.",
+         "scope": "Holds for M/L projects with a build step.", "confidence": "high", "evidence_grade": "verified"},
+        {"skill": "new: flaky-test-triage", "type": "repetition",
+         "what_happened": "Two tasks reran the same flake-triage loop with no skill covering it.",
+         "evidence": "tasks t1, t2", "proposed_change": "Add a 'Triage' section: isolate, rerun, quarantine.",
+         "scope": "Does not hold for deterministic failures.", "confidence": "medium", "evidence_grade": "single"},
+    ]
+    stub = _StubClient({"actions": [], "observations": obs, "skill_suggestions": []})
+    out = curator.propose(ctx, client=stub)
+    assert out["observations"] == 2 and out["invalid"] == 0
+    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
+    assert doc["observations"] == obs, doc["observations"]
+    for o in doc["observations"]:
+        assert set(o) == {"skill", "type", "what_happened", "evidence", "proposed_change",
+                          "scope", "confidence", "evidence_grade"}
+
+
+def test_skill_edit_to_missing_skill_is_invalid(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _StubClient({"actions": [], "skill_suggestions": [
+        {"skill": "no-such-skill", "op": "edit", "change": "Add a step", "reason": "x", "evidence": "e",
+         "scope": "s", "confidence": "medium"},
+        {"skill": "acceptance", "op": "edit", "change": "Add a step", "reason": "x", "evidence": "e",
+         "scope": "s", "confidence": "high"},
+    ]})
+    out = curator.propose(ctx, client=stub)
+    assert out["skill_suggestions"] == 1 and out["invalid"] == 1
+    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
+    assert [s["skill"] for s in doc["skill_suggestions"]] == ["acceptance"]
+    assert "no-such-skill" in json.dumps(doc["invalid"]) and "no-such-skill" not in json.dumps(doc["skill_suggestions"])
+
+
+def test_build_evidence_includes_skill_inventory(tmp_path):
+    ctx = _ctx(tmp_path)
+    ev = curator.build_evidence(ctx)
+    assert ev["skills"] and all(s["name"] and s["description"] for s in ev["skills"])
+    assert "acceptance" in {s["name"] for s in ev["skills"]}
+
+
 def test_apply_proposal_adds_and_deletes(tmp_path):
     ctx = _ctx(tmp_path)
     _seed(ctx)
