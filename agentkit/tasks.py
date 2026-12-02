@@ -2036,14 +2036,60 @@ def _land_task_changes(root: Path, t: dict) -> Optional[str]:
     return _git(wt, "rev-parse", "HEAD", check=False).strip() or None
 
 
-def decide(root: Path, tid: str, accept: bool, reason: str = "") -> dict:
+def _task_receipt(root: Path, t: dict) -> Optional[dict]:
+    """The evidence receipt for a task, or None when none can be found.
+
+    Prefers the reference on the task record (an id under .agentkit/evidence or a
+    path), then falls back to the receipt copy the verifier wrote next to the task.
+    """
+    ref = t.get("receipt")
+    paths: list[Path] = []
+    if isinstance(ref, dict):
+        if ref.get("path"):
+            paths.append(Path(ref["path"]))
+        if ref.get("id"):
+            paths.append(root / ".agentkit" / "evidence" / f"{ref['id']}.json")
+    elif isinstance(ref, str):
+        p = Path(ref)
+        paths.append(p if p.suffix == ".json" else root / ".agentkit" / "evidence" / f"{ref}.json")
+    paths.append(tpath(root, t["id"]) / "receipt.json")
+    for p in paths:
+        if not p.is_absolute():
+            p = root / p
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = False) -> dict:
     with locked(root):
         t = load(root, tid)
         landed = None
         if accept:
-            if t.get("verdict") != "pass":
+            verdict = t.get("verdict")
+            receipt = None
+            if force and verdict == "needs_review":
+                receipt = _task_receipt(root, t)
+                checks = (receipt or {}).get("checks")
+                checks = checks if isinstance(checks, list) and checks else None
+                if not checks or any(not isinstance(c, dict) or c.get("result") != "pass" for c in checks):
+                    raise AKError(f"task {tid} is not verified pass",
+                                  "only a clean pass, or needs_review with every check passing, can be accepted",
+                                  None, code="AK-TASK-STATE")
+            elif verdict != "pass":
                 raise AKError(f"task {tid} is not verified pass", "only a clean pass can be accepted", None, code="AK-TASK-STATE")
             landed = _land_task_changes(root, t)
+            if force and verdict == "needs_review":
+                flags = t.get("suspicious")
+                if flags is None and receipt is not None:
+                    flags = receipt.get("suspicious")
+                t["suspicious_override"] = {"forced": True, "flags": flags or []}
             t.update(accepted=True, accepted_at=time.time())
             if landed:
                 t["landed_commit"] = landed
