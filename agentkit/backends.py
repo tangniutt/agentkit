@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import selectors
 import signal
 import subprocess
 import threading
@@ -1399,26 +1400,59 @@ class ClaudeCodeBackend:
             proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=err, env=env,
                                     start_new_session=os.name == "posix")
+            sel = selectors.DefaultSelector()
             try:
-                for raw in proc.stdout:
+                # Liveness-aware reader: never block on EOF (a grandchild may keep
+                # the pipe's write end open after the worker dies). Tick so stop
+                # requests and child death are noticed even when no data arrives.
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                buffer = b""
+                drain_until = None
+                died_mid_stream = False
+                done = False
+                while not done:
                     stop = self.check_stop()
                     if stop:
                         return Outcome("stopped", f"stopped: {stop}", stopped=stop,
                                        code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET")
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line:
-                        continue
-                    transcript.write(redact_text(line) + "\n")
-                    transcript.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    outcome = self._consume(event)
-                    if outcome:
-                        return outcome
+                    if drain_until is None and proc.poll() is not None:
+                        # Child exited: read what remains, but do not wait forever
+                        # for EOF that an inherited pipe may never deliver.
+                        drain_until = time.monotonic() + 2.0
+                    if drain_until is not None and time.monotonic() >= drain_until:
+                        lines = [buffer] if buffer else []
+                        buffer = b""
+                        died_mid_stream = not self.completed
+                        done = True
+                    else:
+                        wait = 0.25 if drain_until is None else max(0.0, min(0.25, drain_until - time.monotonic()))
+                        if sel.select(wait):
+                            chunk = os.read(proc.stdout.fileno(), 65536)
+                            if chunk:
+                                buffer += chunk
+                                lines = buffer.split(b"\n")
+                                buffer = lines.pop()
+                            else:
+                                lines = [buffer] if buffer else []
+                                buffer = b""
+                                done = True
+                        else:
+                            lines = []
+                    for raw in lines:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
+                        transcript.write(redact_text(line) + "\n")
+                        transcript.flush()
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        outcome = self._consume(event)
+                        if outcome:
+                            return outcome
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -1426,8 +1460,13 @@ class ClaudeCodeBackend:
                     return Outcome("paused", "claude did not exit after its event stream", code="AK-MODEL-TIMEOUT")
             finally:
                 CodexBackend._kill(proc)
+                sel.close()
         if self.error:
             return _failure(self.error)
+        if died_mid_stream:
+            tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
+            return Outcome("failed", f"claude process died mid-stream (exit {proc.returncode}): {tail}".strip()[:500],
+                           code="AK-WORKER-CRASH")
         if proc.returncode != 0:
             tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
             return Outcome("failed", f"claude exited {proc.returncode}: {tail}".strip()[:500], code="AK-WORKER-CRASH")

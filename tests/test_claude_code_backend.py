@@ -3,6 +3,7 @@
 """Claude Code CLI adapter: argv construction, stream-json parsing, stop and failure mapping."""
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -223,6 +224,40 @@ def test_claude_code_nonzero_exit_is_infra_failure(tmp_path):
     backend, outcome, _work, _task_dir = _run(tmp_path, mode="exit1")
     assert outcome.status == "failed" and outcome.code == "AK-WORKER-CRASH"
     assert "the CLI failed to start" in outcome.reason
+
+
+def test_worker_death_mid_stream_fails_fast(tmp_path):
+    """A dead worker whose grandchild holds stdout open must fail, not hang."""
+    work = tmp_path / "work"
+    task_dir = tmp_path / "task"
+    work.mkdir()
+    task_dir.mkdir()
+    (work / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    script = tmp_path / "dying_claude.py"
+    script.write_text('''import json, subprocess, sys
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "ses_dead",
+    "cwd": ".", "model": "fake-model", "permissionMode": "default",
+    "tools": ["Bash"], "mcp_servers": []}))
+sys.stdout.flush()
+# A detached grandchild inherits stdout and keeps the pipe's write end open.
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"],
+                 stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)
+sys.stderr.write("worker died abruptly\\n")
+sys.stderr.flush()
+sys.exit(1)
+''', encoding="utf-8")
+    cfg = {"workers": {"claude_code": {"command": [sys.executable, str(script)],
+                                       "model": "fake-model", "price_in": 0, "price_out": 0,
+                                       "cost_known": False, "key_env": ""}}}
+    task = {"id": "t123abc", "goal": "fix add", "checks": [], "allow": [],
+            "budget": {"tokens": 0, "usd": 0, "minutes": 5}, "prior": {}}
+    backend = ClaudeCodeBackend(cfg, task, work, task_dir)
+    started = time.monotonic()
+    outcome = backend.run("memory", None)
+    elapsed = time.monotonic() - started
+    assert elapsed < 20
+    assert outcome.status == "failed" and outcome.code == "AK-WORKER-CRASH"
+    assert "died mid-stream" in outcome.reason and "worker died abruptly" in outcome.reason
 
 
 def test_claude_code_stop_requested_before_start(tmp_path):
