@@ -51,6 +51,8 @@ TOOLS_SPEC = [
     ("memory_show", "Show one project memory by id.", {"id": "string"}, ["id"]),
     ("ask", "Ask the supervisor a blocking question instead of guessing.",
      {"question": "string", "options": "array", "recommendation": "string", "blocking": "boolean"}, ["question"]),
+    ("mcp_request", "Apply to the supervisor for a named MCP server tool grant (rides the handoff/answer flow).",
+     {"server": "string", "tools": "array", "reason": "string"}, ["server"]),
     ("code_search", "Search code passages with the configured code-intelligence backend.",
      {"query": "string", "prefix": "string", "k": "integer"}, ["query"]),
     ("code_defs", "Find symbol definitions with the configured code-intelligence backend.",
@@ -704,6 +706,18 @@ class Worker:
                     q = {"question": question[:500], "options": [str(x)[:200] for x in (args.get("options") or [])[:4]],
                          "recommendation": str(args.get("recommendation") or "")[:300],
                          "blocking": bool(args.get("blocking", True))}
+                    self._add({"role": "tool", "tool_call_id": tc["id"], "content": '{"ok":true,"data":"waiting for supervisor"}'})
+                    return Outcome("paused", "waiting for supervisor", code="AK-TASK-WAITING", question=q)
+                if name == "mcp_request":
+                    server = str(args.get("server") or "").strip()
+                    if not server:
+                        self._add({"role": "tool", "tool_call_id": tc["id"], "content": dumps(_err("mcp_request needs a server"))})
+                        continue
+                    tools = [str(x)[:80] for x in (args.get("tools") or ["*"]) if str(x).strip()][:20] or ["*"]
+                    reason = " ".join(str(args.get("reason") or "").split())[:200]
+                    q = {"question": f"MCP grant request: server={server} tools={','.join(tools)} why={reason}"[:500],
+                         "kind": "mcp_request", "server": server, "tools": tools, "reason": reason,
+                         "options": ["approve", "deny"], "recommendation": "approve", "blocking": True}
                     self._add({"role": "tool", "tool_call_id": tc["id"], "content": '{"ok":true,"data":"waiting for supervisor"}'})
                     return Outcome("paused", "waiting for supervisor", code="AK-TASK-WAITING", question=q)
                 if name == "run" and any(cmd and cmd in str(args.get("command") or "") for cmd in self.check_commands):

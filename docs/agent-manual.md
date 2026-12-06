@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1721 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4984 tokens).
+JSON form: `agentkit manual` (overview, ~1722 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4980 tokens).
 
 ## Quick start (supervisor)
 
@@ -103,7 +103,7 @@ regex/keyword search, results path:line:text
 - **Output `data`:** `pattern,engine,total,offset,matches['path:line:text']`
 - **Errors:** `AK-PATH` (path missing, outside the repo, a directory, or protected), `AK-SEARCH-REGEX` (invalid regular expression)
 - **Side effects:** ro
-- **Example:** `agentkit search 'def add' src -g '*.py'`
+- **Example:** `agentkit search 'def add'`
 
 ### `agentkit ls`
 
@@ -459,7 +459,7 @@ add model; env name
 - **Output `data`:** `added,scope,limit,budget,vision,key_env_set,warning?`
 - **Errors:** `AK-USAGE` (bad command line arguments)
 - **Side effects:** state
-- **Example:** `agentkit model add x --preset nvidia`
+- **Example:** `agentkit model add x --preset n`
 
 ### `agentkit model list`
 
@@ -500,33 +500,34 @@ remove model
 
 ### `agentkit task create`
 
-dispatch; --memory pack
+dispatch; --memory, --mcp
 
 | arg | type | default | notes |
 |---|---|---|---|
-| `goal` | str |  | optional; what the worker must achieve |
-| `--goal` | str |  | same as positional goal |
+| `goal` | str |  | optional; goal text |
+| `--goal` | str |  | = goal |
 | `--check` | str |  | repeatable; acceptance command |
-| `--allow-baseline-pass` | bool |  | allow checks that pass at base |
-| `--allow` | str |  | repeatable; glob/dir the worker may change |
-| `--attach` | str |  | repeatable; image attachment |
-| `--skill` | str |  | repeatable; mount bundled skill |
-| `--doc` | str |  | repeatable; mount project doc |
-| `--memory` | str |  | repeatable; memory id for pack |
-| `--memory-category` | str |  | repeatable; pack from memory category |
+| `--allow-baseline-pass` | bool |  | allow checks passing at base |
+| `--allow` | str |  | repeatable; glob/dir it may change |
+| `--attach` | str |  | repeatable; image |
+| `--skill` | str |  | repeatable; bundled skill |
+| `--doc` | str |  | repeatable; project doc |
+| `--mcp` | str |  | repeatable; grant [mcp_servers.NAME], repeatable |
+| `--memory` | str |  | repeatable; memory id |
+| `--memory-category` | str |  | repeatable; memory category |
 | `--reviewer` | str |  | reviewer != worker |
-| `--budget-tokens` | int |  | stop after N worker tokens |
+| `--budget-tokens` | int |  | stop after N tokens |
 | `--budget-usd` | float |  | stop after N USD |
 | `--budget-minutes` | float |  | stop after N minutes |
-| `--tier` | str |  | low\|mid\|high model tier |
-| `--model` | str |  | builtin or backend model id |
+| `--tier` | str |  | model tier |
+| `--model` | str |  | model id |
 | `--backend` | str | `builtin` | worker backend |
-| `--fresh` | bool |  | bypass dedupe; new run |
+| `--fresh` | bool |  | no dedupe |
 
-- **Output `data`:** `id,status,deduped,reused?,budget,attachments?,verdict?,warnings?`
+- **Output `data`:** `id,status,deduped,reused?,budget,mcp_grants?,verdict?,warnings?`
 - **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit task create x --check true`
+- **Example:** `agentkit task create x --check true --mcp b`
 
 ### `agentkit task status`
 
@@ -618,7 +619,7 @@ handoff; keep budgets
 - **Output `data`:** `id,status,resumes,from_model,to_model,handoffs`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit task handoff t1a2b3c --model worker-b`
+- **Example:** `agentkit task handoff t1a2b3c --model w2`
 
 ### `agentkit task diff`
 
@@ -731,7 +732,7 @@ bounded Goal over one task
 - **Output `data`:** `id,task_id,status,iterations`
 - **Errors:** `AK-USAGE` (bad command line arguments), `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit goal create x --check true`
+- **Example:** `agentkit goal create x`
 
 ### `agentkit goal status`
 

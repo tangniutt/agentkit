@@ -243,15 +243,19 @@ def backend_capabilities(name: str, cfg: Optional[dict] = None, transport: Optio
     raise ValueError(f"unknown worker backend: {name}")
 
 
-def cursor_settings() -> dict:
-    return {"permissions": {
-        "allow": [],
-        "deny": ["Shell(*)", "WebFetch(*)", "Mcp(*:*)",
-                 "Read(.env*)", "Read(**/.env*)", "Read(**/.ssh/**)", "Read(**/.aws/**)",
-                 "Read(**/.cursor/**)", "Read(**/.qoder/**)",
-                 "Write(.env*)", "Write(**/.env*)", "Write(.git/**)", "Write(.agentkit/**)",
-                 "Write(**/.cursor/**)", "Write(**/.qoder/**)"],
-    }}
+def cursor_settings(mcp_servers: Optional[dict] = None) -> dict:
+    deny = ["Shell(*)", "WebFetch(*)", "Mcp(*:*)",
+            "Read(.env*)", "Read(**/.env*)", "Read(**/.ssh/**)", "Read(**/.aws/**)",
+            "Read(**/.cursor/**)", "Read(**/.qoder/**)",
+            "Write(.env*)", "Write(**/.env*)", "Write(.git/**)", "Write(.agentkit/**)",
+            "Write(**/.cursor/**)", "Write(**/.qoder/**)"]
+    settings = {"permissions": {"allow": [], "deny": deny}}
+    if mcp_servers:
+        # Grant-scoped: allow only the named servers, never "Mcp(*:*)".
+        settings["permissions"]["allow"] = [f"Mcp({name}:*)" for name in sorted(mcp_servers)]
+        settings["permissions"]["deny"] = [rule for rule in deny if rule != "Mcp(*:*)"]
+        settings["mcpServers"] = mcp_servers
+    return settings
 
 
 def qoder_settings() -> dict:
@@ -361,6 +365,65 @@ def _failure(message: str) -> Outcome:
     if re.search(r"\b5\d\d\b|overloaded|unavailable|server error", text):
         return Outcome("paused", message[:300], code="AK-MODEL-UNAVAILABLE")
     return Outcome("failed", message[:300], code="AK-MODEL-BAD-RESPONSE")
+
+
+def _mcp_granted(task: dict, server: str) -> bool:
+    for grant in task.get("mcp_grants") or []:
+        if isinstance(grant, dict) and grant.get("server") == server and grant.get("tools"):
+            return True
+    return False
+
+
+def mcp_denied_servers(task: dict, enabled) -> list[str]:
+    """Enabled MCP servers not covered by a task grant. Empty means the policy holds."""
+    return sorted({str(x) for x in enabled if str(x)} - {
+        str(g.get("server")) for g in (task.get("mcp_grants") or [])
+        if isinstance(g, dict) and g.get("server") and g.get("tools")})
+
+
+def worker_mcp_config(cfg: dict, task: dict) -> dict:
+    """MCP server entries for the worker config: ONLY task-granted registry servers, never raw
+    credentials. A task with no grants yields {} so its generated config stays byte-identical."""
+    from .config import mcp_server_spec, mcp_servers
+
+    registry = mcp_servers(cfg)
+    out: dict = {}
+    for grant in task.get("mcp_grants") or []:
+        if not isinstance(grant, dict):
+            continue
+        name = str(grant.get("server") or "")
+        if name not in registry or name in out:
+            continue
+        spec = mcp_server_spec(cfg, name)
+        argv = [*spec["command"], *spec["args"]]
+        env = {key: os.environ[key] for key in spec["env"] if os.environ.get(key)}
+        entry = {"command": argv[0], "args": argv[1:]}
+        if env:
+            entry["env"] = env
+        out[name] = entry
+    return out
+
+
+def _mcp_tool_allowed(task: dict, tool: str) -> bool:
+    """True when an MCP-shaped tool name (mcp__server__tool) is covered by a grant."""
+    lowered = str(tool).lower()
+    if not (lowered.startswith("mcp__") or lowered.startswith("mcp_")):
+        return False
+    parts = str(tool).split("__")
+    if len(parts) >= 2 and _mcp_granted(task, parts[1]):
+        return True
+    return bool(task.get("mcp_grants"))
+
+
+def _enabled_mcp_names(raw) -> list[str]:
+    names = []
+    for item in raw or []:
+        if isinstance(item, dict):
+            name = item.get("name") or item.get("server") or item.get("id")
+            names.append(str(name)) if name else None
+        elif isinstance(item, str):
+            names.append(item)
+    return names
 
 
 class CodexBackend:
@@ -920,6 +983,7 @@ class QoderBackend:
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None, max_rounds: int = 40):
         self.cfg = qoder_config(cfg)
+        self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.task = task
@@ -1021,7 +1085,9 @@ class QoderBackend:
             tools = set(event.get("tools") or [])
             meta_tools = {"mcp_call", "mcp_get", "mcp_list"}
             allowed = {"Read", "Edit", "Write", "Grep", "Glob"}
-            if mode != "dontask" or (tools - meta_tools) != allowed or event.get("mcp_servers"):
+            granted_tools = {tool for tool in tools if _mcp_tool_allowed(self.task, tool)}
+            denied = mcp_denied_servers(self.task, _enabled_mcp_names(event.get("mcp_servers")))
+            if mode != "dontask" or (tools - meta_tools - granted_tools) != allowed or denied:
                 self.error = "qoder policy verification failed: unexpected tools, permissions or MCP remained enabled"
                 return Outcome("failed", self.error, code="AK-CONFIG")
             self.initialized = True
@@ -1107,10 +1173,15 @@ class QoderBackend:
         config_dir = qoder_config_dir({"workers": {"qoder": self.cfg}}, self.root)
         config_dir.mkdir(parents=True, exist_ok=True)
         mcp_config = self.task_dir / "qoder-mcp.json"
-        mcp_config.write_text('{"mcpServers":{}}', encoding="utf-8")
+        mcp_config.write_text(json.dumps({"mcpServers": self.mcp_servers}, separators=(",", ":")),
+                              encoding="utf-8")
         settings = json.dumps(qoder_settings(), separators=(",", ":"))
         tools = "Read,Edit,Write,Grep,Glob"
         denied = "Bash,WebFetch,WebSearch,Agent,mcp__*"
+        if self.mcp_servers:
+            # Granted servers only: allow their tools, keep denying everything else (incl. raw Bash).
+            tools += "," + ",".join(f"mcp__{name}" for name in sorted(self.mcp_servers))
+            denied = "Bash,WebFetch,WebSearch,Agent"
         args = [*command, "--print", "--output-format", "stream-json", "--input-format", "text",
                 "--cwd", str(self.worktree), "--config-dir", str(config_dir),
                 "--permission-mode", "dont_ask", "--setting-sources", "user", "--settings", settings,
@@ -1208,6 +1279,7 @@ class ClaudeCodeBackend:
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None, max_rounds: int = 40):
         self.cfg = claude_code_config(cfg)
+        self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.task = task
@@ -1314,10 +1386,17 @@ class ClaudeCodeBackend:
             self.session_id = session
             self._ev("backend_session", session_id=session)
         if kind == "system" and event.get("subtype") == "init":
+            enabled = _enabled_mcp_names(event.get("mcp_servers"))
+            denied = mcp_denied_servers(self.task, enabled)
+            if denied:
+                self.error = (f"claude code policy verification failed: MCP server {denied[0]!r} "
+                              "is enabled without a task grant")
+                return Outcome("failed", self.error, code="AK-CONFIG")
             self.initialized = True
             self._ev("backend_init", model=str(event.get("model") or ""),
                      tools=list(event.get("tools") or []),
-                     permission_mode=str(event.get("permissionMode") or ""))
+                     permission_mode=str(event.get("permissionMode") or ""),
+                     mcp_servers=enabled)
         elif kind == "assistant":
             self.rounds += 1
             message = event.get("message") or {}
@@ -1374,11 +1453,19 @@ class ClaudeCodeBackend:
         model = str(self.task.get("model") or self.cfg.get("model") or "").strip()
         args = [*command, "-p", self._prompt(brief, resume), "--output-format", "stream-json", "--verbose"]
         if self.allowed_tools:
-            args += ["--allowedTools", self.allowed_tools]
+            allowed = self.allowed_tools
+            if self.mcp_servers:
+                allowed += "," + ",".join(f"mcp__{name}" for name in sorted(self.mcp_servers))
+            args += ["--allowedTools", allowed]
         if self.max_rounds:
             args += ["--max-turns", str(self.max_rounds)]
         if model:
             args += ["--model", model]
+        if self.mcp_servers:
+            # Grants only: a task without grants keeps today's byte-identical invocation.
+            args += ["--mcp-config", json.dumps({"mcpServers": self.mcp_servers}, separators=(",", ":"))]
+        elif "mcp" in self.allowed_tools.lower():
+            args += ["--strict-mcp-config"]
         if self.session_id and self.task.get("resumes"):
             args += ["--resume", self.session_id]
         env = dict(os.environ)
@@ -1487,6 +1574,7 @@ class CursorBackend:
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None, max_rounds: int = 40):
         self.cfg = cursor_config(cfg)
+        self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.transport = str(self.cfg.get("transport") or "cli")
@@ -1559,9 +1647,17 @@ class CursorBackend:
             mode = str(event.get("permissionMode") or "").lower()
             cwd = event.get("cwd")
             tools = {str(item).lower() for item in event.get("tools") or []}
-            if (source not in ("env", "flag") or mode != "default" or event.get("mcp_servers")
-                    or tools & {"shell", "bash", "webfetch", "websearch", "mcp"}):
+            enabled = _enabled_mcp_names(event.get("mcp_servers"))
+            denied_servers = mcp_denied_servers(self.task, enabled)
+            bad_tools = {"shell", "bash", "webfetch", "websearch"}
+            if not self.task.get("mcp_grants"):
+                bad_tools.add("mcp")  # no grant: an "mcp" tool is still a policy failure, as today
+            if (source not in ("env", "flag") or mode != "default" or denied_servers
+                    or tools & bad_tools):
                 self.claim = "cursor policy verification failed: expected API-key auth, default permissions and no shell/network/MCP"
+                if denied_servers:
+                    self.claim = (f"cursor policy verification failed: MCP server {denied_servers[0]!r} "
+                                  "is enabled without a task grant")
                 return Outcome("failed", self.claim, code="AK-CONFIG")
             if cwd and Path(str(cwd)).resolve() != self.worktree.resolve():
                 self.claim = "cursor started outside the AgentKit worktree"
@@ -1631,7 +1727,7 @@ class CursorBackend:
         config_dir = cursor_config_dir({"workers": {"cursor": self.cfg}}, self.root)
         (config_dir / ".cursor").mkdir(parents=True, exist_ok=True)
         (config_dir / ".cursor" / "cli-config.json").write_text(
-            json.dumps(cursor_settings(), separators=(",", ":")), encoding="utf-8")
+            json.dumps(cursor_settings(self.mcp_servers), separators=(",", ":")), encoding="utf-8")
         env = _inject_credential(dict(os.environ), "CURSOR_API_KEY", self.credential_value)
         for key in tuple(env):
             if key.startswith("CURSOR_") and key != "CURSOR_API_KEY":
@@ -1643,7 +1739,7 @@ class CursorBackend:
             return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
                            code="AK-TASK-CANCELLED" if stopped == "cancelled" else "AK-BUDGET")
         options = AgentOptions(
-            model=model, mcp_servers={}, tools=["read", "edit", "write", "grep", "glob", "ls"],
+            model=model, mcp_servers=self.mcp_servers, tools=["read", "edit", "write", "grep", "glob", "ls"],
             local=LocalAgentOptions(cwd=self.worktree, setting_sources=["user"],
                                     sandbox_options=SandboxOptions(enabled=False)))
         transcript = self.task_dir / "cursor-sdk-events.jsonl"
@@ -1752,7 +1848,7 @@ class CursorBackend:
         config_dir = cursor_config_dir({"workers": {"cursor": self.cfg}}, self.root)
         (config_dir / ".cursor").mkdir(parents=True, exist_ok=True)
         (config_dir / ".cursor" / "cli-config.json").write_text(
-            json.dumps(cursor_settings(), separators=(",", ":")), encoding="utf-8")
+            json.dumps(cursor_settings(self.mcp_servers), separators=(",", ":")), encoding="utf-8")
         model = str(self.task.get("model") or self.cfg.get("model") or "").strip()
         args = [*command, "--print", "--output-format", "stream-json", "--workspace", str(self.worktree)]
         if model:

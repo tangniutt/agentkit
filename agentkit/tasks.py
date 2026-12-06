@@ -44,7 +44,7 @@ from typing import Optional
 
 from . import supervisor as SV
 from . import verify as V
-from .config import config_error, load_config, model_configured, saved_credentials_allowed
+from .config import config_error, load_config, mcp_servers, model_configured, saved_credentials_allowed
 from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, require_config, room_for
 from .events import ERRORS, EventLog
 from .protocol import SandboxStatus
@@ -636,6 +636,48 @@ def content_hash(goal, checks, allow, model, tier, budget, base, baseline_must_f
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
+def dispatch_mcp_grants(cfg: dict, names: list) -> list:
+    """Validate --mcp names against the project registry and build dispatch grants."""
+    registry = mcp_servers(cfg)
+    if not names:
+        return []
+    unknown = [n for n in names if n not in registry]
+    if unknown:
+        raise AKError(
+            f"MCP server {unknown[0]!r} is not in the project registry",
+            "register it under [mcp_servers.<name>] in .agentkit/config.toml first "
+            "(command, args, env variable names only)",
+            "add [mcp_servers.NAME] to .agentkit/config.toml, then agentkit task create ... --mcp NAME",
+            code="AK-MCP-UNKNOWN",
+        )
+    grants, seen = [], set()
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        grants.append({"server": name, "tools": ["*"], "granted_by": "dispatch", "granted_at": time.time()})
+    return grants
+
+
+def grant_tools(t: dict, server: str) -> list:
+    """Tool names granted for one server (['*'] when a grant allows everything)."""
+    tools: list = []
+    for grant in t.get("mcp_grants") or []:
+        if isinstance(grant, dict) and grant.get("server") == server:
+            tools.extend(str(x) for x in grant.get("tools") or ["*"])
+    return tools
+
+
+def mcp_denial(t: dict, enabled: list) -> str:
+    """Policy message when enabled MCP servers are not fully covered by grants, else ''."""
+    enabled = sorted({str(x) for x in enabled if str(x)})
+    uncovered = [name for name in enabled if not grant_tools(t, name)]
+    if not uncovered:
+        return ""
+    return (f"MCP server {uncovered[0]!r} is enabled without a task grant; "
+            "every enabled MCP server must be granted (task create --mcp NAME)")
+
+
 def task_type(goal: str) -> str:
     g = goal.lower()
     for typ, words in (("bugfix", ("fix", "bug", "broken", "fail", "error", "修")), ("test", ("test", "测试")),
@@ -1020,6 +1062,7 @@ def create(ctx: Ctx, a) -> dict:
         raise AKError("task needs a goal", "", 'agentkit task create "fix the failing test in calc.py" --check "pytest -q"')
     goal_text, skills_meta, docs_meta = _mount_reading(ctx, a)
     root = ctx.root
+    mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []))
     if not ctx.is_git or not shutil.which("git"):
         raise AKError("not a git repository", "dispatch mode isolates each worker in a git worktree (M-14)",
                       "git init && git add -A && git commit -m init   (direct-mode tools work without git)")
@@ -1179,6 +1222,8 @@ def create(ctx: Ctx, a) -> dict:
             t["docs"] = docs_meta
         if memory_pack:
             t["memory_pack"] = memory_pack
+        if mcp_grants:
+            t["mcp_grants"] = mcp_grants
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -1205,6 +1250,8 @@ def create(ctx: Ctx, a) -> dict:
         out["queue_pos"] = qp
     if backend != "builtin":
         out["backend"] = backend
+    if mcp_grants:
+        out["mcp_grants"] = [grant["server"] for grant in mcp_grants]
     elif a.model is None and len(M.all_models(cfg)) > 1:
         out["model"] = spec.name
     if warnings:
@@ -1846,6 +1893,10 @@ def verify_task(root: Path, tid: str) -> dict:
         report["claim_untrusted"] = t["claim"][:120]
     if t.get("memory_pin_suggested"):
         report["memory_pin_suggested"] = t["memory_pin_suggested"]
+    if t.get("mcp_grants"):
+        report["mcp_grants"] = t["mcp_grants"]
+    if t.get("mcp_applications"):
+        report["mcp_applications"] = t["mcp_applications"]
     if t.get("question"):
         report["question"] = t["question"]
         report["waiting"] = True
@@ -1939,6 +1990,11 @@ def compact_status(root: Path, t: dict) -> dict:
     if t.get("question"):
         s["waiting"] = True
         s["question"] = t["question"]["question"][:120]
+    if t.get("mcp_grants"):
+        s["mcp_grants"] = [str(g.get("server")) for g in t["mcp_grants"] if isinstance(g, dict)]
+    if t.get("mcp_applications"):
+        s["mcp_applications"] = [{"server": a.get("server"), "outcome": a.get("outcome")}
+                                 for a in t["mcp_applications"][-3:] if isinstance(a, dict)]
     start = t.get("started") or t.get("created")
     end = t.get("ended") or time.time()
     if start:
@@ -1984,6 +2040,8 @@ def compact_report(rep: dict) -> tuple:
         tail["error"] = rep["error"]
     if rep.get("question"):
         tail["question"] = rep["question"]
+    if rep.get("mcp_applications"):
+        tail["mcp_applications"] = rep["mcp_applications"][-3:]
     room = REPORT_CHARS - 200 - len(dumps(head)) - len(dumps(tail))
     comp, trunc = V._compact(base, room)
     return {**head, **comp, **tail}, trunc
@@ -2072,6 +2130,28 @@ def steer(root: Path, tid: str, text: str) -> dict:
     return {"id": tid, "status": t["status"], "steering": t["steering"][-3:]}
 
 
+def _approve_mcp_request(t: dict, question: dict, text: str, cfg: dict) -> dict:
+    """Apply a worker's mid-task MCP application: approval appends a grant, denial leaves the
+    record untouched. Both outcomes are kept as an audit trail on the task record."""
+    server = str(question.get("server") or "")
+    tools = [str(x)[:80] for x in question.get("tools") or ["*"]] or ["*"]
+    approved = (text or "").strip().lower().startswith(("approve", "approved", "yes", "allow", "ok"))
+    problem = ""
+    if approved and server:
+        if server not in mcp_servers(cfg):
+            problem = f"MCP server {server!r} is not in the project registry"
+        if not problem:
+            t.setdefault("mcp_grants", []).append(
+                {"server": server, "tools": tools, "granted_by": "approval", "granted_at": time.time()})
+    entry = {"server": server, "tools": tools, "reason": str(question.get("reason") or "")[:200],
+             "outcome": "approved" if approved and not problem and server else "denied",
+             "at": time.time()}
+    if problem:
+        entry["why"] = problem
+    t.setdefault("mcp_applications", []).append(entry)
+    return entry
+
+
 def answer(ctx: Ctx, tid: str, text: str) -> dict:
     text = (text or "").strip()
     if not text:
@@ -2082,6 +2162,8 @@ def answer(ctx: Ctx, tid: str, text: str) -> dict:
             raise AKError(f"task {tid} is not waiting for an answer", "no pending worker question", None, code="AK-TASK-STATE")
         t["goal"] = t["goal"] + "\nANSWER: " + text
         t.setdefault("answers", []).append({"question": t["question"], "answer": text, "at": time.time()})
+        if t["question"].get("kind") == "mcp_request":
+            _approve_mcp_request(t, t["question"], text, ctx.config)
         t.pop("question", None)
         t.pop("waiting", None)
         save(ctx.root, t)
