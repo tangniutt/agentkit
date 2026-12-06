@@ -126,6 +126,77 @@ style_after_chars = 4000  # auto: transcript size (beyond system + task) that tr
 """
 
 
+# Project-level registry of named MCP servers. A task grant names one of these by name;
+# the raw argv (and any credential values) never enter the task record.
+MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+MCP_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def mcp_servers(cfg: dict) -> dict:
+    table = (cfg or {}).get("mcp_servers")
+    return table if isinstance(table, dict) else {}
+
+
+def _mcp_argv(entry: dict) -> list[str] | None:
+    command = entry.get("command")
+    if isinstance(command, str):
+        argv = [command]
+    elif isinstance(command, list):
+        argv = command
+    else:
+        return None
+    if not argv or any(not isinstance(x, str) or not x.strip() for x in argv):
+        return None
+    return [x for x in argv]
+
+
+def mcp_server_problem(name: str, entry) -> str | None:
+    """One descriptive problem for a [mcp_servers.<name>] entry, or None when it is valid."""
+    if not MCP_NAME_RE.match(str(name)):
+        return f"[mcp_servers.{name}] name must match {MCP_NAME_RE.pattern}"
+    if not isinstance(entry, dict):
+        return f"[mcp_servers.{name}] must be a table (command/args/env), got {entry!r}"
+    if _mcp_argv(entry) is None:
+        return f"[mcp_servers.{name}] command must be a non-empty string or argv list of strings"
+    args = entry.get("args", [])
+    if not isinstance(args, list) or any(not isinstance(x, str) for x in args):
+        return f"[mcp_servers.{name}] args must be a list of strings, got {args!r}"
+    env = entry.get("env", [])
+    if isinstance(env, dict):
+        return (f"[mcp_servers.{name}] env must list environment variable NAMES only, "
+                "never values; declare e.g. env = [\"BLENDER_TOKEN\"]")
+    if not isinstance(env, list) or any(not isinstance(x, str) or not MCP_ENV_RE.match(x) for x in env):
+        return f"[mcp_servers.{name}] env must be a list of environment variable names, got {env!r}"
+    return None
+
+
+def mcp_registry_problems(cfg: dict) -> list[str]:
+    table = (cfg or {}).get("mcp_servers")
+    if table is None:
+        return []
+    if not isinstance(table, dict):
+        return [f"[mcp_servers] must be a table of named servers, got {table!r}"]
+    problems = []
+    for name in sorted(table):
+        problem = mcp_server_problem(name, table[name])
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def mcp_server_spec(cfg: dict, name: str) -> dict | None:
+    """Normalized {command: [argv...], args: [...], env: [NAMES]} for a registered server."""
+    table = mcp_servers(cfg)
+    if name not in table:
+        return None
+    problem = mcp_server_problem(name, table[name])
+    if problem:
+        raise ValueError(problem)
+    entry = table[name]
+    return {"command": _mcp_argv(entry), "args": list(entry.get("args") or []),
+            "env": list(entry.get("env") or [])}
+
+
 _RULES = {
     "output": {"budget": ("positive_int", "a positive integer")},
     "run": {"timeout": ("positive_number", "a positive number"),
@@ -198,6 +269,7 @@ def config_problems(cfg: dict) -> list[str]:
                 continue
             if not _valid(kind, value):
                 problems.append(f"[{table}] {key} must be {expected}, got {value!r}")
+    problems.extend(mcp_registry_problems(cfg))
     return problems
 
 
