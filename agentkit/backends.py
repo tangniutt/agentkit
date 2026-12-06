@@ -436,7 +436,7 @@ class CodexBackend:
                  credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
-                 events=None, max_rounds: int = 40):
+                 events=None):
         self.cfg = codex_config(cfg)
         self.credential_env = credential_env
         self.credential_value = credential_value
@@ -446,7 +446,6 @@ class CodexBackend:
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events
-        self.max_rounds = max(1, int(max_rounds))
         self.price_in, self.price_out = codex_prices(cfg)
         prior = task.get("prior") or {}
         self.tokens_in = int(prior.get("tokens_in") or 0)
@@ -525,8 +524,6 @@ class CodexBackend:
             self.item_id = ""
             self._ev("model_call")
             self.on_progress(self.stats())
-            if self.rounds > self.max_rounds:
-                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds", code="AK-WORKER-ROUNDS")
         elif kind == "turn.completed":
             usage = event.get("usage") or {}
             current_in = int(usage.get("input_tokens") or 0)
@@ -667,7 +664,7 @@ class OpenCodeBackend:
                  credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
-                 events=None, max_rounds: int = 40):
+                 events=None):
         self.cfg = opencode_config(cfg)
         self.credential_env = credential_env
         self.credential_value = credential_value
@@ -677,7 +674,6 @@ class OpenCodeBackend:
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events
-        self.max_rounds = max(1, int(max_rounds))
         self.price_in, self.price_out = opencode_prices(cfg)
         prior = task.get("prior") or {}
         self.tokens_in = int(prior.get("tokens_in") or 0)
@@ -786,8 +782,6 @@ class OpenCodeBackend:
             self.item_id = ""
             self._ev("model_call")
             self.on_progress(self.stats())
-            if self.rounds > self.max_rounds:
-                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds", code="AK-WORKER-ROUNDS")
         elif kind == "step_finish":
             part = event.get("part") or {}
             part_id = str(part.get("id") or "")
@@ -981,7 +975,7 @@ class QoderBackend:
                  root: Optional[Path] = None, credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
-                 events=None, max_rounds: int = 40):
+                 events=None):
         self.cfg = qoder_config(cfg)
         self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
@@ -993,7 +987,6 @@ class QoderBackend:
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events
-        self.max_rounds = max(1, int(max_rounds))
         self.price_in, self.price_out = qoder_prices(cfg)
         prior = task.get("prior") or {}
         self.prior_rounds = int(prior.get("rounds") or 0)
@@ -1104,8 +1097,6 @@ class QoderBackend:
             self.item_id = ""
             self._ev("model_call")
             self.on_progress(self.stats())
-            if self.rounds > self.max_rounds:
-                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds", code="AK-WORKER-ROUNDS")
             for part in message.get("content") or []:
                 if part.get("type") == "text":
                     self.item_id = str(part.get("id") or self.item_id)
@@ -1150,8 +1141,6 @@ class QoderBackend:
                 if reported is not None:
                     self.usd = self.prior_usd + self._number(reported)
                     self.cost_known = self._number(reported) > 0 or bool(self.cfg.get("cost_known", False))
-            if event.get("subtype") == "error_max_turns":
-                return Outcome("stopped", "qoder reached max turns", stopped="rounds", code="AK-WORKER-ROUNDS")
             if event.get("subtype") != "success" or event.get("is_error"):
                 code = event.get("error_code")
                 errors = event.get("errors") or []
@@ -1248,7 +1237,7 @@ class QoderBackend:
         if proc.returncode == 41:
             return Outcome("failed", "qodercli authentication failed", code="AK-MODEL-AUTH")
         if proc.returncode == 53:
-            return Outcome("stopped", "qodercli reached its turn limit", stopped="rounds", code="AK-WORKER-ROUNDS")
+            return Outcome("failed", "qodercli reached its turn limit", code="AK-MODEL-BAD-RESPONSE")
         if proc.returncode == 44:
             return Outcome("failed", "qodercli sandbox failed", code="AK-TASK-STATE")
         if proc.returncode == 52:
@@ -1277,7 +1266,7 @@ class ClaudeCodeBackend:
                  credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
-                 events=None, max_rounds: int = 40):
+                 events=None):
         self.cfg = claude_code_config(cfg)
         self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
@@ -1288,7 +1277,6 @@ class ClaudeCodeBackend:
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events
-        self.max_rounds = max(1, int(max_rounds))
         table = self.cfg
         self.price_in = float(table.get("price_in") or 0) if "price_in" in table else claude_code_prices(cfg)[0]
         self.price_out = float(table.get("price_out") or 0) if "price_out" in table else claude_code_prices(cfg)[1]
@@ -1414,8 +1402,6 @@ class ClaudeCodeBackend:
                 elif part.get("type") == "tool_use":
                     self.item_id = str(part.get("id") or self.item_id)
                     self._ev("tool", tool=str(part.get("name") or "unknown"), status="requested")
-            if self.rounds > self.max_rounds:
-                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds", code="AK-WORKER-ROUNDS")
         elif kind == "result":
             self.completed = True
             usage = event.get("usage") or {}
@@ -1438,9 +1424,7 @@ class ClaudeCodeBackend:
                      cached_input_tokens=int(self._number(usage.get("cache_read_input_tokens"))),
                      reported_cost=self._number(event.get("total_cost_usd")), usd=round(self.usd, 6))
             self.on_progress(self.stats())
-            if event.get("subtype") == "error_max_turns":
-                return Outcome("stopped", "claude code reached max turns", stopped="rounds", code="AK-WORKER-ROUNDS")
-            if event.get("is_error") or event.get("subtype") != "success":
+            if event.get("subtype") != "success" or event.get("is_error"):
                 return _failure(self._result_message(event, f"claude code result: {event.get('subtype')}"))
             self.claim = str(event.get("result") or self.claim)[:500]
             over = self._over_budget()
@@ -1457,8 +1441,6 @@ class ClaudeCodeBackend:
             if self.mcp_servers:
                 allowed += "," + ",".join(f"mcp__{name}" for name in sorted(self.mcp_servers))
             args += ["--allowedTools", allowed]
-        if self.max_rounds:
-            args += ["--max-turns", str(self.max_rounds)]
         if model:
             args += ["--model", model]
         if self.mcp_servers:
@@ -1572,7 +1554,7 @@ class CursorBackend:
                  root: Optional[Path] = None, credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
-                 events=None, max_rounds: int = 40):
+                 events=None):
         self.cfg = cursor_config(cfg)
         self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
@@ -1587,7 +1569,6 @@ class CursorBackend:
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events
-        self.max_rounds = max(1, int(max_rounds))
         prior = task.get("prior") or {}
         self.prior_rounds = int(prior.get("rounds") or 0)
         self.rounds = self.prior_rounds
@@ -1672,8 +1653,6 @@ class CursorBackend:
             self.item_id = ""
             self._ev("model_call")
             self.on_progress(self.stats())
-            if self.rounds > self.max_rounds:
-                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds", code="AK-WORKER-ROUNDS")
             for part in message.get("content") or []:
                 if isinstance(part, dict) and part.get("type") == "text":
                     self.item_id = str(part.get("id") or self.item_id)
@@ -1774,10 +1753,6 @@ class CursorBackend:
                                 for block in getattr(getattr(message, "message", None), "content", None) or []:
                                     if getattr(block, "type", "") == "text":
                                         self.claim = str(getattr(block, "text", ""))[:500]
-                                if self.rounds > self.max_rounds:
-                                    self._cancel_sdk(run)
-                                    return Outcome("stopped", f"max rounds ({self.max_rounds})",
-                                                   stopped="rounds", code="AK-WORKER-ROUNDS")
                                 self.on_progress(self.stats())
                             elif kind == "usage":
                                 usage_seen = True

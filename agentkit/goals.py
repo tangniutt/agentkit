@@ -64,7 +64,7 @@ def _spec_from_args(a) -> GoalSpec:
         "non_goals": list(a.non_goal or []),
         "acceptance": {"checks": checks, "baseline_must_fail": not bool(a.allow_baseline_pass), "frozen": True},
         "budget": {"tokens": a.budget_tokens or 200000, "usd": a.budget_usd or 2.0,
-                   "minutes": a.budget_minutes or 30, "rounds": a.max_rounds or 40, "tasks": 1},
+                   "minutes": a.budget_minutes or 30, "tasks": 1},
         "constraints": constraints,
         "planning": {"mode": "supervisor", "approval_required": False},
     })

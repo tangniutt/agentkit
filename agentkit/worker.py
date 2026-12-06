@@ -80,6 +80,8 @@ def tool_schemas(include_code: bool = False) -> list:
 
 STYLE_MIN_FILES = 40       # auto style: repos with at least this many tracked files get the note from round 1
 STYLE_AFTER_CHARS = 4000   # auto style: otherwise append it once the transcript beyond the prefix is this long
+STUCK_ROUNDS = 25          # no-progress rounds before the worker is stopped as stuck (anti-loop guard)
+EXPLORE_LIMIT = 13         # rounds without any edit before the explore nudge (hard stop 3 rounds later)
 
 STYLE_TERSE = """- Output style: terse; text between tool calls at most one short sentence. Keep code, paths, errors exact.
 - Tool results are compressed: old ones become one-line [aged] summaries, repeats say same_as_turn; run again
@@ -97,8 +99,7 @@ Rules:
 - Be frugal: prefer search / read with line ranges over reading whole files.
 - Batch: you MAY and SHOULD emit several independent tool calls in one reply. Group reads, searches and greps
   that do not depend on each other into one round instead of one call per round.
-- On tasks with a large round budget (max_rounds >= 20) call `plan` as your FIRST action: list the numbered
-  steps, then work them.
+- On any non-trivial task call `plan` as your FIRST action: list the numbered steps, then work them.
 - Prefer a few large, complete edits over many small ones.
 - Once an edit is determined, write it. Never end a round having only read when an edit is already determined,
   and make the first edit within the first 3 rounds after you know what to change.
@@ -137,8 +138,6 @@ class Outcome:
         self.resets_at = resets_at
         if code is None and stopped == "budget":
             code = "AK-BUDGET"
-        elif code is None and stopped == "rounds":
-            code = "AK-WORKER-ROUNDS"
         elif code is None and stopped == "cancelled":
             code = "AK-TASK-CANCELLED"
         elif code is None and stopped == "stuck":
@@ -238,12 +237,12 @@ class Worker:
         self.client = client or ChatClient(spec, backoff=float(cfg.get("backoff_s", 1.0)))
         self.check_stop = check_stop
         self.tool_budget = int(cfg.get("tool_budget", 1500))
-        self.max_rounds = int(cfg.get("max_rounds", 40))
-        # D2: a fixed stuck_rounds=10 shadowed the explore watchdog at max_rounds=40 (nudge at
-        # explore_limit=13 never fired). Scale the default with the round budget; explicit cfg wins.
+        # No total-round cap (owner directive 2026-12-05): a worker runs until it finishes, is stopped
+        # as stuck, or hits a dispatch budget. The no-progress stall guard stays as anti-loop protection
+        # with a fixed threshold; explicit [worker] stuck_rounds still wins.
         self.stuck_explicit = "stuck_rounds" in cfg
-        self.stuck_rounds = int(cfg["stuck_rounds"]) if self.stuck_explicit else max(10, min(25, self.max_rounds // 4))
-        self.explore_limit = int(cfg.get("explore_limit", self.max_rounds // 3))
+        self.stuck_rounds = int(cfg["stuck_rounds"]) if self.stuck_explicit else STUCK_ROUNDS
+        self.explore_limit = int(cfg.get("explore_limit", EXPLORE_LIMIT))
         self.check_commands = [str(c) for c in (task.get("checks") or []) if str(c).strip()]
         self.same_error_limit = int(cfg.get("same_error_limit", 3))
         self.max_format_errors = int(cfg.get("max_format_errors", 3))
@@ -567,8 +566,6 @@ class Worker:
             stop = self.check_stop()
             if stop:
                 return Outcome("stopped", stop, stopped=stop)
-            if self.rounds - self.start_round >= self.max_rounds:
-                return Outcome("stopped", f"max rounds ({self.max_rounds})", stopped="rounds")
             # Fix 1: explore_limit watchdog — fires only before the first edit
             if not changed_once:
                 if explore_rounds >= self.explore_limit + 3:
@@ -751,7 +748,7 @@ class Worker:
                     err_round = self.rounds
                     if same_err >= self.same_error_limit:
                         return Outcome("failed", f"stuck: same error {same_err}x: {sig[:120]}", stopped="stuck")
-            if (self.max_rounds >= 20 and self.rounds == self.start_round + 1
+            if (self.rounds == self.start_round + 1
                     and not self._plan_nudged and not self.plan_text and not saw_plan):
                 self._plan_nudged = True
                 self._add({"role": "user", "content": "Call the plan tool first: list the steps, then work them."})

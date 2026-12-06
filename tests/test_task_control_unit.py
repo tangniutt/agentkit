@@ -10,7 +10,7 @@ from agentkit.cli import build_parser
 from agentkit.config import load_config
 from agentkit.core import AKError, Ctx
 from agentkit.models import ModelSpec
-from agentkit.worker import Worker, resume_context
+from agentkit.worker import STUCK_ROUNDS, Worker, resume_context
 from conftest import git
 
 
@@ -204,19 +204,23 @@ def test_worker_ask_pauses_with_structured_question(tmp_path):
     assert out.question["question"] == "Use the old API?" and out.question["options"] == ["yes", "no"]
 
 
-def test_watchdog_budget_scales(tmp_path):
-    """D2: the stuck budget scales with max_rounds (clamp 10..25) so it no longer preempts the
-    explore watchdog; an explicit [worker] stuck_rounds still wins."""
+def test_watchdog_budget_fixed(tmp_path):
+    """The stall guard is a fixed constant (25, inside the documented 10..25 range) and does
+    not derive from any round configuration; an explicit [worker] stuck_rounds still wins."""
     wt = tmp_path / "wt"
     wt.mkdir()
     spec = ModelSpec(name="fake", base_url="http://127.0.0.1:1/v1", model_id="fake")
     task = {"id": "t123abc", "goal": "fix", "checks": ["true"], "allow": [], "model": "fake", "budget": {}}
-    for max_rounds, expected in ((20, 10), (40, 10), (100, 25)):
+    assert STUCK_ROUNDS == 25
+    for max_rounds in (1, 20, 40, 100, 100_000):
         w = Worker(spec, wt, tmp_path, task, cfg={"max_rounds": max_rounds, "backoff_s": 0})
-        assert w.stuck_rounds == expected, max_rounds
-        explicit = Worker(spec, wt, tmp_path, task,
-                          cfg={"max_rounds": max_rounds, "stuck_rounds": 7, "backoff_s": 0})
-        assert explicit.stuck_rounds == 7, max_rounds
+        assert w.stuck_rounds == STUCK_ROUNDS, max_rounds
+    # no round settings at all: still the same fixed constant
+    assert Worker(spec, wt, tmp_path, task, cfg={"backoff_s": 0}).stuck_rounds == STUCK_ROUNDS
+    # the documented escape hatch: an explicit stuck_rounds is honored as-is
+    explicit = Worker(spec, wt, tmp_path, task,
+                      cfg={"max_rounds": 100, "stuck_rounds": 7, "backoff_s": 0})
+    assert explicit.stuck_rounds == 7
 
 
 def test_accept_lands_worktree_changes_on_task_branch(repo):

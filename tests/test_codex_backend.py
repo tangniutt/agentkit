@@ -31,7 +31,7 @@ print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":100,"cached_
     return path
 
 
-def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None):
+def _run(tmp_path: Path, *, mode="ok", budget=None, prior=None):
     work = tmp_path / "work"
     task_dir = tmp_path / "task"
     work.mkdir()
@@ -43,7 +43,7 @@ def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None):
     task = {"id": "t123abc", "goal": "fix add", "checks": ["pytest -q"], "allow": [],
             "model": "fake-model", "budget": budget or {"tokens": 0, "usd": 0, "minutes": 5},
             "prior": prior or {}}
-    backend = CodexBackend(cfg, task, work, task_dir, max_rounds=max_rounds)
+    backend = CodexBackend(cfg, task, work, task_dir)
     return backend, backend.run("memory", None), work, task_dir
 
 
