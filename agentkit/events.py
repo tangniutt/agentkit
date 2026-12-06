@@ -54,7 +54,10 @@ ERRORS: dict = {
     "AK-MODEL-BAD-RESPONSE": ("model endpoint did not return an OpenAI chat completion", "check that base_url is OpenAI-compatible"),
     "AK-WORKER-MALFORMED": ("worker produced 3 malformed tool calls in a row", "try a stronger model tier"),
     "AK-WORKER-STUCK": ("worker made no progress (no new diff / same error repeated)", "narrow the goal or use a stronger model"),
-    "AK-WORKER-ROUNDS": ("worker hit the max rounds limit", "raise [worker] max_rounds or split the task"),
+    # Retired: round caps no longer exist (owner directive 2026-12-05). Kept as a tombstone because
+    # codes are API and may never be removed or reused.
+    "AK-WORKER-ROUNDS": ("retired: round limits were removed; workers stop only as stuck or by budget",
+                         "nothing to raise: no round cap exists any more"),
     "AK-WORKER-CRASH": ("the worker loop raised an unexpected exception", "agentkit logs ID --errors; agentkit debug-bundle ID"),
     "AK-BUDGET": ("task stopped: token / USD / time budget exceeded", "raise --budget-* or simplify the task"),
     "AK-TASK-CANCELLED": ("task was cancelled", "re-submit with agentkit task create if needed"),

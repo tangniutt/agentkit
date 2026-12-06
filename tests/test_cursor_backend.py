@@ -47,7 +47,7 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"duratio
     return path
 
 
-def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None, session=""):
+def _run(tmp_path: Path, *, mode="ok", budget=None, prior=None, session=""):
     work = tmp_path / "work"
     task_dir = tmp_path / "task"
     config = tmp_path / "cursor-config"
@@ -59,7 +59,7 @@ def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None, s
     task = {"id": "t123abc", "goal": "fix add", "checks": ["pytest -q"], "allow": [],
             "model": "fake-model", "budget": budget or {"tokens": 0, "usd": 0, "minutes": 5},
             "prior": prior or {}, "backend_session": session}
-    backend = CursorBackend(cfg, task, work, task_dir, max_rounds=max_rounds)
+    backend = CursorBackend(cfg, task, work, task_dir)
     return backend, backend.run("memory", None), work, task_dir, config
 
 

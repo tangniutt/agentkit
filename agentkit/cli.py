@@ -261,7 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
     gc.add_argument("--budget-tokens", type=int)
     gc.add_argument("--budget-usd", type=float)
     gc.add_argument("--budget-minutes", type=float)
-    gc.add_argument("--max-rounds", type=int)
+    gc.add_argument("--max-rounds", type=int, help="deprecated and ignored: round limits were removed")
     gc.add_argument("--max-iterations", type=int, default=3)
     gc.add_argument("--max-handoffs", type=int, default=2)
     gc.add_argument("--failover", action="append", default=[])

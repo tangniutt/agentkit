@@ -722,7 +722,7 @@ bounded Goal over one task
 | `--budget-tokens` | int |  |  |
 | `--budget-usd` | float |  |  |
 | `--budget-minutes` | float |  |  |
-| `--max-rounds` | int |  |  |
+| `--max-rounds` | int |  | deprecated and ignored: round limits were removed |
 | `--max-iterations` | int | `3` |  |
 | `--max-handoffs` | int | `2` |  |
 | `--failover` | str |  | repeatable |

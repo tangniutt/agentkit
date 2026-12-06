@@ -67,7 +67,7 @@ print(json.dumps({{"type":"result","subtype":"success","uuid":"u6","session_id":
     return path
 
 
-def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None, session="", prices=(0, 0),
+def _run(tmp_path: Path, *, mode="ok", budget=None, prior=None, session="", prices=(0, 0),
          cost_known=False, key_env=""):
     work = tmp_path / "work"
     task_dir = tmp_path / "task"
@@ -81,7 +81,7 @@ def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None, s
     task = {"id": "t123abc", "goal": "fix add", "checks": ["pytest -q"], "allow": [],
             "model": "fake-model", "budget": budget or {"tokens": 0, "usd": 0, "minutes": 5},
             "prior": prior or {}, "backend_session": session}
-    backend = QoderBackend(cfg, task, work, task_dir, max_rounds=max_rounds)
+    backend = QoderBackend(cfg, task, work, task_dir)
     return backend, backend.run("memory", None), work, task_dir
 
 
@@ -115,7 +115,8 @@ def test_qoder_token_budget_stops_process(tmp_path):
 @pytest.mark.parametrize("mode,code,status", [
     ("fail", "AK-MODEL-429", "paused"),
     ("auth", "AK-MODEL-AUTH", "failed"),
-    ("max", "AK-WORKER-ROUNDS", "stopped"),
+    # round caps were removed: a CLI-reported turn limit is an ordinary failure, never a stop
+    ("max", "AK-MODEL-BAD-RESPONSE", "failed"),
     ("forbidden", "AK-MODEL-BAD-RESPONSE", "failed"),
 ])
 def test_qoder_result_errors_map_to_agentkit_codes(tmp_path, mode, code, status):

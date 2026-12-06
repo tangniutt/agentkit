@@ -1451,7 +1451,7 @@ def run_task(root: Path, tid: str) -> None:
         if credential_value:
             backend_options.update(credential_env=credential_env, credential_value=credential_value)
         worker = cls(cfg, t, wt, d, **backend_options, on_progress=progress, check_stop=lambda: state["stop"],
-                     events=events, max_rounds=int(wcfg.get("max_rounds", 40)))
+                     events=events)
     else:
         worker = Worker(spec, wt, root, t, on_progress=progress, transcript=d / "transcript.jsonl", cfg=wcfg,
                         check_stop=lambda: state["stop"], events=events)
@@ -1499,25 +1499,17 @@ def run_task(root: Path, tid: str) -> None:
     max_handoffs = int((cfg.get("worker") or {}).get("max_handoffs", 2))
     auto_retries = t.get("auto_retries", 0)
 
-    def retry_rounds(limit: int) -> int:
-        # floor keeps successive segments usable: min(max_rounds, max(15, max_rounds // 2))
-        return min(limit, max(15, limit // 2))
-
     def next_segment(prev, retry_resume: str):
         """Same worker class as the first segment, resumed in the same worktree with the compacted
-        transcript. Each segment gets its own round budget: rescale against the previous segment's
-        cap (40->20->15->15), so a retried-rounds segment can still make progress."""
+        transcript. There is no round cap to rescale any more (the stop is the stall guard / budget)."""
         nonlocal worker
-        budget_rounds = retry_rounds(worker.max_rounds)
-        retry_cfg = dict(wcfg, max_rounds=budget_rounds)
-        events.emit("auto_retry", step=worker.rounds, retry=auto_retries, stopped=stopped,
-                    max_rounds=budget_rounds)
+        events.emit("auto_retry", step=worker.rounds, retry=auto_retries, stopped=stopped)
         if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
             worker = cls(cfg, t, wt, d, **backend_options, on_progress=progress,
-                         check_stop=lambda: state["stop"], events=events, max_rounds=budget_rounds)
+                         check_stop=lambda: state["stop"], events=events)
         else:
             worker = Worker(spec, wt, root, t, on_progress=progress, transcript=d / "transcript.jsonl",
-                            cfg=retry_cfg, check_stop=lambda: state["stop"], events=events,
+                            cfg=wcfg, check_stop=lambda: state["stop"], events=events,
                             client=prev.client)
         return worker.run(brief_txt, resume=retry_resume)
 
@@ -2371,14 +2363,9 @@ def supervise_one(root: Path, task: dict, now, *, kill=None, resume_fn=None) -> 
     elapsed = max(0.0, now - started)
     per_round = elapsed / rounds if rounds > 0 and elapsed > 0 else DEFAULT_PER_ROUND_COST
     backend = task.get("backend", "builtin")
-    try:
-        max_rounds = int(((cfg.get("workers") or {}).get(backend) or {}).get("max_rounds")
-                         or wcfg.get("max_rounds") or 40)
-    except (TypeError, ValueError):
-        max_rounds = 40
-    max_rounds = max(1, max_rounds)
     task_size = max(1, len(str(task.get("goal") or "")))
-    baseline = S.expected_seconds(task_size, max_rounds, per_round)
+    # No round cap any more: the stall baseline is the estimated rounds needed, not a segment cap.
+    baseline = S.expected_seconds(task_size, task_size, per_round)
     try:
         backoff_until = float(task["backoff_until"]) if task.get("backoff_until") is not None else None
     except (TypeError, ValueError):

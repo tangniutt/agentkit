@@ -66,7 +66,7 @@ print(json.dumps(result))
     return path
 
 
-def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None, session="",
+def _run(tmp_path: Path, *, mode="ok", budget=None, prior=None, session="",
          prices=(0, 0), cost_known=False, model="fake-model", key_env="", allowed_tools=None,
          resume=False, check_stop=None):
     work = tmp_path / "work"
@@ -85,7 +85,7 @@ def _run(tmp_path: Path, *, mode="ok", budget=None, max_rounds=40, prior=None, s
             "budget": budget or {"tokens": 0, "usd": 0, "minutes": 5},
             "prior": prior or {}, "backend_session": session, "resumes": resume}
     backend = ClaudeCodeBackend(cfg, task, work, task_dir,
-                                check_stop=check_stop or (lambda: None), max_rounds=max_rounds)
+                                check_stop=check_stop or (lambda: None))
     return backend, backend.run("memory", None), work, task_dir
 
 
@@ -118,7 +118,7 @@ def test_claude_code_argv_and_prompt(tmp_path, monkeypatch):
     monkeypatch.setenv("CC_TEST_KEY", "cc-secret")
     _backend, outcome, _work, _task_dir = _run(
         tmp_path, model="claude-sonnet-4-5", key_env="CC_TEST_KEY",
-        allowed_tools="Read,Edit,Bash", max_rounds=7)
+        allowed_tools="Read,Edit,Bash")
     assert outcome.status == "submitted"
     call = json.loads(capture.read_text(encoding="utf-8").splitlines()[0])
     args = call["args"]
@@ -127,7 +127,8 @@ def test_claude_code_argv_and_prompt(tmp_path, monkeypatch):
     assert args[args.index("--output-format") + 1] == "stream-json"
     assert "--verbose" in args
     assert args[args.index("--allowedTools") + 1] == "Read,Edit,Bash"
-    assert args[args.index("--max-turns") + 1] == "7"
+    # no round cap is passed to the CLI; rounds are telemetry only
+    assert "--max-turns" not in args
     assert args[args.index("--model") + 1] == "claude-sonnet-4-5"
     assert "--resume" not in args
     assert "--dangerously-skip-permissions" not in args
@@ -179,27 +180,30 @@ def test_claude_code_stream_json_emits_tool_events(tmp_path):
     assert tool["turn_id"] == "msg_1" and tool["item_id"] == "toolu_1"
 
 
-def test_claude_code_rounds_progress_and_max_rounds(tmp_path):
+def test_claude_code_rounds_are_counted_without_a_cap(tmp_path):
+    """Rounds are telemetry: progress is reported every round, and no round count stops the worker."""
     progresses = []
     work = tmp_path / "work"
     task_dir = tmp_path / "task"
     work.mkdir()
     task_dir.mkdir()
     backend = ClaudeCodeBackend({"workers": {"claude_code": {}}}, {"id": "t123abc"},
-                                work, task_dir, on_progress=progresses.append, max_rounds=1)
+                                work, task_dir, on_progress=progresses.append)
     first = backend._consume({"type": "assistant", "session_id": "s",
                               "message": {"content": [{"type": "text", "text": "a"}]}})
     assert first is None and backend.rounds == 1 and progresses
     second = backend._consume({"type": "assistant", "session_id": "s",
                                "message": {"content": [{"type": "text", "text": "b"}]}})
-    assert second is not None and second.stopped == "rounds"
-    assert second.code == "AK-WORKER-ROUNDS"
+    assert second is None and backend.rounds == 2
 
 
-def test_claude_code_result_max_turns_maps_to_rounds_stop(tmp_path):
+def test_claude_code_result_max_turns_is_not_a_round_cap_stop(tmp_path):
+    """A turn-limit result is an ordinary failure now; the worker is not stopped as 'rounds'
+    (AgentKit passes no --max-turns, so the cap it reports was never ours)."""
     backend, outcome, _work, _task_dir = _run(tmp_path, mode="maxturns")
-    assert outcome.status == "stopped" and outcome.stopped == "rounds"
-    assert outcome.code == "AK-WORKER-ROUNDS"
+    assert outcome.stopped != "rounds"
+    assert outcome.code != "AK-WORKER-ROUNDS"
+    assert outcome.status == "failed" and outcome.code == "AK-MODEL-BAD-RESPONSE"
 
 
 def test_claude_code_result_error_maps_to_failure(tmp_path):
