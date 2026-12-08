@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.10
+
+Released 2026-12-09.
 
 - Per-task MCP grants for workers (`task create --mcp`).
 - Round-limit mechanism removed across all backends; budgets (tokens / USD / minutes) are the only stop.
