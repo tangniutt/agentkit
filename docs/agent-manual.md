@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1763 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4966 tokens).
+JSON form: `agentkit manual` (overview, ~1721 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4937 tokens).
 
 ## Quick start (supervisor)
 
@@ -19,8 +19,8 @@ JSON form: `agentkit manual` (overview, ~1763 tokens), `agentkit manual <command
 
 ## Direct vs delegate mode
 
-- **direct**: you read/edit/run, no model needed; every byte costs YOUR (expensive) tokens. Choose for small/precise edits, hard reasoning, or when workers keep failing.
-- **delegate**: task create: a cheap/free worker spends its tokens in an isolated worktree; you pay ~200-600 (create + wait + report). Choose for clear goals with a test check, multi-file or exploratory work. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.
+- **direct**: you read/edit/run; every byte costs YOUR (expensive) tokens. For small/precise edits, hard reasoning, or when workers keep failing.
+- **delegate**: task create: a cheap worker spends its tokens in a worktree; you pay ~200-600. For clear goals with a test check. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.
 - **hybrid**: hard part direct, rest delegated; trust the verifier, never the worker's claim.
 
 ## Budget and safety rules
@@ -57,7 +57,7 @@ Every command can also fail with `AK-USAGE`, `AK-CONFIG`, `AK-INTERNAL`. Full re
 
 ## Output compression
 
-C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); lines with error/fail/assert/traceback are never dropped. Unfiltered (redacted) text: logs RUN --raw (RUN = filtered.raw or a check's log), or run --raw. Worker context: repeats become same_as_turn; old ones age to one-line summaries. Tune in .agentkit/config.toml [compress].
+C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: repeats -> same_as_turn, old turns -> one-line summaries. Tune [compress] in .agentkit/config.toml.
 
 ## Side-effect legend
 
@@ -347,6 +347,8 @@ list memories
 |---|---|---|---|
 | `--category` | str |  |  |
 | `--offset` | int | `0` |  |
+| `--since` | str |  | changed on/after: YYYY-MM-DD, ISO time, or 7d / 2w / 12h ago |
+| `--until` | str |  | changed on/before: YYYY-MM-DD (whole day), ISO time, or 7d / 2w / 12h ago |
 
 - **Output `data`:** `total,offset,memories['id: title [category]']`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)
@@ -361,6 +363,8 @@ search memories
 |---|---|---|---|
 | `query` | str |  |  |
 | `--offset` | int | `0` |  |
+| `--since` | str |  | changed on/after (see memory list) |
+| `--until` | str |  | changed on/before (see memory list) |
 
 - **Output `data`:** `query,engine,total,offset,results`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)

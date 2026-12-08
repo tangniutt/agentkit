@@ -317,6 +317,54 @@ def _agents_md(ctx: Ctx) -> Optional[dict]:
     return None
 
 
+# ---------------------------------------------------------------- time filter (C-22 addendum 3)
+
+_REL_RE = re.compile(r"^(\d{1,4})([hdw])$")
+_STAMP_FMT = "%Y-%m-%dT%H:%M:%S"
+
+
+def parse_when(value: Optional[str], end: bool = False, now: Optional[float] = None) -> Optional[str]:
+    """Normalize --since/--until to a local 'YYYY-MM-DDTHH:MM:SS' stamp (the format entries store).
+
+    A bare date means the whole day: start of day for since, 23:59:59 for until (both inclusive).
+    '7d' / '2w' / '12h' count back from now."""
+    if value is None or str(value).strip() == "":
+        return None
+    v = str(value).strip()
+    m = _REL_RE.match(v.lower())
+    if m:
+        secs = int(m.group(1)) * {"h": 3600, "d": 86400, "w": 7 * 86400}[m.group(2)]
+        return time.strftime(_STAMP_FMT, time.localtime((now if now is not None else time.time()) - secs))
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        try:
+            time.strptime(v, "%Y-%m-%d")
+        except ValueError:
+            raise AKError(f"invalid date '{v}'", "use YYYY-MM-DD, an ISO time, or 7d / 2w / 12h", None, code="AK-USAGE")
+        return v + ("T23:59:59" if end else "T00:00:00")
+    v2 = v.replace(" ", "T").rstrip("Z")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            return time.strftime(_STAMP_FMT, time.strptime(v2[:19], fmt))
+        except ValueError:
+            continue
+    raise AKError(f"invalid time '{v}'", "use YYYY-MM-DD, an ISO time, or 7d / 2w / 12h", None, code="AK-USAGE")
+
+
+def time_window(a) -> tuple:
+    since = parse_when(getattr(a, "since", None))
+    until = parse_when(getattr(a, "until", None), end=True)
+    if since and until and since > until:
+        raise AKError("--since is after --until", f"{since} > {until}", None, code="AK-USAGE")
+    return since, until
+
+
+def in_window(m: dict, since: Optional[str], until: Optional[str]) -> bool:
+    stamp = str(m.get("updated") or m.get("created") or "")[:19]
+    if not stamp:
+        return not (since or until)
+    return (not since or stamp >= since) and (not until or stamp <= until)
+
+
 def cmd_memory(ctx: Ctx, a) -> Result:
     sub = a.mem_cmd
     if sub == "add":
@@ -359,19 +407,25 @@ def cmd_memory(ctx: Ctx, a) -> Result:
         data["body"] = body
         return Result(data, trunc, ctx.with_args({"--offset": a.offset + len(body)}) if trunc else None)
     if sub == "list":
-        mems = [m for m in load_all(ctx) if not a.category or m.get("category") == a.category]
+        since, until = time_window(a)
+        mems = [m for m in load_all(ctx) if (not a.category or m.get("category") == a.category)
+                and in_window(m, since, until)]
         items = [_line(ctx, m) for m in mems][a.offset:]
         sk = {"total": len(mems), "offset": a.offset, "memories": []}
+        if since or until:
+            sk["window"] = {"since": since, "until": until}
         taken, tr = fill_lines(items, room_for(ctx, sk, reserve=200))
         sk["memories"] = taken
         return Result(sk, tr, ctx.with_args({"--offset": a.offset + len(taken)}) if tr else None)
     if sub == "search":
+        since, until = time_window(a)
         mems = load_all(ctx)
         rows = _fts_search(ctx, mems, a.query)
         engine = "fts5"
         if rows is None:
             rows, engine = _grep_search(mems, a.query), "grep"
-        by_id = {m["id"]: m for m in mems}
+        by_id = {m["id"]: m for m in mems if in_window(m, since, until)}
+        rows = [r for r in rows if r[0] in by_id]
         items = []
         for mid, snip in rows:
             m = by_id.get(mid)
@@ -384,6 +438,8 @@ def cmd_memory(ctx: Ctx, a) -> Result:
             items.append(line)
         items = items[a.offset:]
         sk = {"query": a.query, "engine": engine, "total": len(rows), "offset": a.offset, "results": []}
+        if since or until:
+            sk["window"] = {"since": since, "until": until}
         taken, tr = fill_lines(items, room_for(ctx, sk, reserve=200))
         sk["results"] = taken
         return Result(sk, tr, ctx.with_args({"--offset": a.offset + len(taken)}) if tr else None)

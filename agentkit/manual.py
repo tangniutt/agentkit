@@ -224,11 +224,10 @@ QUICK_START = [
 ]
 
 MODES = {
-    "direct": "you read/edit/run, no model needed; every byte costs YOUR (expensive) tokens. "
-              "Choose for small/precise edits, hard reasoning, or when workers keep failing.",
-    "delegate": "task create: a cheap/free worker spends its tokens in an isolated worktree; you pay ~200-600 "
-                "(create + wait + report). Choose for clear goals with a test check, multi-file or exploratory work. "
-                "Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
+    "direct": "you read/edit/run; every byte costs YOUR (expensive) tokens. For small/precise edits, hard reasoning, "
+              "or when workers keep failing.",
+    "delegate": "task create: a cheap worker spends its tokens in a worktree; you pay ~200-600. For clear goals with a "
+                "test check. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
     "hybrid": "hard part direct, rest delegated; trust the verifier, never the worker's claim.",
 }
 
@@ -246,10 +245,9 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
            "AK-VERIFY-INVALID", "AK-VERIFY-SUSPICIOUS", "AK-BUDGET", "AK-WORKER-STUCK", "AK-TASK-INTERRUPTED",
            "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-STALE", "AK-RUN-DENIED", "AK-INTERNAL"]
 
-COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); lines with "
-               "error/fail/assert/traceback are never dropped. Unfiltered (redacted) text: logs RUN --raw "
-               "(RUN = filtered.raw or a check's log), or run --raw. Worker context: repeats become same_as_turn; "
-               "old ones age to one-line summaries. Tune in .agentkit/config.toml [compress].")
+COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/"
+               "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: "
+               "repeats -> same_as_turn, old turns -> one-line summaries. Tune [compress] in .agentkit/config.toml.")
 
 NOTATION = "args: name:type, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
