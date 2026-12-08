@@ -32,7 +32,7 @@ _REQUIRED_MODULES = (
     "fsutil.py",
     "goals.py", "images.py", "lifecycle.py", "lsp.py", "manual.py", "memory.py", "mcp_server.py", "models.py",
     "netproxy.py", "permissions.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py",
-    "run.py", "router.py", "sandbox.py", "search.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "verify.py", "worker.py",
+    "run.py", "router.py", "sandbox.py", "scripts.py", "search.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "verify.py", "worker.py",
 )
 _REQUIRED_FILTERS = (
     "cargo-test.json", "eslint.json", "generic.json", "git-diff.json", "git-log.json", "git-status.json",

@@ -383,6 +383,35 @@ def build_parser() -> argparse.ArgumentParser:
     mn.add_argument("--all", action="store_true", help="every command in full (≈4k tokens; may need --budget)")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
 
+    sc = sub.add_parser("script", help="sedimented scripts: list|show|verify|store|edit|run|suspend|resume")
+    ss = sc.add_subparsers(dest="script_cmd", parser_class=_Parser)
+    sl = ss.add_parser("list", help="stored scripts + status")
+    sl.add_argument("--status", choices=["verified", "unverified", "suspended"])
+    ssh = ss.add_parser("show", help="one script: metadata, evidence, track record")
+    ssh.add_argument("name")
+    sv = ss.add_parser("verify", help="run the fixture check (does not store)")
+    sv.add_argument("name")
+    sv.add_argument("--file", help="verify this source instead of the stored one")
+    sst = ss.add_parser("store", help="verify, then store a new script with metadata")
+    sst.add_argument("name")
+    sst.add_argument("--file", required=True, help="script source (.py)")
+    sst.add_argument("--purpose", required=True, help="what it does; why it is deterministic")
+    sst.add_argument("--input", action="append", default=[], help="input field NAME[:desc], repeatable")
+    sst.add_argument("--output", action="append", default=[], help="output field NAME[:desc], repeatable")
+    sst.add_argument("--from", dest="from_", action="append", default=[], metavar="TASK", help="source task id, repeatable")
+    sst.add_argument("--fixtures", help="fixture directory (default: ./fixtures next to the source)")
+    se = ss.add_parser("edit", help="replace the source; verification is invalidated")
+    se.add_argument("name")
+    se.add_argument("--file", required=True, help="new source (.py)")
+    sr = ss.add_parser("run", help="run a verified script directly: zero model tokens")
+    sr.add_argument("name")
+    sr.add_argument("--input", help="JSON input (default {})")
+    su = ss.add_parser("suspend", help="take a script out of service for review")
+    su.add_argument("name")
+    su.add_argument("--reason")
+    sre = ss.add_parser("resume", help="re-verify fixtures, then return a suspended script to service")
+    sre.add_argument("name")
+
     sub.add_parser("mcp", help="run the MCP stdio server (JSON-RPC on stdin/stdout)")
 
     tr = sub.add_parser("_task-run", help=argparse.SUPPRESS)
@@ -402,6 +431,7 @@ def _handlers():
         "task": _task, "goal": _goal, "code": _code, "model": _model, "_task-run": _task_run,
         "logs": _diag("cmd_logs"), "uninstall": _uninstall, "debug-bundle": _diag("cmd_debug_bundle"), "feedback": _diag("cmd_feedback"),
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
+        "script": _script,
     }
 
 
@@ -413,6 +443,12 @@ def _manual(ctx, a):
 
 def _mcp(ctx, a):
     return Result({"server": "mcp", "hint": "use agentkit mcp as a subprocess"})
+
+
+def _script(ctx, a):
+    from . import scripts
+
+    return scripts.cmd_script(ctx, a)
 
 
 def _diag(name):

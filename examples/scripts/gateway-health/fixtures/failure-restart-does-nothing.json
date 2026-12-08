@@ -1,0 +1,17 @@
+{
+ "kind": "failure",
+ "input": {
+  "url": "http://127.0.0.1:39103/api/status",
+  "restart": [
+   "python3",
+   "-c",
+   "pass"
+  ],
+  "timeout_s": 2
+ },
+ "check": {
+  "exit_nonzero": true,
+  "stderr_contains": "still down"
+ },
+ "name": "failure-restart-does-nothing"
+}

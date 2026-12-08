@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 authors = [{name = "tangniutt and contributors"}]
 dependencies = [
   "tomli>=1.1; python_version < '3.11'",
-  "tree-sitter-language-pack>=0.7",
+  "tree-sitter-language-pack>=0.7,<2",  # 2.0.0 removed get_parser (codeintel, read #Symbol, edit syntax gate)
 ]
 
 [project.optional-dependencies]

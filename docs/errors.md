@@ -59,6 +59,13 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-RELEASE-HASH` | artifact or manifest invalid | restore or rebuild artifacts |
 | `AK-INTERNAL` | bug in agentkit (uncaught exception) | agentkit debug-bundle RUN and attach it to an issue |
 | `AK-RUN-INTERRUPTED` | run/verify interrupted; child process group killed | retry; raise --timeout if needed |
+| `AK-SCRIPT-NAME` | invalid script name | lowercase letters, digits, _ or -, up to 48 chars, starting with a letter |
+| `AK-SCRIPT-UNKNOWN` | no stored script with that name | agentkit script list |
+| `AK-SCRIPT-META` | script registry metadata/source missing or unreadable | agentkit script show NAME; re-propose it |
+| `AK-SCRIPT-SECRET` | script looks like it handles credentials | scripts never touch secrets; remove the reference |
+| `AK-SCRIPT-UNVERIFIED` | script changed or failed verification since it was stored | agentkit script verify NAME, then re-store |
+| `AK-SCRIPT-SUSPENDED` | script is suspended after a production failure | review it; agentkit script verify NAME / resume |
+| `AK-SCRIPT-FAILED` | script exited non-zero in production; it was suspended | agentkit script show NAME to review the failure |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

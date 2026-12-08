@@ -77,6 +77,13 @@ ERRORS: dict = {
     "AK-RELEASE": ("release operation failed", "agentkit release plan"),
     "AK-RELEASE-HASH": ("artifact or manifest invalid", "restore or rebuild artifacts"),
     "AK-RUN-INTERRUPTED": ("run/verify interrupted; child process group killed", "retry; raise --timeout if needed"),
+    "AK-SCRIPT-NAME": ("invalid script name", "lowercase letters, digits, _ or -, up to 48 chars, starting with a letter"),
+    "AK-SCRIPT-UNKNOWN": ("no stored script with that name", "agentkit script list"),
+    "AK-SCRIPT-META": ("script registry metadata/source missing or unreadable", "agentkit script show NAME; re-propose it"),
+    "AK-SCRIPT-SECRET": ("script looks like it handles credentials", "scripts never touch secrets; remove the reference"),
+    "AK-SCRIPT-UNVERIFIED": ("script changed or failed verification since it was stored", "agentkit script verify NAME, then re-store"),
+    "AK-SCRIPT-SUSPENDED": ("script is suspended after a production failure", "review it; agentkit script verify NAME / resume"),
+    "AK-SCRIPT-FAILED": ("script exited non-zero in production; it was suspended", "agentkit script show NAME to review the failure"),
 }
 
 _RULES = [
