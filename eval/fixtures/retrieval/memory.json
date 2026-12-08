@@ -1,0 +1,560 @@
+{
+ "entries": [
+  {
+   "id": "verify-clean-copy",
+   "title": "Verify runs checks in a clean copy",
+   "body": "verify re-runs every check in a clean worktree copy of the task branch; the worker's claim is never consulted",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/verify.py"
+    }
+   ],
+   "updated": "2026-12-01T10:00:00"
+  },
+  {
+   "id": "baseline-must-fail",
+   "title": "Acceptance checks must fail at baseline",
+   "body": "task create runs the checks on the base commit first; a check that already passes is invalid unless --allow-baseline-pass",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/tasks.py"
+    }
+   ],
+   "updated": "2026-12-02T10:00:00"
+  },
+  {
+   "id": "no-diff-needs-review",
+   "title": "No diff means needs_review",
+   "body": "a task whose worker changed nothing gets verdict needs_review with the no_diff flag even when checks pass",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "agentkit/verify.py"
+    }
+   ],
+   "updated": "2026-12-03T10:00:00"
+  },
+  {
+   "id": "treesitter-pin",
+   "title": "tree-sitter-language-pack 2.0 broke symbols",
+   "body": "tree-sitter-language-pack 2.0.0 removed get_parser; read file#Symbol and the edit syntax gate failed; pinned below 2",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "pyproject.toml"
+    },
+    {
+     "path": "agentkit/codeintel.py"
+    }
+   ],
+   "updated": "2026-12-04T10:00:00"
+  },
+  {
+   "id": "manual-cap",
+   "title": "Manual token caps",
+   "body": "full manual under 5000 tokens, per command under 450, overview under 1900; trim wording, never raise the caps",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/manual.py"
+    },
+    {
+     "path": "docs/agent-manual.md"
+    }
+   ],
+   "updated": "2026-12-05T10:00:00"
+  },
+  {
+   "id": "manual-regen",
+   "title": "Regenerate the agent manual",
+   "body": "after changing SPEC or the parser run agentkit manual --format md > docs/agent-manual.md or test_manual fails",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/manual.py"
+    }
+   ],
+   "updated": "2026-12-06T10:00:00"
+  },
+  {
+   "id": "errors-registry",
+   "title": "New error codes need two registrations",
+   "body": "a new AK- code goes into docs/errors.md and the ERRORS registry in events.py",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/events.py"
+    },
+    {
+     "path": "docs/errors.md"
+    }
+   ],
+   "updated": "2026-12-07T10:00:00"
+  },
+  {
+   "id": "release-modules",
+   "title": "Release required modules list",
+   "body": "agentkit/release.py lists every module the wheel must contain; a new module file fails test_release until it is added",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "agentkit/release.py"
+    }
+   ],
+   "updated": "2026-12-08T10:00:00"
+  },
+  {
+   "id": "script-env",
+   "title": "Script run uses the verified environment",
+   "body": "script run once inherited HTTP_PROXY and got 403 although fixtures passed; run now uses the same minimal env as verify",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "agentkit/scripts.py"
+    }
+   ],
+   "updated": "2026-12-01T10:00:00"
+  },
+  {
+   "id": "fixture-leak",
+   "title": "Fixture stand-in processes leaked",
+   "body": "gateway stubs launched by fixtures kept ports busy for the next run; tie stubs to the parent script's life",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "examples/scripts/gateway-health/fixtures"
+    }
+   ],
+   "updated": "2026-12-02T10:00:00"
+  },
+  {
+   "id": "bwrap-missing",
+   "title": "No bubblewrap in some sandboxes",
+   "body": "builtin dispatch needs bubblewrap when sandbox mode is auto/required; tests and evals set mode policy where bwrap is missing",
+   "category": "tools-models",
+   "anchors": [
+    {
+     "path": "agentkit/sandbox.py"
+    }
+   ],
+   "updated": "2026-12-03T10:00:00"
+  },
+  {
+   "id": "git-identity",
+   "title": "Merge needs a committer identity",
+   "body": "plan run merges slices; in repos without user.email fall back to agentkit@localhost like task accept",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "agentkit/plans.py"
+    }
+   ],
+   "updated": "2026-12-04T10:00:00"
+  },
+  {
+   "id": "global-json-flag",
+   "title": "--json is a global flag",
+   "body": "the CLI eats --json anywhere as a global; name subcommand options differently (pack uses --manifest)",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "agentkit/cli.py"
+    }
+   ],
+   "updated": "2026-12-05T10:00:00"
+  },
+  {
+   "id": "task-id-format",
+   "title": "Task ids look like t1a2b3c",
+   "body": "task ids are t plus hex; other ids are rejected as invalid before lookup",
+   "category": "project-info",
+   "anchors": [
+    {
+     "path": "agentkit/tasks.py"
+    }
+   ],
+   "updated": "2026-12-06T10:00:00"
+  },
+  {
+   "id": "pack-disabled-identical",
+   "title": "pack disabled is 0.2.9 byte for byte",
+   "body": "[pack] enabled=false reproduces the old brief exactly; a snapshot test guards it",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/pack.py"
+    },
+    {
+     "path": "tests/fixtures/pack_legacy_brief.txt"
+    }
+   ],
+   "updated": "2026-12-07T10:00:00"
+  },
+  {
+   "id": "resume-diff-filter",
+   "title": "Resume diff goes through the git-diff filter",
+   "body": "external backends used to cut the resume diff at 6000 characters; now compress.compress filters it then the resume budget applies",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/pack.py"
+    },
+    {
+     "path": "agentkit/compress.py"
+    }
+   ],
+   "updated": "2026-12-08T10:00:00"
+  },
+  {
+   "id": "cjk-tokens",
+   "title": "Token estimate is CJK aware",
+   "body": "chars/4 undercounted Chinese; tokens.estimate counts one token per CJK character",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/tokens.py"
+    }
+   ],
+   "updated": "2026-12-01T10:00:00"
+  },
+  {
+   "id": "secret-masking",
+   "title": "Secrets are masked before memory writes",
+   "body": "every memory write path masks credential-like text as [MASKED:rule] and logs it to memory-masked.jsonl",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/secretscan.py"
+    },
+    {
+     "path": "agentkit/memory.py"
+    }
+   ],
+   "updated": "2026-12-02T10:00:00"
+  },
+  {
+   "id": "coldstart-proposal",
+   "title": "Cold start never writes memory",
+   "body": "memory curate --from-git only writes a proposal; apply is the manager's decision",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/coldstart.py"
+    }
+   ],
+   "updated": "2026-12-03T10:00:00"
+  },
+  {
+   "id": "merge-gate",
+   "title": "Automatic memory merge needs same kind and anchor",
+   "body": "jaccard >= 0.8 merges only with the same kind and a shared anchor; otherwise a merge proposal",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/memory.py"
+    }
+   ],
+   "updated": "2026-12-04T10:00:00"
+  },
+  {
+   "id": "used-helped",
+   "title": "used and helped come from pack manifests",
+   "body": "attribution joins pack.json kept ids with the verifier verdict; the worker's USED_MEMORY line is only a fallback",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/tasks.py"
+    }
+   ],
+   "updated": "2026-12-05T10:00:00"
+  },
+  {
+   "id": "round-limit-removed",
+   "title": "Round limits were removed",
+   "body": "budgets in tokens, USD and minutes are the only stop for workers; max_rounds is gone",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/worker.py"
+    },
+    {
+     "path": "agentkit/backends.py"
+    }
+   ],
+   "updated": "2026-12-06T10:00:00"
+  },
+  {
+   "id": "mcp-grants",
+   "title": "Workers get MCP servers per task",
+   "body": "task create --mcp grants named servers from the project registry to that task only",
+   "category": "project-info",
+   "anchors": [
+    {
+     "path": "agentkit/tasks.py"
+    },
+    {
+     "path": "agentkit/backends.py"
+    }
+   ],
+   "updated": "2026-12-07T10:00:00"
+  },
+  {
+   "id": "survey-stall",
+   "title": "Wide briefs stall in survey tours",
+   "body": "td12e84 and td90ee2 spent dozens of rounds in grep tours with zero edits until a narrow files-first steer",
+   "category": "lessons",
+   "anchors": [
+    {
+     "path": "agentkit/tasks.py"
+    }
+   ],
+   "updated": "2026-12-08T10:00:00"
+  },
+  {
+   "id": "slice-gate",
+   "title": "Slices open only on verified pass",
+   "body": "plan run dispatches slice k after slice k-1 is verified pass; two fresh retries then halt",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/plans.py"
+    }
+   ],
+   "updated": "2026-12-01T10:00:00"
+  },
+  {
+   "id": "integration-confirm",
+   "title": "Integration slice may have no diff",
+   "body": "an integration slice that only confirms earlier slices is accepted when every check passes and the only flag is no_diff",
+   "category": "decisions",
+   "anchors": [
+    {
+     "path": "agentkit/plans.py"
+    }
+   ],
+   "updated": "2026-12-02T10:00:00"
+  },
+  {
+   "id": "fake-model",
+   "title": "Offline eval uses a scripted fake model",
+   "body": "eval.fake_openai serves scripted tool calls keyed by a marker in the goal; tokens follow message size",
+   "category": "tools-models",
+   "anchors": [
+    {
+     "path": "eval/fake_openai.py"
+    }
+   ],
+   "updated": "2026-12-03T10:00:00"
+  },
+  {
+   "id": "signed-commits",
+   "title": "Commits are signed off",
+   "body": "every commit uses git commit -s and merges use --no-ff --signoff after a green suite",
+   "category": "conventions",
+   "anchors": [],
+   "updated": "2026-12-04T10:00:00"
+  },
+  {
+   "id": "agpl-ideas-only",
+   "title": "AGPL code is ideas only",
+   "body": "copy only MIT, Apache-2.0 or BSD code with notices; AGPL sources like OpenViking are never copied",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "NOTICE"
+    }
+   ],
+   "updated": "2026-12-05T10:00:00"
+  },
+  {
+   "id": "keys-env-only",
+   "title": "Keys only by env var name",
+   "body": "model add stores the NAME of the env var holding the key; values are redacted and never printed",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/models.py"
+    },
+    {
+     "path": "agentkit/redact.py"
+    }
+   ],
+   "updated": "2026-12-06T10:00:00"
+  },
+  {
+   "id": "worktree-links",
+   "title": "Declared worktree links",
+   "body": "[worktree] link symlinks dependency dirs like node_modules into task worktrees and verify copies",
+   "category": "project-info",
+   "anchors": [
+    {
+     "path": "agentkit/verify.py"
+    }
+   ],
+   "updated": "2026-12-07T10:00:00"
+  },
+  {
+   "id": "curator-proposals",
+   "title": "Curator only proposes",
+   "body": "memory curate writes proposals; memory curate --apply FILE is the only path that changes entries",
+   "category": "conventions",
+   "anchors": [
+    {
+     "path": "agentkit/curator.py"
+    }
+   ],
+   "updated": "2026-12-08T10:00:00"
+  }
+ ],
+ "queries": [
+  {
+   "q": "change how verify reruns checks in agentkit/verify.py",
+   "relevant": [
+    "verify-clean-copy",
+    "no-diff-needs-review"
+   ]
+  },
+  {
+   "q": "the check passes before the change, task create refuses it",
+   "relevant": [
+    "baseline-must-fail"
+   ]
+  },
+  {
+   "q": "worker made no changes but checks pass, why needs_review",
+   "relevant": [
+    "no-diff-needs-review",
+    "integration-confirm"
+   ]
+  },
+  {
+   "q": "read file#Symbol broke after reinstalling dependencies in agentkit/codeintel.py",
+   "relevant": [
+    "treesitter-pin"
+   ]
+  },
+  {
+   "q": "add a new command to agentkit/manual.py",
+   "relevant": [
+    "manual-cap",
+    "manual-regen"
+   ]
+  },
+  {
+   "q": "introduce a new error code for plans in agentkit/events.py",
+   "relevant": [
+    "errors-registry"
+   ]
+  },
+  {
+   "q": "added a new module and test_release fails in agentkit/release.py",
+   "relevant": [
+    "release-modules"
+   ]
+  },
+  {
+   "q": "stored script works in verify but fails in production with 403",
+   "relevant": [
+    "script-env"
+   ]
+  },
+  {
+   "q": "ports already in use when re-running script fixtures",
+   "relevant": [
+    "fixture-leak"
+   ]
+  },
+  {
+   "q": "task create fails with sandbox unavailable on CI",
+   "relevant": [
+    "bwrap-missing"
+   ]
+  },
+  {
+   "q": "plan run merge fails with committer identity unknown in agentkit/plans.py",
+   "relevant": [
+    "git-identity"
+   ]
+  },
+  {
+   "q": "my --json option on a subcommand is ignored in agentkit/cli.py",
+   "relevant": [
+    "global-json-flag"
+   ]
+  },
+  {
+   "q": "pack with enabled false must not change the old prompt in agentkit/pack.py",
+   "relevant": [
+    "pack-disabled-identical"
+   ]
+  },
+  {
+   "q": "resume of an external worker loses the end of the diff",
+   "relevant": [
+    "resume-diff-filter"
+   ]
+  },
+  {
+   "q": "Chinese memory entries overflow the budget",
+   "relevant": [
+    "cjk-tokens"
+   ]
+  },
+  {
+   "q": "an API key ended up in a memory entry",
+   "relevant": [
+    "secret-masking"
+   ]
+  },
+  {
+   "q": "bootstrap memory for a new repository from git history",
+   "relevant": [
+    "coldstart-proposal"
+   ]
+  },
+  {
+   "q": "two similar memories were merged automatically by mistake in agentkit/memory.py",
+   "relevant": [
+    "merge-gate"
+   ]
+  },
+  {
+   "q": "which memories actually helped tasks pass",
+   "relevant": [
+    "used-helped"
+   ]
+  },
+  {
+   "q": "worker stops after max rounds",
+   "relevant": [
+    "round-limit-removed"
+   ]
+  },
+  {
+   "q": "give a worker access to the blender MCP server",
+   "relevant": [
+    "mcp-grants"
+   ]
+  },
+  {
+   "q": "worker explores for 90 rounds without editing anything",
+   "relevant": [
+    "survey-stall"
+   ]
+  },
+  {
+   "q": "slice 3 failed twice, what happens next in agentkit/plans.py",
+   "relevant": [
+    "slice-gate"
+   ]
+  },
+  {
+   "q": "JS project checks fail in verify because node_modules is missing",
+   "relevant": [
+    "worktree-links"
+   ]
+  }
+ ]
+}

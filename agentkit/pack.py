@@ -33,8 +33,10 @@ from .core import Ctx, atomic_write, dumps
 from .tokens import estimate
 
 VERSION = 1
-ZONES = ("project", "skills", "docs", "decisions", "memory", "resume")
-DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "memory": 800, "resume": 1500}
+ZONES = ("project", "skills", "docs", "decisions", "procedures", "memory", "resume")
+DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "procedures": 400, "memory": 800,
+                  "resume": 1500}
+REMINDER_TOKENS = 200
 EXTERNAL = ("codex", "opencode", "qoder", "cursor", "claude_code")
 _MUST_HEAD = re.compile(r"(must|rules?|hard rules|constraints?|never|always|必须|约束|规则|硬规则|禁止)", re.I)
 _PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
@@ -52,8 +54,10 @@ def settings(cfg: dict) -> dict:
         if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
             budget[z] = v
     enabled = raw.get("enabled", True)
+    rr = raw.get("reminder_rounds")
     return {"enabled": enabled is not False, "budget": budget,
-            "skill_sections": raw.get("skill_sections", True) is not False}
+            "skill_sections": raw.get("skill_sections", True) is not False,
+            "reminder_rounds": rr if isinstance(rr, list) and all(isinstance(x, int) for x in rr) else None}
 
 
 def enabled(cfg: dict) -> bool:
@@ -122,6 +126,7 @@ class Packed:
     brief: str
     resume: Optional[str]
     manifest: dict
+    reminder: str = ""          # decisions + procedures L0 list for mid-task reminders (builtin worker)
 
 
 def _norm_hash(text: str) -> str:
@@ -327,7 +332,12 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
                               max_chars=max(6000, budget * 4))
         head = ""
         manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
-    text = head + body
+    from .resumepack import render
+
+    rp = render(t.get("resume_state"))
+    if rp:
+        manifest["resume"]["resume_pack"] = True
+    text = (rp + "\n\n" if rp else "") + head + body
     if estimate(text) > budget:
         note = f"\n(truncated by the resume budget; full diff: git diff {t['base']})"
         cut = len(text)
@@ -427,7 +437,28 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", m["id"],
                               alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
         used_ids.add(m["id"])
+    # C-22 5.1 project pages: constraints + rejected bind (decisions zone, must); the other two rank in memory
+    for page in memory.load_pages(ctx):
+        text = f"## page: {page['id']}\n{_clean(page.get('body', ''))}"
+        if page["id"] in ("constraints", "rejected"):
+            dec_items.append(Item("decisions", f"page:{page['id']}", text, 3.0, True, "L2", page["id"]))
+        else:
+            mem_items.append(Item("memory", f"page:{page['id']}", text, 4.0, False, "L2", page["id"],
+                                  alt=[("L0", f"- page {page['id']}: agentkit memory show page:{page['id']}")]))
+    # C-22 5.2 procedures whose applies_to matches this task type
+    ttype = str(t.get("type") or "")
+    proc_items = []
+    for m in mems:
+        if m.get("kind") != "procedure" or m["id"] in used_ids:
+            continue
+        applies = [str(x) for x in (m.get("applies_to") or [])]
+        if applies and ttype not in applies and "*" not in applies:
+            continue
+        proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
+                               False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
+        used_ids.add(m["id"])
     zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest)
+    zones["procedures"] = _fill(dedup(proc_items), budget["procedures"], manifest)
     zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
     rest = [m for m in mems if m["id"] not in used_ids]
     if rest:
@@ -446,9 +477,9 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # render: stable zones first (cache-friendly), volatile last; goal/checks live in the backend frame
     titles = {"project": "PROJECT RULES", "skills": "MOUNTED SKILLS (binding for this task)",
               "docs": "MOUNTED DOCS", "decisions": "DECISIONS (binding; rejected options stay rejected)",
-              "memory": "PROJECT MEMORY"}
+              "procedures": "PROCEDURES (proven steps for this kind of task)", "memory": "PROJECT MEMORY"}
     parts = []
-    for z in ("project", "skills", "docs", "decisions", "memory"):
+    for z in ("project", "skills", "docs", "decisions", "procedures", "memory"):
         its = zones.get(z) or []
         if not its:
             continue
@@ -474,7 +505,24 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     manifest["tokens"]["total"] = estimate(brief_txt) + estimate(resume_txt)
     legacy_brief, _ = legacy(root, cfg, {**t, "resumes": 0}, backend, wt, d)
     manifest["tokens"]["legacy_brief"] = estimate(legacy_brief)
-    return Packed(brief_txt, resume_txt, manifest)
+    reminder = _reminder(zones)
+    if reminder:
+        manifest["reminder_tokens"] = estimate(reminder)
+    return Packed(brief_txt, resume_txt, manifest, reminder)
+
+
+def _reminder(zones: dict) -> str:
+    """L0 lines of the binding zones, <= REMINDER_TOKENS (C-22 5.3)."""
+    lines = []
+    for z in ("decisions", "procedures"):
+        for it in zones.get(z) or []:
+            first = it.text.splitlines()[0].lstrip("#- ").strip()
+            body = " ".join(it.text.splitlines()[1:2]).strip()
+            line = f"- {first}" + (f": {body[:140]}" if body else "")
+            if estimate("\n".join(lines + [line])) > REMINDER_TOKENS:
+                return "\n".join(lines)
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def write_manifest(d: Path, manifest: dict) -> Path:
@@ -490,6 +538,22 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
     from .core import AKError, Result
     from .tasks import load as task_load, tpath
 
+    if getattr(a, "query", None):
+        from . import evidence
+
+        ev = evidence.build(ctx, a.query, max(200, int(a.tokens or 2000)))
+        data = {"query": a.query[:200], "tokens": ev["tokens"], "indexed": ev["indexed"], "passages": ev["passages"]}
+        if a.out:
+            out = ctx.resolve(a.out)
+            atomic_write(out, ev["text"].encode("utf-8"))
+            data["out"] = ctx.rel(out)
+            data["next"] = f"agentkit task create GOAL --doc {ctx.rel(out)} --check CMD"
+        else:
+            data["text"] = ev["text"]
+        return Result(data)
+    if not getattr(a, "task", None):
+        raise AKError("pack needs --task ID or --query TEXT", "", "agentkit pack --query 'fix retry in fetch()'",
+                      code="AK-USAGE")
     try:
         t = task_load(ctx.root, a.task)
     except AKError as e:

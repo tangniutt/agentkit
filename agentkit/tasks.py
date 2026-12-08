@@ -1051,6 +1051,39 @@ def _record_memory_dispatches(ctx: Ctx, ids) -> list:
     return picked
 
 
+_STEPS_RE = re.compile(r"(^\s*(\d+[.)]|[-*•])\s+\S)|\b(steps?|plan)\s*:|步骤", re.I | re.M)
+_BOUNDS_RE = re.compile(r"\b(boundar(y|ies)|only (touch|change|edit)|do not (touch|change|edit)|don't (touch|change)|"
+                        r"out of scope|allowed paths?)\b|边界|不要改|只改|禁止", re.I)
+LINT_GOAL_TOKENS = 1500
+
+
+def dispatch_lint(cfg: dict, a, goal_text: str) -> list:
+    """Smoothness WP5: invariants of a good brief, as named warnings (judgment stays in the skills).
+
+    Each rule is one that proved itself in real dispatches: wide briefs stalled td12e84 and td90ee2
+    in survey tours until a narrow, files-first steer; budgets and checks are contract requirements."""
+    from .tokens import estimate
+
+    if str((cfg.get("tasks") or {}).get("lint", "warn")) == "off":
+        return []
+    goal = str(getattr(a, "goal", "") or "")
+    out = []
+    if not getattr(a, "check", None):
+        out.append("LINT-CHECK: no --check; the verifier has nothing to run")
+    if not any(getattr(a, k, None) for k in ("budget_tokens", "budget_usd", "budget_minutes")):
+        out.append("LINT-BUDGET: no explicit --budget-tokens/--budget-usd/--budget-minutes (the default applies)")
+    if not getattr(a, "allow", None) and not _BOUNDS_RE.search(goal):
+        out.append("LINT-BOUNDARIES: no --allow paths and no boundaries in the goal")
+    if len(goal) >= 200 and not _STEPS_RE.search(goal):
+        out.append("LINT-STEPS: a long goal with no steps; list the steps (1. 2. 3.) so the worker edits instead of surveying")
+    limit = int((cfg.get("tasks") or {}).get("lint_goal_tokens", LINT_GOAL_TOKENS))
+    n = estimate(goal_text)
+    if n > limit:
+        out.append(f"LINT-WIDE: the brief is {n} tokens (> {limit}); slice it (agentkit plan) or point at evidence "
+                   "instead of pasting it")
+    return out
+
+
 def create(ctx: Ctx, a) -> dict:
     from . import images as I, models as M
 
@@ -1186,6 +1219,11 @@ def create(ctx: Ctx, a) -> dict:
         warnings.append("image attachments will be sent to the selected model and may contain sensitive information")
     if same_reviewer:
         warnings.append(f"reviewer '{reviewer}' is the same as the worker; self-review is a known false-pass risk (declare a distinct --reviewer)")
+    lint = dispatch_lint(cfg, a, goal_text)
+    if lint and str((cfg.get("tasks") or {}).get("lint", "warn")) == "refuse":
+        raise AKError("dispatch lint refused the brief", "; ".join(lint),
+                      "add the missing parts, or set [tasks] lint = \"warn\"", data={"lint": lint, "task_created": False},
+                      code="AK-LINT")
     memory_pack = _select_memory_pack(ctx, a)
     if backend == "builtin":
         _require_builtin_sandbox(cfg, creating=True)
@@ -1276,6 +1314,8 @@ def create(ctx: Ctx, a) -> dict:
         out["warnings"] = warnings
     if not a.check:
         out.setdefault("warnings", []).append("no --check given: the verdict can only be 'invalid'; pass --check '<test cmd>'")
+    if lint and str((cfg.get("tasks") or {}).get("lint", "warn")) != "off":
+        out["lint"] = lint
     return out
 
 
@@ -1489,6 +1529,9 @@ def run_task(root: Path, tid: str) -> None:
     except OSError:
         pass
     brief_txt, resume_txt = packed.brief, packed.resume
+    if backend == "builtin" and packed.reminder:   # C-22 5.3 (external backends cannot take mid-task messages)
+        worker.reminder = packed.reminder
+        worker.reminder_rounds = _pack.settings(cfg).get("reminder_rounds")
     if t.get("resumes"):
         events.emit("resumed", step=worker.rounds, resume=t["resumes"])
     code = None
@@ -1556,7 +1599,15 @@ def run_task(root: Path, tid: str) -> None:
     elif status == "stopped" and stopped:
         reason = f"stopped: {stopped}" + (f" ({reason})" if reason and not reason.startswith("stopped") else "")
     st = worker.stats()
+    try:  # Smoothness WP4: state summary at the segment boundary, read by the next session's resume pack
+        from . import resumepack
+
+        resume_state = resumepack.compute({**t, "reason": reason}, wt,
+                                          d / "transcript.jsonl" if backend == "builtin" else None, st["rounds"])
+    except Exception:
+        resume_state = None
     fields = dict(status="verifying", worker_status=status, reason=reason, stopped=stopped, claim=claim,
+                  resume_state=resume_state,
                   rounds=st["rounds"], tokens=st["tokens_in"] + st["tokens_out"], tokens_in=st["tokens_in"],
                   tokens_out=st["tokens_out"], usd=st["usd"], compactions=st["compactions"], repairs=st["repairs"],
                   compression=st.get("compression"),
@@ -1938,6 +1989,28 @@ def _attribute_memory(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
         pass
 
 
+PAGE_REFRESH_EVERY = 10
+
+
+def _maybe_queue_page_refresh(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
+    """C-22 5.1: every 10 verified passes, queue a 'refresh the project pages' note for the curator (no model call)."""
+    if not (t.get("status") == "done" and (rep.get("verdict") or t.get("verdict")) == "pass"):
+        return
+    try:
+        p = ctx.state("state") / "verified-passes.json"
+        try:
+            n = int(json.loads(p.read_text()).get("count", 0)) + 1
+        except (FileNotFoundError, ValueError):
+            n = 1
+        atomic_write(p, json.dumps({"count": n}).encode("utf-8"))
+        if n % PAGE_REFRESH_EVERY == 0:
+            q = ctx.state("curator", "queue") / "refresh-pages.json"
+            atomic_write(q, json.dumps({"reason": f"{n} verified passes since tracking began",
+                                        "task": t["id"], "next": "agentkit memory curate --pages"}).encode("utf-8"))
+    except (OSError, AKError):
+        pass
+
+
 def learn(root: Path, t: dict) -> None:
     if t.get("learned"):
         return
@@ -1950,6 +2023,7 @@ def learn(root: Path, t: dict) -> None:
         update(root, t["id"], learned=True)
         return  # never learn from a run that looks like cheating
     _attribute_memory(root, ctx, t, rep)
+    _maybe_queue_page_refresh(root, ctx, t, rep)
     stats_p = ctx.state("state") / "model-stats.json"
     try:
         stats = json.loads(stats_p.read_text())

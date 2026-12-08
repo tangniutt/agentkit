@@ -86,6 +86,34 @@ def load_all(ctx: Ctx) -> list:
     return [_parse(p) for p in sorted(_dir(ctx).glob("*.md"))]
 
 
+PAGES = ("architecture", "constraints", "rejected", "verification")
+PAGE_TOKENS = 400
+
+
+def _pages_dir(ctx: Ctx) -> Path:
+    return _dir(ctx) / "pages"
+
+
+def load_pages(ctx: Ctx) -> list:
+    d = _pages_dir(ctx)
+    if not d.is_dir():
+        return []
+    return [_parse(d / f"{p}.md") for p in PAGES if (d / f"{p}.md").is_file()]
+
+
+def write_page(ctx: Ctx, pid: str, body: str, sources: list) -> dict:
+    if pid not in PAGES:
+        raise AKError(f"unknown page '{pid}'", f"pages are {', '.join(PAGES)}", None, code="AK-MEMORY")
+    clean, _found = _mask(ctx, f"page:{pid}", body=body)
+    d = _pages_dir(ctx)
+    d.mkdir(parents=True, exist_ok=True)
+    meta = {"id": pid, "kind": "page", "sources": sources, "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    text = "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in meta.items()) + "---\n" + \
+        clean["body"].rstrip() + "\n"
+    atomic_write(d / f"{pid}.md", text.encode("utf-8"))
+    return {**meta, "body": clean["body"]}
+
+
 def note_dispatch(ctx: Ctx, mid: str) -> int:
     """Count one dispatch that carried this entry, keeping its 'updated' stamp (content unchanged)."""
     m = get(ctx, mid)
@@ -437,6 +465,9 @@ def _grep_search(mems: list, query: str) -> list:
 
 
 RRF_K = 60
+# arm weights, measured on eval/retrieval_bench: recency at full weight drowned the text and anchor arms
+# (recall@5 0.77 vs 0.96 BM25-only); as a tie-breaker it helps
+RRF_WEIGHTS = {"fts": 1.0, "anchor": 1.0, "recency": 0.1}
 _QPATH = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.\w{1,8}(?![\w/])")
 
 
@@ -469,9 +500,9 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
     cands = list(dict.fromkeys(fts + anchored))
     recent = sorted(cands, key=lambda i: str(by_id[i].get("updated") or ""), reverse=True)
     score: dict = {}
-    for ranking in (fts, anchored, recent):
+    for arm, ranking in (("fts", fts), ("anchor", anchored), ("recency", recent)):
         for r, mid in enumerate(ranking):
-            score[mid] = score.get(mid, 0.0) + 1.0 / (RRF_K + r + 1)
+            score[mid] = score.get(mid, 0.0) + RRF_WEIGHTS[arm] / (RRF_K + r + 1)
     order = sorted(cands, key=lambda i: (-score[i], fts.index(i) if i in fts else 1e9, i))
     return [by_id[i] for i in order[:limit]]
 
@@ -562,6 +593,13 @@ def cmd_memory(ctx: Ctx, a) -> Result:
             raise AKError(f"no memory '{a.id}'", "id not found", ctx.next_cmd("memory", "list"))
         p.unlink()
         return Result({"forgotten": a.id})
+    if sub == "show" and str(a.id).startswith("page:"):
+        pid = a.id.split(":", 1)[1]
+        page = next((p for p in load_pages(ctx) if p["id"] == pid), None)
+        if page is None:
+            raise AKError(f"no page '{pid}'", f"pages: {', '.join(PAGES)}; draft them with memory curate --pages",
+                          ctx.next_cmd("memory", "curate", "--pages"), code="AK-MEMORY")
+        return Result({"id": a.id, "sources": page.get("sources"), "updated": page.get("updated"), "body": page["body"]})
     if sub == "show":
         m = get(ctx, a.id)
         st = stale_anchors(ctx, m)
@@ -634,6 +672,8 @@ def cmd_memory(ctx: Ctx, a) -> Result:
 
         if getattr(a, "apply", None):
             return Result(curator.apply_proposal(ctx, a.apply))
+        if getattr(a, "pages", False):
+            return Result(curator.propose_pages(ctx))
         if getattr(a, "from_git", False):
             from . import coldstart
 

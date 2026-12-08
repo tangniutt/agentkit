@@ -100,8 +100,8 @@ SPEC: dict = {
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
     "task create": {"do": "dispatch; --memory, --mcp",
-                    "out": "id,status,deduped,reused?,budget,mcp_grants?,verdict?,warnings?",
-                    "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE"],
+                    "out": "id,status,deduped,reused?,budget,mcp_grants?,warnings?,lint?",
+                    "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT"],
                     "fx": ["tokens", "net", "exec", "state"],
                     "ex": "agentkit task create x --check true --mcp b"},
     "task status": {"do": "<100 tokens; bare=recent", "out": "id,status,budget,verdict?,tok,s,code?,at?,log?", "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"],
@@ -140,7 +140,15 @@ SPEC: dict = {
     "credential": {"do": "grant metadata; no secrets",
                    "out": "grant,binding,active? | revocation_id", "err": ["AK-CONFIG"],
                    "fx": ["state"], "ex": "agentkit credential show t1"},
-    "pack": {"do": "worker context + manifest", "out": "task,enabled,tokens,brief,resume? | manifest",
+    "plan create": {"do": "new slice plan; --from copies", "out": "id,status,slices", "err": ["AK-PLAN"], "fx": ["state"],
+                    "ex": "agentkit plan create fix"},
+    "plan add": {"do": "append a slice", "out": "plan,slice,kind,checks", "err": ["AK-PLAN", "AK-VERIFY-NOCHECK"],
+                 "fx": ["state"], "ex": "agentkit plan add p1a2b3c --goal x --check true"},
+    "plan show": {"do": "list | slices | slice prompt", "out": "id,status,slices,measure?", "err": ["AK-PLAN"],
+                  "fx": ["ro"], "ex": "agentkit plan show"},
+    "plan run": {"do": "gated slices; retry 2x, halt", "out": "plan,status,actions", "err": ["AK-PLAN"],
+                 "fx": ["tokens", "exec", "state", "repo"], "ex": "agentkit plan run p1a2b3c --once"},
+    "pack": {"do": "task context | code evidence", "out": "task,enabled,tokens,brief,resume? | manifest",
              "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
     "script list": {"do": "stored scripts", "out": "total,scripts", "err": [], "fx": ["ro"], "ex": "agentkit script list"},
     "script show": {"do": "metadata + track record", "out": "name,status,verified_at,runs,failures,fixtures",
@@ -251,7 +259,7 @@ COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{fi
                "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: "
                "repeats -> same_as_turn, old turns -> one-line summaries. Tune [compress] in .agentkit/config.toml.")
 
-NOTATION = "args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
+NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
 
 
@@ -364,12 +372,13 @@ def detail(path: str, entry) -> dict:
 def compact_detail(path: str, entry) -> dict:
     d = detail(path, entry)
     d["do"] = short(d["do"], 48)
-    d["out"] = short(d["out"], 64)
+    d["out"] = short(d["out"], 52)
     d["args"] = " ".join(compact_arg(x) for x in d["args"])  # one string: ~180 tokens cheaper than a list
     d["fx"] = ",".join(d["fx"])
     if not d["args"]:
         del d["args"]
-    d["err"] = [c for c in d["err"] if c not in COMMON_ERR]  # listed once in common_err
+    # listed once in common_err; the shared AK- prefix is implied (see notation)
+    d["err"] = ",".join(c[3:] if c.startswith("AK-") else c for c in d["err"] if c not in COMMON_ERR)
     if not d["err"]:
         del d["err"]
     return d

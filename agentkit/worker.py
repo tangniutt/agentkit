@@ -118,6 +118,15 @@ PROJECT MEMORY (brief):
 """
 
 
+def reminder_due(round_no: int, schedule=None) -> bool:
+    """[pack] reminder_rounds (default [6, 11]), then every 5 rounds after the last one."""
+    sched = [int(x) for x in (schedule or [6, 11]) if isinstance(x, int) and x > 0] or [6, 11]
+    if round_no in sched:
+        return True
+    last = max(sched)
+    return round_no > last and (round_no - last) % 5 == 0
+
+
 class StopWorker(BaseException):
     """Raised in the worker thread to stop at once (budget, cancel). BaseException so tool code can't swallow it."""
 
@@ -580,6 +589,12 @@ class Worker:
             self.maybe_compact()
             if self.budget_tokens and self.tokens_in + self.tokens_out + self.est_tokens() > self.budget_tokens:
                 return Outcome("stopped", "token budget would be exceeded by the next call", stopped="budget")
+            reminder = getattr(self, "reminder", None)
+            if reminder and reminder_due(self.rounds + 1, getattr(self, "reminder_rounds", None)):
+                # C-22 5.3: append-only (the cached prefix never changes)
+                self._add({"role": "user", "content": "Reminder - binding decisions and procedures for this task:\n"
+                                                      + reminder})
+                self._ev("reminder", "worker", what=f"round {self.rounds + 1}")
             self.rounds += 1
             self.turn_id = f"{self.session_id}:turn:{self.rounds}"
             self.item_id = ""

@@ -155,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--task", help="task id whose report and outcome entry inform the proposal")
     mc.add_argument("--model", help="curator model (default: [memory] curator_model, else the worker default)")
     mc.add_argument("--apply", metavar="FILE", help="apply a proposal file written by a previous curate run")
+    mc.add_argument("--pages", action="store_true", help="draft the 4 project pages from memory (proposal, no model)")
     mc.add_argument("--from-git", action="store_true", help="cold start: propose entries mined from git history (no model)")
     mc.add_argument("--limit", type=int, default=500, help="commits to read with --from-git")
 
@@ -394,8 +395,36 @@ def build_parser() -> argparse.ArgumentParser:
     mn.add_argument("--all", action="store_true", help="every command in full (≈4k tokens; may need --budget)")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
 
-    pk = sub.add_parser("pack", help="show the worker context a task gets (memory, mounts, resume) and its manifest")
-    pk.add_argument("--task", required=True, help="task id")
+    pl = sub.add_parser("plan", help="slice plans: create|add|show|run (gated sequential dispatch)")
+    pls = pl.add_subparsers(dest="plan_cmd", parser_class=_Parser)
+    plc = pls.add_parser("create", help="new plan (or a copy of a proven one with --from)")
+    plc.add_argument("title")
+    plc.add_argument("--context", help="the whole job in <= 2 lines")
+    plc.add_argument("--from", dest="from_", help="copy the slices of this plan as a template")
+    pla = pls.add_parser("add", help="append a slice")
+    pla.add_argument("id")
+    pla.add_argument("--goal", required=True)
+    pla.add_argument("--kind", choices=["survey", "build", "integration"], default="build")
+    pla.add_argument("--evidence", action="append", help="file:line pointer or a short passage")
+    pla.add_argument("--allow", action="append", help="path this slice may change")
+    pla.add_argument("--check", action="append", help="acceptance command for this slice")
+    pla.add_argument("--clause", action="append", help="binding contract clause, quoted short")
+    plsh = pls.add_parser("show", help="bare: list plans; ID: slices; --slice N: assembled prompt + tokens")
+    plsh.add_argument("id", nargs="?")
+    plsh.add_argument("--slice", type=int)
+    plr = pls.add_parser("run", help="dispatch/accept/retry slices in order until done or halted")
+    plr.add_argument("id")
+    plr.add_argument("--once", action="store_true", help="advance by one transition and return")
+    plr.add_argument("--timeout", type=float, default=3600)
+    plr.add_argument("--model")
+    plr.add_argument("--backend")
+    plr.add_argument("--budget-tokens", type=int)
+    plr.add_argument("--budget-minutes", type=float)
+    pk = sub.add_parser("pack", help="--task ID: the worker context a task gets; --query TEXT: a code evidence pack")
+    pk.add_argument("--task", help="task id")
+    pk.add_argument("--query", help="task text for a code evidence pack (file:line passages)")
+    pk.add_argument("--tokens", type=int, default=2000, help="evidence pack budget")
+    pk.add_argument("--out", help="write the evidence pack here (mount it with task create --doc FILE)")
     pk.add_argument("--raw", action="store_true", help="the uncondensed 0.2.9 assembly instead")
     pk.add_argument("--manifest", action="store_true", help="print the pack.json manifest")
     sc = sub.add_parser("script", help="sedimented scripts: list|show|verify|store|edit|run|suspend|resume")
@@ -448,6 +477,7 @@ def _handlers():
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
         "script": _script,
         "pack": _pack_cmd,
+        "plan": _plan_cmd,
     }
 
 
@@ -459,6 +489,12 @@ def _manual(ctx, a):
 
 def _mcp(ctx, a):
     return Result({"server": "mcp", "hint": "use agentkit mcp as a subprocess"})
+
+
+def _plan_cmd(ctx, a):
+    from . import plans
+
+    return plans.cmd_plan(ctx, a)
 
 
 def _pack_cmd(ctx, a):
