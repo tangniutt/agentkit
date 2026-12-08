@@ -1009,6 +1009,11 @@ def _mount_reading(ctx: Ctx, a, packed_mounts: bool = False) -> tuple[str, list,
     return "\n".join(parts) + f"\n\nGOAL:\n{a.goal}", skills_meta, docs_meta
 
 
+def _goal_summary(a) -> str:
+    """The optional C-23 English summary, whitespace-normalized at the ends and never rewritten."""
+    return str(getattr(a, "goal_summary_en", "") or "").strip()
+
+
 def _select_memory_pack(ctx: Ctx, a) -> list:
     """Resolve --memory/--memory-category (or auto-select by goal) into entry ids.
 
@@ -1106,6 +1111,9 @@ def create(ctx: Ctx, a) -> dict:
 
     packed_mounts = _pack.enabled(cfg)
     goal_text, skills_meta, docs_meta = _mount_reading(ctx, a, packed_mounts)
+    # C-23 rule 3/5(a): keep the user's wording verbatim and attach an English summary beside it.
+    goal_original = goal_text
+    goal_summary_en = _goal_summary(a)
     root = ctx.root
     mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []))
     if not ctx.is_git or not shutil.which("git"):
@@ -1204,9 +1212,9 @@ def create(ctx: Ctx, a) -> dict:
         raise AKError(f"reviewer '{reviewer}' is the same as the worker",
                       "[tasks] require_distinct_reviewer is on: the reviewer must differ from the worker (self-review is a known false-pass risk)",
                       "agentkit task create --help", code="AK-CONFIG")
-    hash_goal = goal_text
+    hash_goal = goal_text + ("\n" + goal_summary_en if goal_summary_en else "")
     if packed_mounts and (skills_meta or docs_meta):  # mounts are not in the goal text: keep them in the dedup hash
-        hash_goal = goal_text + "\n" + json.dumps([skills_meta, docs_meta], sort_keys=True)
+        hash_goal += "\n" + json.dumps([skills_meta, docs_meta], sort_keys=True)
     h = content_hash(hash_goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs)
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
@@ -1263,7 +1271,8 @@ def create(ctx: Ctx, a) -> dict:
             for k, v in sub.items():
                 set_table(wt, k, v)
         t = {
-            "id": tid, "goal": goal_text, "checks": a.check or [], "allow": a.allow or [], "model": model_name,
+            "id": tid, "goal": goal_text, "goal_original": goal_original, "goal_summary_en": goal_summary_en,
+            "checks": a.check or [], "allow": a.allow or [], "model": model_name,
             "tier": tier, "backend": backend, "budget": budget, "hash": h, "base": base, "branch": branch,
             "acceptance": acceptance, "acceptance_sha256": acceptance_sha256, "attachments": attachments,
             "worktree": str(wt.relative_to(root)), "status": "queued", "created": time.time(),
@@ -1312,8 +1321,12 @@ def create(ctx: Ctx, a) -> dict:
         out["model"] = spec.name
     if warnings:
         out["warnings"] = warnings
+    out["language"] = {"summary": bool(goal_summary_en), "summary_missing": not bool(goal_summary_en)}
     if not a.check:
         out.setdefault("warnings", []).append("no --check given: the verdict can only be 'invalid'; pass --check '<test cmd>'")
+    if not goal_summary_en:
+        out.setdefault("warnings", []).append(
+            "no --goal-summary-en: the worker gets the goal text only (C-23 rule 3 prefers a summary)")
     if lint and str((cfg.get("tasks") or {}).get("lint", "warn")) != "off":
         out["lint"] = lint
     return out
@@ -2051,7 +2064,10 @@ def learn(root: Path, t: dict) -> None:
         known.append(f"- {time.strftime('%Y-%m-%d')} {t.get('type')} via {t['model']}: {why[:140]}")
         memory.add(ctx, "Recent task failure reasons", "\n".join(known[-8:]), "lessons", pinned=False,
                    mid="task-failures", source="auto")
-    goal_line = " ".join(str(t.get("goal") or "").splitlines()[0].split())[:60] if t.get("goal") else ""
+    # C-23 rule 4: this auto-written record is English; prefer the English summary (the original is untouched
+    # in the task record itself), and fall back to the user's first line when no summary exists.
+    goal_src = str(t.get("goal_summary_en") or t.get("goal_original") or t.get("goal") or "")
+    goal_line = " ".join(goal_src.splitlines()[0].split())[:60] if goal_src else ""
     body = [f"task: {t.get('type', 'other')} via {t.get('backend', 'builtin')}/{t['model']}",
             f"verdict: {t.get('verdict') or t.get('status')}",
             f"rounds: {t.get('rounds', 0)} tokens: {t.get('tokens', 0)}"]
@@ -2072,6 +2088,8 @@ def learn(root: Path, t: dict) -> None:
 
 def compact_status(root: Path, t: dict) -> dict:
     s = {"id": t["id"], "status": t["status"]}
+    if "goal_original" in t:  # C-23: report whether an English summary exists, never its text
+        s["summary"] = "ok" if t.get("goal_summary_en") else "missing"
     if t.get("budget"):
         s["budget"] = t["budget"]
     if t["status"] == "queued":
@@ -2305,7 +2323,7 @@ def _land_task_changes(root: Path, t: dict) -> Optional[str]:
         # match' when the worker already staged the deletion (git rm); staging
         # the deletion via rm --cached covers both staged and unstaged cases.
         _git(wt, "rm", "-q", "--cached", "--ignore-unmatch", "--", *missing)
-    goal = " ".join(str(t.get("goal") or "").split())[:72].rstrip(": ")
+    goal = " ".join(str(t.get("goal_original") or t.get("goal") or "").split())[:72].rstrip(": ")
     _git(wt, "-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost",
          "commit", "-q", "-m", f"agentkit task {t['id']}: {goal}" if goal else f"agentkit task {t['id']}")
     return _git(wt, "rev-parse", "HEAD", check=False).strip() or None
@@ -2470,7 +2488,7 @@ def supervise_one(root: Path, task: dict, now, *, kill=None, resume_fn=None) -> 
     elapsed = max(0.0, now - started)
     per_round = elapsed / rounds if rounds > 0 and elapsed > 0 else DEFAULT_PER_ROUND_COST
     backend = task.get("backend", "builtin")
-    task_size = max(1, len(str(task.get("goal") or "")))
+    task_size = max(1, len(str(task.get("goal_original") or task.get("goal") or "")) + len(str(task.get("goal_summary_en") or "")))
     # No round cap any more: the stall baseline is the estimated rounds needed, not a segment cap.
     baseline = S.expected_seconds(task_size, task_size, per_round)
     try:

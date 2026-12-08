@@ -196,8 +196,10 @@ def build_parser() -> argparse.ArgumentParser:
     tc = ts.add_parser("create")
     tc.add_argument("goal", nargs="?", help="goal text")
     tc.add_argument("--goal", dest="goal_opt", help="= goal")
+    tc.add_argument("--goal-summary-en", dest="goal_summary_en", metavar="TEXT",
+                    help="English summary; goal stays verbatim")
     tc.add_argument("--check", action="append", default=[], help="acceptance command")
-    tc.add_argument("--allow-baseline-pass", action="store_true", help="allow checks passing at base")
+    tc.add_argument("--allow-baseline-pass", action="store_true", help="allow pass at base")
     tc.add_argument("--allow", action="append", default=[], help="glob/dir it may change")
     tc.add_argument("--attach", action="append", default=[], help="image")
     tc.add_argument("--skill", action="append", default=[], help="bundled skill")

@@ -27,7 +27,9 @@ from typing import Callable, Optional
 
 from .core import AKError, dumps
 from .models import ChatClient, ModelError, ModelSpec, reasoning_text, usage_of
+from .pack import goal_text
 from .redact import redact, redact_text
+from .tokens import estimate
 
 KEEP_TURNS = 4
 
@@ -104,6 +106,9 @@ Rules:
 - Once an edit is determined, write it. Never end a round having only read when an edit is already determined,
   and make the first edit within the first 3 rounds after you know what to change.
 - Commands run from the worktree root: use relative paths; never cd to an absolute path.
+- Language: the user works in their own language; your notes and the final summary are English, and any
+  record you write (memory, decisions, plans) is English. Never translate the user's text, code, error
+  messages, file paths or quoted names.
 {style}
 GOAL:
 {goal}
@@ -326,8 +331,6 @@ class Worker:
         self._log(msg)
 
     def est_tokens(self) -> int:
-        from .tokens import estimate
-
         return estimate(dumps(self.messages)) + estimate(dumps(self.tools)) + self.image_tokens_estimate
 
     def _request_messages(self) -> list:
@@ -542,7 +545,7 @@ class Worker:
     # ---------------------------------------------------------- loop
     def run(self, brief: str, resume: Optional[str] = None) -> Outcome:
         t = self.task
-        sysmsg = SYSTEM.format(goal=t["goal"], checks="\n".join(f"- {c}" for c in t.get("checks") or []) or "- (none given)",
+        sysmsg = SYSTEM.format(goal=goal_text(t), checks="\n".join(f"- {c}" for c in t.get("checks") or []) or "- (none given)",
                                allow=", ".join(t.get("allow") or []) or "(any)", brief=brief or "(none)",
                                style=STYLE_TERSE if self._style_at_start() else "")
         if resume:
@@ -558,7 +561,7 @@ class Worker:
                 reason = f"{e.what}: {e.why}" if e.why else e.what
                 return Outcome("failed", reason, code=e.code)
         self._add({"role": "system", "content": sysmsg})
-        task_text = f"Task {t['id']}: {t['goal']}\nStart with the memory brief above, then explore with repo_map/search/read."
+        task_text = f"Task {t['id']}: {goal_text(t)}\nStart with the memory brief above, then explore with repo_map/search/read."
         if self.attachments:
             task_text += "\nAttachments: " + ", ".join(str(item.get("name") or "image") for item in self.attachments)
         if resume:
@@ -864,7 +867,7 @@ def resume_context(transcript: Optional[Path], wt: Path, base: str, task: dict, 
         stat, diff = "", ""
     head = (f"Resuming task {task['id']} (resume #{segments + 1}) after: "
             f"{task.get('resumed_from') or task.get('reason') or task.get('status')}.\n"
-            f"GOAL: {task['goal']}\nThe worktree still holds your earlier changes. Do not redo work that is already in the diff;"
+            f"GOAL: {goal_text(task)}\nThe worktree still holds your earlier changes. Do not redo work that is already in the diff;"
             f" continue from here, run the checks, then call finish.\n")
     body = "ACTIONS SO FAR (compacted):\n" + ("\n".join(lines) or "- none") + "\n"
     if last_plan:

@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .config import language_directive
 from .core import Ctx, atomic_write, dumps
 from .tokens import estimate
 
@@ -225,7 +226,8 @@ def _mount_text(root: Path, mount: dict) -> tuple:
 
 def touched_paths(t: dict, diff: str = "") -> set:
     found = set(p.rstrip("/*") for p in (t.get("allow") or []))
-    found |= set(_PATH_RE.findall(str(t.get("goal") or "")))
+    found |= set(_PATH_RE.findall(str(t.get("goal_original") or t.get("goal") or "")))
+    found |= set(_PATH_RE.findall(str(t.get("goal_summary_en") or "")))
     found |= set(re.findall(r"^\+\+\+ b/(\S+)", diff or "", re.M))
     return {p for p in found if p}
 
@@ -275,6 +277,44 @@ def _entry_l0(m: dict) -> str:
 def _weak_observation(m: dict) -> bool:
     """C-22 4.2: an induced conclusion with fewer than 3 supporting tasks is listed, never injected."""
     return m.get("kind") == "observation" and len(m.get("evidence") or []) < 3
+
+
+# ---------------------------------------------------------------- goal zone (C-23)
+
+
+def _goal_parts(t: dict) -> tuple:
+    original = str(t.get("goal_original") if t.get("goal_original") is not None else (t.get("goal") or ""))
+    summary = str(t.get("goal_summary_en") or "").strip()
+    live = str(t.get("goal") or "")
+    # Steer/answer text is appended to the live goal after creation; it is user text and must reach the
+    # worker verbatim too (rule 5(a)). At creation goal == goal_original, so this is normally empty.
+    extra = live[len(original):].strip("\n") if live.startswith(original) else ""
+    return original, summary, extra
+
+
+def goal_text(t: dict) -> str:
+    """The goal as handed to the worker: the user's original verbatim, then the English summary.
+
+    Rule 3: the original is never rewritten, trimmed or replaced. A missing summary leaves the
+    original alone (``pack.json`` records ``summary_missing``); it never falls back to the summary.
+    """
+    original, summary, extra = _goal_parts(t)
+    parts = [original]
+    if summary:
+        parts.append("GOAL (English summary):\n" + summary)
+    if extra:
+        parts.append(extra)
+    return "\n\n".join(parts)
+
+
+def goal_meta(t: dict) -> dict:
+    """``pack.json``/frames: which goal parts exist and whether the summary is missing."""
+    original, summary, extra = _goal_parts(t)
+    sha = lambda s: hashlib.sha256(s.encode("utf-8", "surrogateescape")).hexdigest()[:16]  # noqa: E731
+    return {"goal_original_sha256": sha(original),
+            "goal_summary_en_sha256": sha(summary) if summary else None,
+            "summary_missing": not bool(summary),
+            **({"goal_extra_sha256": sha(extra)} if extra else {})}
 
 
 # ---------------------------------------------------------------- budget fill
@@ -359,7 +399,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
 
     st = settings(cfg)
     on = st["enabled"] if force is None else bool(force)
+    from .config import language_settings
+
     manifest: dict = {"version": VERSION, "backend": backend, "enabled": on, "budget": st["budget"],
+                      "language": {**language_settings(cfg), **goal_meta(t)},
                       "tokens": {"total": 0, "by_zone": {}}, "kept": [], "dropped": [], "fallback": None}
     if not on:
         brief_txt, resume_txt = legacy(root, cfg, t, backend, wt, d)
@@ -369,7 +412,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
 
     budget = st["budget"]
     ctx = Ctx(root=root, cwd=root)
-    goal = str(t.get("goal") or "")
+    goal = str(t.get("goal_original") or t.get("goal") or "") + "\n" + str(t.get("goal_summary_en") or "")
     resume_txt, diff = _resume_text(t, backend, wt, d, budget["resume"], manifest)
     touched = touched_paths(t, diff)
     seen_hash: set = set()
@@ -388,10 +431,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     zones: dict = {}
     # project: AGENTS.md / CLAUDE.md head (the rules the repo itself states)
     am = memory._agents_md(ctx)
-    proj = []
+    proj = [Item("project", "language", "### Language\n" + language_directive(cfg), 0.5, True, "L2")]
     if am:
         secs = _section_items("project", am["path"], am["text"], goal)
-        proj = dedup(secs)
+        proj += dedup(secs)
     zones["project"] = _fill(proj, budget["project"], manifest)
 
     # skills / docs mounted for this task (pack mode stores mounts, not text in the goal)
@@ -567,7 +610,7 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
     if a.manifest:
         return Result({"task": t["id"], "manifest": p.manifest})
     data = {"task": t["id"], "backend": backend, "enabled": p.manifest["enabled"],
-            "tokens": p.manifest["tokens"], "brief": p.brief}
+            "tokens": p.manifest["tokens"], "goal": goal_text(t), "brief": p.brief}
     if p.resume:
         data["resume"] = p.resume
     if p.manifest.get("fallback"):
@@ -576,5 +619,5 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
 
 
 __all__ = ["build", "legacy", "settings", "enabled", "write_manifest", "cmd_pack", "Packed", "Item",
-           "split_sections", "bm25_scores", "touched_paths"]
+           "split_sections", "bm25_scores", "touched_paths", "goal_text", "goal_meta", "language_directive"]
 

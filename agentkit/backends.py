@@ -20,6 +20,7 @@ from typing import Callable, Optional
 from unittest.mock import patch
 
 from .config import saved_credentials_allowed
+from .pack import goal_text as goal_for
 from .protocol import BackendCapabilities
 from .redact import redact_text
 from .worker import Outcome
@@ -487,10 +488,11 @@ class CodexBackend:
         lines = [
             "You are an AgentKit external worker running in an isolated git worktree.",
             "Make the smallest change that satisfies the goal. Do not commit or push.",
+            "Language: notes and the final summary are English; never translate the user's text, code or paths.",
             "Run the acceptance checks yourself before finishing. AgentKit will independently re-run them.",
             "",
             "GOAL:",
-            task["goal"],
+            goal_for(task),
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
@@ -726,10 +728,11 @@ class OpenCodeBackend:
         lines = [
             "You are an AgentKit external worker running in an isolated git worktree.",
             "Make the smallest change that satisfies the goal. Do not commit or push.",
+            "Language: notes and the final summary are English; never translate the user's text, code or paths.",
             "Use read/edit/write/glob/grep tools. AgentKit independently runs the acceptance checks.",
             "",
             "GOAL:",
-            task["goal"],
+            goal_for(task),
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
@@ -1033,10 +1036,11 @@ class QoderBackend:
         lines = [
             "You are an AgentKit external worker running in an isolated git worktree.",
             "Make the smallest change that satisfies the goal. Do not commit or push.",
+            "Language: notes and the final summary are English; never translate the user's text, code or paths.",
             "Use Read/Edit/Write/Grep/Glob only. AgentKit independently runs the acceptance checks.",
             "",
             "GOAL:",
-            task["goal"],
+            goal_for(task),
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
@@ -1327,10 +1331,11 @@ class ClaudeCodeBackend:
         lines = [
             "You are an AgentKit external worker running in an isolated git worktree.",
             "Make the smallest change that satisfies the goal. Do not commit or push.",
+            "Language: notes and the final summary are English; never translate the user's text, code or paths.",
             "Run the acceptance checks yourself; AgentKit will independently re-run them.",
             "",
             "GOAL:",
-            task["goal"],
+            goal_for(task),
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
@@ -1607,8 +1612,9 @@ class CursorBackend:
         lines = [
             "You are an AgentKit external worker running in an isolated git worktree.",
             "Make the smallest change that satisfies the goal. Do not commit or push.",
+            "Language: notes and the final summary are English; never translate the user's text, code or paths.",
             "Use workspace file read/search/edit tools only. AgentKit independently runs acceptance checks.",
-            "", "GOAL:", self.task["goal"], "", "ACCEPTANCE CHECKS:",
+            "", "GOAL:", goal_for(self.task), "", "ACCEPTANCE CHECKS:",
             *[f"- {check}" for check in self.task.get("checks") or []], "",
             "ALLOWED PATHS: " + (", ".join(self.task.get("allow") or []) or "(any)"),
             "", "PROJECT MEMORY (brief):", brief or "(none)",

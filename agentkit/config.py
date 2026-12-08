@@ -120,6 +120,11 @@ style = "auto"         # worker terse-style note: auto (big repo -> in the promp
                        # once when the transcript grows) | terse (always) | normal (never)
 style_min_files = 40   # auto: tracked files that count as a big repo
 style_after_chars = 4000  # auto: transcript size (beyond system + task) that triggers the appended note
+
+[language]             # C-23: conversation follows the user; records and briefs are English
+chat = "auto"          # auto = the user's language; or a tag like "en", "zh"
+brief = "en"           # language of the final instruction and worker notes
+records = "en"         # language of model-written records (memory, decisions, pages, plans, proposals)
 """
 
 
@@ -127,6 +132,8 @@ style_after_chars = 4000  # auto: transcript size (beyond system + task) that tr
 # the raw argv (and any credential values) never enter the task record.
 MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MCP_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# C-23: "auto" (follow the user) or a short BCP-47-style tag ("en", "zh", "pt-BR").
+_LANG_TAG_RE = re.compile(r"^(auto|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$")
 
 
 def mcp_servers(cfg: dict) -> dict:
@@ -220,7 +227,14 @@ _RULES = {
                  "age_min_chars": ("nonnegative_int", "an integer >= 0"),
                  "style_min_files": ("nonnegative_int", "an integer >= 0"),
                  "style_after_chars": ("nonnegative_int", "an integer >= 0")},
+    # C-23: chat follows the user; briefs and model-written records are English unless overridden.
+    "language": {"chat": ("language_tag", '"auto" or a language tag such as "en", "zh"'),
+                 "brief": ("language_tag", 'a language tag such as "en" or "zh"'),
+                 "records": ("language_tag", 'a language tag such as "en" or "zh"')},
 }
+
+# C-23 defaults: no fixed conversation language, English final instructions and records.
+LANGUAGE_DEFAULTS = {"chat": "auto", "brief": "en", "records": "en"}
 
 
 def _is_int(value) -> bool:
@@ -247,6 +261,8 @@ def _valid(kind: str, value) -> bool:
                 or (isinstance(value, list) and all(isinstance(item, str) for item in value)))
     if kind == "style":
         return isinstance(value, str) and value in ("auto", "terse", "normal")
+    if kind == "language_tag":
+        return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
     return False
 
 
@@ -338,6 +354,31 @@ def load_config(root: Path) -> dict:
     security = user.get("security")
     cfg["_user_security"] = security if isinstance(security, dict) else {}
     return cfg
+
+
+def language_settings(cfg: dict) -> dict:
+    """C-23 language policy in effect: chat (conversation), brief (final instruction), records.
+
+    Invalid or missing values fall back to the defaults so diagnostics never crash;
+    validation still reports them through :func:`config_problems`.
+    """
+    raw = (cfg or {}).get("language")
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key, default in LANGUAGE_DEFAULTS.items():
+        value = raw.get(key)
+        out[key] = value if isinstance(value, str) and _LANG_TAG_RE.match(value) else default
+    return out
+
+
+def language_directive(cfg: dict) -> str:
+    """The rules-zone line for C-23 rules 1/2/4/5, compressed to one deterministic sentence."""
+    lang = language_settings(cfg)
+    brief = "English" if lang["brief"] == "en" else lang["brief"]
+    records = "English" if lang["records"] == "en" else lang["records"]
+    return (f"Language: chat in the user's language (chat={lang['chat']}); final instruction and notes "
+            f"in {brief} (brief={lang['brief']}); records in {records} (records={lang['records']}); "
+            "never translate user text, code, errors, paths or quoted names.")
 
 
 def saved_credentials_allowed(cfg: dict) -> bool:
