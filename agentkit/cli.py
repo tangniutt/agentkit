@@ -389,6 +389,10 @@ def build_parser() -> argparse.ArgumentParser:
     mn.add_argument("--all", action="store_true", help="every command in full (≈4k tokens; may need --budget)")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
 
+    pk = sub.add_parser("pack", help="show the worker context a task gets (memory, mounts, resume) and its manifest")
+    pk.add_argument("--task", required=True, help="task id")
+    pk.add_argument("--raw", action="store_true", help="the uncondensed 0.2.9 assembly instead")
+    pk.add_argument("--manifest", action="store_true", help="print the pack.json manifest")
     sc = sub.add_parser("script", help="sedimented scripts: list|show|verify|store|edit|run|suspend|resume")
     ss = sc.add_subparsers(dest="script_cmd", parser_class=_Parser)
     sl = ss.add_parser("list", help="stored scripts + status")
@@ -438,6 +442,7 @@ def _handlers():
         "logs": _diag("cmd_logs"), "uninstall": _uninstall, "debug-bundle": _diag("cmd_debug_bundle"), "feedback": _diag("cmd_feedback"),
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
         "script": _script,
+        "pack": _pack_cmd,
     }
 
 
@@ -449,6 +454,12 @@ def _manual(ctx, a):
 
 def _mcp(ctx, a):
     return Result({"server": "mcp", "hint": "use agentkit mcp as a subprocess"})
+
+
+def _pack_cmd(ctx, a):
+    from . import pack
+
+    return pack.cmd_pack(ctx, a)
 
 
 def _script(ctx, a):

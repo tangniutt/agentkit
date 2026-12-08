@@ -1,0 +1,8 @@
+{"agents_md":{"path":"AGENTS.md","lines":8,"head":"# Rules Run `python -m pytest -q` before finishing. ## Style Keep functions small."},"core":["Code style: Small functions, type hints, no globals.","Test command: python -m pytest -q"],"index":["calc-notes: calc.py arithmetic [lessons]"],"total":3}
+
+Memory pack for this task:
+## calc.py arithmetic (calc-notes)
+add() had a sign bug once; check both operands.
+
+## Test command (test-command)
+python -m pytest -q

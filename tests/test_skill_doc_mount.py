@@ -45,7 +45,10 @@ def _no_dispatch(monkeypatch):
 
 
 def test_create_mounts_skill_and_doc_into_goal(repo):
+    """[pack] enabled = false: the 0.2.9 behaviour (full texts in the stored goal)."""
     _project(repo)
+    with open(repo / ".agentkit" / "config.toml", "a", encoding="utf-8") as f:
+        f.write("\n[pack]\nenabled = false\n")
     out = _create(repo, "do the thing", "--model", "fake", "--skill", "cost-efficient-ai-development", "--doc", "guide.md")
     t = tasks.load(repo, out["id"])
     assert t["goal"].startswith("MUST-READ (mounted by the supervisor; binding for this task):")
@@ -55,6 +58,23 @@ def test_create_mounts_skill_and_doc_into_goal(repo):
     assert t["goal"].endswith("GOAL:\ndo the thing")
     assert t["skills"] == [{"name": "cost-efficient-ai-development", "version": SKILL_VERSION}]
     assert t["docs"] == ["guide.md"]
+
+
+def test_packed_create_keeps_the_goal_and_stores_mounts(repo):
+    """C-22 3.6: with [pack] on (default) the goal stays the user's words; pack.build selects sections at run time."""
+    _project(repo)
+    out = _create(repo, "do the thing", "--model", "fake", "--skill", "cost-efficient-ai-development", "--doc", "guide.md")
+    t = tasks.load(repo, out["id"])
+    assert t["goal"] == "do the thing"
+    assert t["mounts"] == [{"skill": "cost-efficient-ai-development", "version": SKILL_VERSION}, {"doc": "guide.md"}]
+    assert t["skills"] == [{"name": "cost-efficient-ai-development", "version": SKILL_VERSION}] and t["docs"] == ["guide.md"]
+    from agentkit import pack
+
+    d = repo / ".agentkit" / "tasks" / t["id"]
+    p = pack.build(repo, load_config(repo), t, "builtin", repo, d)
+    assert "PROJECT GUIDE: be excellent." in p.brief and "MOUNTED SKILLS" in p.brief
+    other = _create(repo, "do the thing", "--model", "fake")
+    assert other["id"] != out["id"]  # mounts take part in the dedup hash
 
 
 def test_create_unknown_skill_is_usage_error_and_creates_nothing(repo):

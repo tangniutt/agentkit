@@ -1,0 +1,502 @@
+# Copyright 2026 tangniutt and contributors
+# SPDX-License-Identifier: Apache-2.0
+"""C-22 P1 / prompt condenser phase 1: the single funnel for worker context.
+
+Every backend (builtin worker + codex, opencode, qoder, claude_code, cursor) receives its variable
+context - project memory, mounted skills/docs, resume state - from :func:`build` and nothing else.
+The goal, the acceptance checks and the allow list are never condensed: each backend frame prints
+them verbatim.
+
+Pipeline (all script, no model): collect -> clean -> dedup (memory id + normalized-text hash) ->
+select (BM25 against the goal for skill/doc sections; pinned / anchored decisions forced) ->
+partitioned budgets with CJK-aware token counts -> fixed plain-text render (stable zones first) ->
+protected-token validation (anything that must survive verbatim and does not -> fall back to the
+legacy text, recorded in the manifest). Output: the context strings + ``pack.json`` manifest
+(what was kept, at which level, what was dropped and why).
+
+``[pack] enabled = false`` reproduces the 0.2.9 context byte-for-byte (:func:`legacy`); the only
+addition is the manifest file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from .core import Ctx, atomic_write, dumps
+from .tokens import estimate
+
+VERSION = 1
+ZONES = ("project", "skills", "docs", "decisions", "memory", "resume")
+DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "memory": 800, "resume": 1500}
+EXTERNAL = ("codex", "opencode", "qoder", "cursor", "claude_code")
+_MUST_HEAD = re.compile(r"(must|rules?|hard rules|constraints?|never|always|必须|约束|规则|硬规则|禁止)", re.I)
+_PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
+_TICK_RE = re.compile(r"`([^`\n]{1,120})`")
+
+
+# ---------------------------------------------------------------- settings
+
+
+def settings(cfg: dict) -> dict:
+    raw = (cfg or {}).get("pack") if isinstance((cfg or {}).get("pack"), dict) else {}
+    budget = dict(DEFAULT_BUDGET)
+    for z in ZONES:
+        v = raw.get(f"{z}_tokens")
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            budget[z] = v
+    enabled = raw.get("enabled", True)
+    return {"enabled": enabled is not False, "budget": budget,
+            "skill_sections": raw.get("skill_sections", True) is not False}
+
+
+def enabled(cfg: dict) -> bool:
+    return settings(cfg)["enabled"]
+
+
+# ---------------------------------------------------------------- legacy (0.2.9 byte-for-byte)
+
+
+def _external_diff(wt: Path, base: str) -> str:
+    return subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", base, "--"],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
+
+
+def legacy(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path) -> tuple:
+    """The 0.2.9 context assembly, moved here verbatim from tasks.py. Returns (brief, resume)."""
+    from . import memory
+
+    brief_txt = ""
+    try:
+        b = memory.brief(Ctx(root=root, cwd=root, budget=500))
+        brief_txt = dumps(b.data)
+    except Exception:
+        pass
+    if t.get("memory_pack"):
+        try:
+            pack_budget = int((cfg.get("memory") or {}).get("pack_tokens", 2000))
+            pk = memory.pack_text(Ctx(root=root, cwd=root), t["memory_pack"], pack_budget)
+            if pk:
+                brief_txt += "\n\nMemory pack for this task:\n" + pk
+        except Exception:
+            pass
+    resume_txt = None
+    if t.get("resumes"):
+        if backend in EXTERNAL:
+            diff = _external_diff(wt, t["base"])
+            resume_txt = "Continue from the existing worktree and current diff. Do not repeat completed work.\n" + diff[:6000]
+        else:
+            from .worker import resume_context
+
+            resume_txt = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")})
+    return brief_txt, resume_txt
+
+
+# ---------------------------------------------------------------- items
+
+
+@dataclass
+class Item:
+    zone: str
+    id: str
+    text: str
+    score: float = 0.0
+    must: bool = False
+    level: str = "L2"
+    source: str = ""
+    alt: list = field(default_factory=list)      # cheaper renderings [(level, text)], most detailed first
+
+    @property
+    def tokens(self) -> int:
+        return estimate(self.text)
+
+
+@dataclass
+class Packed:
+    brief: str
+    resume: Optional[str]
+    manifest: dict
+
+
+def _norm_hash(text: str) -> str:
+    return hashlib.sha256(" ".join(str(text).lower().split()).encode("utf-8")).hexdigest()[:16]
+
+
+def _clean(text: str) -> str:
+    """Strip trailing spaces and collapse runs of blank lines; never rewrites content."""
+    lines = [ln.rstrip() for ln in str(text).splitlines()]
+    out, blank = [], 0
+    for ln in lines:
+        blank = blank + 1 if not ln.strip() else 0
+        if blank <= 1:
+            out.append(ln)
+    return "\n".join(out).strip()
+
+
+# ---------------------------------------------------------------- BM25 (small, self-contained)
+
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]+|[\u4e00-\u9fff]")
+
+
+def _terms(text: str) -> list:
+    return [w.lower() for w in _WORD.findall(str(text))]
+
+
+def bm25_scores(query: str, docs: list, k1: float = 1.2, b: float = 0.75) -> list:
+    q = set(_terms(query))
+    toks = [_terms(d) for d in docs]
+    n = len(docs) or 1
+    avg = (sum(len(t) for t in toks) / n) or 1.0
+    df = {w: sum(1 for t in toks if w in t) for w in q}
+    scores = []
+    for t in toks:
+        s = 0.0
+        for w in q:
+            f = t.count(w)
+            if not f:
+                continue
+            idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
+            s += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * len(t) / avg))
+        scores.append(s)
+    return scores
+
+
+# ---------------------------------------------------------------- sections (skills / docs)
+
+
+def split_sections(text: str) -> list:
+    """Markdown -> [(heading, body)]; front matter becomes ('front matter', ...)."""
+    text = str(text)
+    out = []
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        if end > 0:
+            out.append(("front matter", text[4:end].strip()))
+            text = text[end + 4:]
+    cur_head, cur = "(top)", []
+    for line in text.splitlines():
+        if re.match(r"^#{1,6}\s+\S", line):
+            if any(x.strip() for x in cur):
+                out.append((cur_head, "\n".join(cur).strip()))
+            cur_head, cur = line.lstrip("#").strip(), []
+        else:
+            cur.append(line)
+    if any(x.strip() for x in cur):
+        out.append((cur_head, "\n".join(cur).strip()))
+    return out
+
+
+def _section_items(zone: str, label: str, text: str, goal: str) -> list:
+    secs = split_sections(text)
+    scores = bm25_scores(goal, [h + "\n" + b for h, b in secs]) if secs else []
+    items = []
+    for i, ((head, body), sc) in enumerate(zip(secs, scores)):
+        must = head == "front matter" or bool(_MUST_HEAD.search(head))
+        full = f"### {head}\n{_clean(body)}"
+        first = _clean(body).split("\n\n")[0]
+        l0 = f"### {head}\n{first[:300]}"
+        items.append(Item(zone, f"{label}#{i}:{head[:40]}", full, sc, must, "L2", label,
+                          alt=[("L0", l0)] if l0 != full else []))
+    return items
+
+
+def _mount_text(root: Path, mount: dict) -> tuple:
+    """(label, text) for a stored mount: {'skill': name, 'version'} or {'doc': rel}."""
+    if mount.get("skill"):
+        p = Path(__file__).parent / "skills" / mount["skill"] / "SKILL.md"
+        return f"skill:{mount['skill']}", p.read_text(encoding="utf-8")
+    rel = mount.get("doc")
+    return f"doc:{rel}", (root / rel).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- touched set + decisions
+
+
+def touched_paths(t: dict, diff: str = "") -> set:
+    found = set(p.rstrip("/*") for p in (t.get("allow") or []))
+    found |= set(_PATH_RE.findall(str(t.get("goal") or "")))
+    found |= set(re.findall(r"^\+\+\+ b/(\S+)", diff or "", re.M))
+    return {p for p in found if p}
+
+
+def _anchor_paths(m: dict) -> set:
+    out = set()
+    for a in m.get("anchors") or []:
+        if isinstance(a, dict) and a.get("path"):
+            out.add(str(a["path"]))
+        elif isinstance(a, str):
+            out.add(a.split("#")[0])
+    return out
+
+
+def _hits(anchors: set, touched: set) -> bool:
+    for a in anchors:
+        for p in touched:
+            if a == p or a.startswith(p.rstrip("/") + "/") or p.startswith(a.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def _entry_text(m: dict) -> str:
+    return f"## {m.get('title', '')} ({m['id']})\n{_clean(m.get('body', ''))}"
+
+
+def _entry_l1(m: dict) -> str:
+    body = _clean(m.get("body", ""))
+    lines = body.splitlines()[:4]
+    short = "\n".join(lines)[:400]
+    more = " ..." if short != body else ""
+    return f"## {m.get('title', '')} ({m['id']})\n{short}{more}"
+
+
+def _entry_l0(m: dict) -> str:
+    return f"- {m['id']}: {m.get('title', '')} [{m.get('category', '')}]"
+
+
+# ---------------------------------------------------------------- budget fill
+
+
+def _fill(items: list, budget: int, manifest: dict) -> list:
+    """Keep must items whole; fill the rest by score, degrading L2 -> cheaper alts before dropping."""
+    kept, used = [], 0
+    for it in [i for i in items if i.must]:
+        kept.append(it)
+        used += it.tokens
+        row = {"zone": it.zone, "id": it.id, "tokens": it.tokens, "level": it.level, "must": True}
+        if used > budget:
+            row["over_budget"] = True
+        manifest["kept"].append(row)
+    for it in sorted([i for i in items if not i.must], key=lambda i: -i.score):
+        options = [(it.level, it.text)] + list(it.alt)
+        placed = False
+        for level, text in options:
+            n = estimate(text)
+            if used + n <= budget:
+                it.level, it.text = level, text
+                kept.append(it)
+                used += n
+                manifest["kept"].append({"zone": it.zone, "id": it.id, "tokens": n, "level": level, "must": False})
+                placed = True
+                break
+        if not placed:
+            manifest["dropped"].append({"zone": it.zone, "id": it.id, "tokens": estimate(options[0][1]),
+                                        "reason": "budget"})
+    order = {id(i): n for n, i in enumerate(items)}
+    return sorted(kept, key=lambda i: order[id(i)])
+
+
+# ---------------------------------------------------------------- resume
+
+
+def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest: dict) -> tuple:
+    if not t.get("resumes"):
+        return None, ""
+    head = "Continue from the existing worktree and current diff. Do not repeat completed work.\n"
+    if backend in EXTERNAL:
+        diff = _external_diff(wt, t["base"])
+        from .compress import compress
+
+        filtered, info = compress("git diff", diff)
+        body = filtered
+        manifest["resume"] = {"source": "git diff", "raw_tokens": estimate(diff), "filter": info.get("filter"),
+                              "filtered": bool(info.get("applied"))}
+    else:
+        from .worker import resume_context
+
+        diff = ""
+        body = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")},
+                              max_chars=max(6000, budget * 4))
+        head = ""
+        manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
+    text = head + body
+    if estimate(text) > budget:
+        note = f"\n(truncated by the resume budget; full diff: git diff {t['base']})"
+        cut = len(text)
+        while cut > 0 and estimate(text[:cut]) + estimate(note) > budget:
+            cut = int(cut * 0.9)
+        text = text[:cut].rsplit("\n", 1)[0] + note
+        manifest["resume"]["truncated"] = True
+    manifest["resume"]["tokens"] = estimate(text)
+    return text, diff
+
+
+# ---------------------------------------------------------------- build
+
+
+def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
+          force: Optional[bool] = None) -> Packed:
+    """Assemble the worker context for this task. force=True/False overrides [pack] enabled."""
+    from . import memory
+
+    st = settings(cfg)
+    on = st["enabled"] if force is None else bool(force)
+    manifest: dict = {"version": VERSION, "backend": backend, "enabled": on, "budget": st["budget"],
+                      "tokens": {"total": 0, "by_zone": {}}, "kept": [], "dropped": [], "fallback": None}
+    if not on:
+        brief_txt, resume_txt = legacy(root, cfg, t, backend, wt, d)
+        manifest["tokens"]["by_zone"] = {"brief": estimate(brief_txt), "resume": estimate(resume_txt)}
+        manifest["tokens"]["total"] = sum(manifest["tokens"]["by_zone"].values())
+        return Packed(brief_txt, resume_txt, manifest)
+
+    budget = st["budget"]
+    ctx = Ctx(root=root, cwd=root)
+    goal = str(t.get("goal") or "")
+    resume_txt, diff = _resume_text(t, backend, wt, d, budget["resume"], manifest)
+    touched = touched_paths(t, diff)
+    seen_hash: set = set()
+
+    def dedup(items: list) -> list:
+        out = []
+        for it in items:
+            h = _norm_hash(it.text)
+            if h in seen_hash:
+                manifest["dropped"].append({"zone": it.zone, "id": it.id, "tokens": it.tokens, "reason": "duplicate"})
+                continue
+            seen_hash.add(h)
+            out.append(it)
+        return out
+
+    zones: dict = {}
+    # project: AGENTS.md / CLAUDE.md head (the rules the repo itself states)
+    am = memory._agents_md(ctx)
+    proj = []
+    if am:
+        secs = _section_items("project", am["path"], am["text"], goal)
+        proj = dedup(secs)
+    zones["project"] = _fill(proj, budget["project"], manifest)
+
+    # skills / docs mounted for this task (pack mode stores mounts, not text in the goal)
+    for zone, key in (("skills", "skill"), ("docs", "doc")):
+        items = []
+        for mount in t.get("mounts") or []:
+            if not mount.get(key):
+                continue
+            try:
+                label, text = _mount_text(root, mount)
+            except (OSError, UnicodeDecodeError) as e:
+                manifest["dropped"].append({"zone": zone, "id": str(mount), "tokens": 0, "reason": f"unreadable: {e}"[:120]})
+                continue
+            manifest.setdefault("mount_hashes", {})[label] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+            if st["skill_sections"]:
+                items += _section_items(zone, label, text, goal)
+            else:
+                items.append(Item(zone, label, _clean(text), 1.0, True, "L2", label))
+        zones[zone] = _fill(dedup(items), budget[zone], manifest)
+        left = [r for r in manifest["dropped"] if r["zone"] == zone and r["reason"] == "budget"]
+        if left:
+            zones[zone].append(Item(zone, f"{zone}-toc", "(sections not included: " +
+                                    "; ".join(r["id"].split(":", 1)[-1] for r in left) + ")", must=True, level="L0"))
+
+    # memory: decisions (anchor-forced), pinned, task pack, then an index of the rest
+    mems = memory.load_all(ctx)
+    by_id = {m["id"]: m for m in mems}
+    pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
+    dec_items, mem_items = [], []
+    used_ids: set = set()
+    for m in mems:
+        if m.get("category") != "decisions":
+            continue
+        forced = _hits(_anchor_paths(m), touched) or m.get("pinned")
+        it = Item("decisions", m["id"], _entry_text(m), 2.0 if m["id"] in pack_ids else 1.0, bool(forced), "L2",
+                  m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))])
+        dec_items.append(it)
+        used_ids.add(m["id"])
+    for rank, m in enumerate([by_id[i] for i in pack_ids if i not in used_ids] +
+                             [m for m in mems if m.get("pinned") and m["id"] not in used_ids and m["id"] not in pack_ids]):
+        score = 10.0 - rank * 0.1 if m["id"] in pack_ids else 5.0 - rank * 0.01
+        mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", m["id"],
+                              alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
+        used_ids.add(m["id"])
+    zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest)
+    zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
+    rest = [m for m in mems if m["id"] not in used_ids]
+    if rest:
+        room = budget["memory"] - sum(i.tokens for i in zones["memory"])
+        lines, cut = [], 0
+        for m in rest:
+            ln = _entry_l0(m)
+            if estimate("\n".join(lines + [ln])) > max(room, 60):
+                cut += 1
+                continue
+            lines.append(ln)
+        hint = "Other entries (read one with: agentkit memory show ID):"
+        zones["memory"].append(Item("memory", "index", hint + "\n" + "\n".join(lines) +
+                                    (f"\n(+{cut} more: agentkit memory list)" if cut else ""), must=True, level="L0"))
+
+    # render: stable zones first (cache-friendly), volatile last; goal/checks live in the backend frame
+    titles = {"project": "PROJECT RULES", "skills": "MOUNTED SKILLS (binding for this task)",
+              "docs": "MOUNTED DOCS", "decisions": "DECISIONS (binding; rejected options stay rejected)",
+              "memory": "PROJECT MEMORY"}
+    parts = []
+    for z in ("project", "skills", "docs", "decisions", "memory"):
+        its = zones.get(z) or []
+        if not its:
+            continue
+        parts.append(f"=== {titles[z]} ===\n" + "\n\n".join(i.text for i in its))
+        manifest["tokens"]["by_zone"][z] = sum(i.tokens for i in its)
+    brief_txt = "\n\n".join(parts)
+    if resume_txt:
+        manifest["tokens"]["by_zone"]["resume"] = estimate(resume_txt)
+
+    # protected tokens: every must item's paths/backticks survive; goal/checks/allow are printed by the frame
+    missing = []
+    for z in zones.values():
+        for it in z:
+            if not it.must:
+                continue
+            for tok in set(_PATH_RE.findall(it.text)) | set(_TICK_RE.findall(it.text)):
+                if tok not in brief_txt:
+                    missing.append(tok)
+    if missing:
+        manifest["fallback"] = "protected_missing"
+        manifest["missing"] = missing[:20]
+        brief_txt, resume_txt = legacy(root, cfg, t, backend, wt, d)
+    manifest["tokens"]["total"] = estimate(brief_txt) + estimate(resume_txt)
+    legacy_brief, _ = legacy(root, cfg, {**t, "resumes": 0}, backend, wt, d)
+    manifest["tokens"]["legacy_brief"] = estimate(legacy_brief)
+    return Packed(brief_txt, resume_txt, manifest)
+
+
+def write_manifest(d: Path, manifest: dict) -> Path:
+    p = Path(d) / "pack.json"
+    atomic_write(p, json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8"))
+    return p
+
+
+# ---------------------------------------------------------------- CLI: agentkit pack --task ID
+
+
+def cmd_pack(ctx: Ctx, a) -> "Result":
+    from .core import AKError, Result
+    from .tasks import load as task_load, tpath
+
+    try:
+        t = task_load(ctx.root, a.task)
+    except AKError as e:
+        raise AKError(e.what, e.why, "agentkit task status", code="AK-TASK-UNKNOWN") from None
+    d = tpath(ctx.root, t["id"])
+    wt = ctx.root / t["worktree"] if t.get("worktree") else ctx.root
+    if not wt.exists():
+        wt = ctx.root
+    backend = t.get("backend") or "builtin"
+    p = build(ctx.root, ctx.config, t, backend, wt, d, force=False if a.raw else None)
+    if a.manifest:
+        return Result({"task": t["id"], "manifest": p.manifest})
+    data = {"task": t["id"], "backend": backend, "enabled": p.manifest["enabled"],
+            "tokens": p.manifest["tokens"], "brief": p.brief}
+    if p.resume:
+        data["resume"] = p.resume
+    if p.manifest.get("fallback"):
+        data["fallback"] = p.manifest["fallback"]
+    return Result(data)
+
+
+__all__ = ["build", "legacy", "settings", "enabled", "write_manifest", "cmd_pack", "Packed", "Item",
+           "split_sections", "bm25_scores", "touched_paths"]
+

@@ -207,6 +207,9 @@ _RULES = {
     "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
+    "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
+             **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
+                for z in ("project", "skills", "docs", "decisions", "memory", "resume")}},
     "compress": {"enabled": ("bool", "a boolean"),
                  "run_filters": ("bool", "a boolean"),
                  "dedup": ("bool", "a boolean"),

@@ -317,7 +317,9 @@ class Worker:
         self._log(msg)
 
     def est_tokens(self) -> int:
-        return (len(dumps(self.messages)) + len(dumps(self.tools))) // 4 + self.image_tokens_estimate
+        from .tokens import estimate
+
+        return estimate(dumps(self.messages)) + estimate(dumps(self.tools)) + self.image_tokens_estimate
 
     def _request_messages(self) -> list:
         if not self.image_urls:

@@ -22,7 +22,7 @@ from .redact import redact_text
 from .secretscan import scan as _secret_scan
 from .symbols import find_symbol
 
-CATEGORIES = ("project-info", "conventions", "lessons", "tools-models", "preferences")
+CATEGORIES = ("project-info", "conventions", "lessons", "tools-models", "preferences", "decisions")
 BRIEF_TOKENS = 500
 _ID_RE = re.compile(r"[\w-]{1,80}\Z", re.UNICODE)
 

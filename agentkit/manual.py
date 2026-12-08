@@ -140,6 +140,8 @@ SPEC: dict = {
     "credential": {"do": "grant metadata; no secrets",
                    "out": "grant,binding,active? | revocation_id", "err": ["AK-CONFIG"],
                    "fx": ["state"], "ex": "agentkit credential show t1"},
+    "pack": {"do": "worker context + manifest", "out": "task,enabled,tokens,brief,resume? | manifest",
+             "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
     "script list": {"do": "stored scripts", "out": "total,scripts", "err": [], "fx": ["ro"], "ex": "agentkit script list"},
     "script show": {"do": "metadata + track record", "out": "name,status,verified_at,runs,failures,fixtures",
                     "err": ["AK-SCRIPT-UNKNOWN"], "fx": ["ro"], "ex": "agentkit script show health"},
@@ -249,7 +251,7 @@ COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{fi
                "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: "
                "repeats -> same_as_turn, old turns -> one-line summaries. Tune [compress] in .agentkit/config.toml.")
 
-NOTATION = "args: name:type, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
+NOTATION = "args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
 
 
@@ -325,9 +327,10 @@ def arg_info(p: argparse.ArgumentParser) -> list:
 
 
 def compact_arg(d: dict) -> str:
-    s = d["name"]
-    if d["type"] != "bool":
-        s += ":" + d["type"]
+    if d["type"] == "bool":
+        s = f"[{d['name']}]"   # a flag
+    else:
+        s = d["name"] + ("" if d["type"] == "str" else ":" + d["type"])  # str is implicit
     if d.get("nargs") not in (None, "1"):
         s += d["nargs"]
     if "default" in d:

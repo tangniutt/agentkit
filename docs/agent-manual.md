@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1721 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4944 tokens).
+JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4856 tokens).
 
 ## Quick start (supervisor)
 
@@ -1074,6 +1074,21 @@ this manual
 - **Errors:** only the common ones
 - **Side effects:** ro
 - **Example:** `agentkit manual task create`
+
+### `agentkit pack`
+
+worker context + manifest
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `--task` | str |  | required; task id |
+| `--raw` | bool |  | the uncondensed 0.2.9 assembly instead |
+| `--manifest` | bool |  | print the pack.json manifest |
+
+- **Output `data`:** `task,enabled,tokens,brief,resume? | manifest`
+- **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
+- **Side effects:** ro
+- **Example:** `agentkit pack --task t1`
 
 ### `agentkit script list`
 
