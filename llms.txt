@@ -91,6 +91,8 @@ agentkit task create "fix the failing test in calc.py" --check "pytest -q" [--al
     # needs a git repo with a commit; worker runs in its own worktree/branch agentkit/<id>; identical submissions dedupe
     # builtin uses OpenAI-compatible API-key models; codex/opencode/qoder use official headless JSONL; all use bubblewrap in auto/required mode
     # default acceptance requires the checks to fail on the base commit and pass after the fix (--allow-baseline-pass to override)
+    # language (C-23): chat follows the user; records/briefs are English ([language] chat=auto, brief=en, records=en);
+    # --goal-summary-en attaches an English summary and the goal text is still stored verbatim (never rewritten)
 agentkit task status [ID..]                # <100 tokens each: status, queue pos, rounds, tokens, usd, verdict, code
 agentkit task wait ID [ID..] --timeout 600 # one finished task: the report comes back inline (no extra call)
 agentkit task report ID                    # ≤300 tokens, same shape as verify; verdict pass|fail|invalid|needs_review

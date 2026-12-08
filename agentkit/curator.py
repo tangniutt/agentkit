@@ -61,6 +61,8 @@ Observation triggers (record only what the evidence shows):
 Recording principles: principles, not diary; state the why; never record one-off preferences, momentary
 numbers (prices, quotas, versions) or any secret. "new: <candidate name>" is a skill that does not exist
 yet and must not duplicate one in the skills inventory.
+Language (C-23 rule 4): write every proposal, entry title, body, reason and note in English. Quote the
+user's own words, code, error messages, paths and proper nouns instead of translating them.
 
 Output ONLY a JSON object, no prose and no markdown fences:
 {"actions": [{"op": "add|update|delete|noop", "id": "...", "category": "...", "title": "...",
@@ -110,7 +112,9 @@ def _task_evidence(ctx: Ctx, task_id: str) -> dict:
               "checks": checks[:12], "suspicious": rep.get("suspicious"), "cost": rep.get("cost"),
               "error": rep.get("error"), "why": _clip(rep.get("why", ""), 300), "stopped": rep.get("stopped")}
     return {
-        "id": task_id, "type": t.get("type"), "model": t.get("model"), "goal": _clip(t.get("goal", ""), 800),
+        # C-23 rule 4: the curator reads English first; the user's original stays in the task record.
+        "id": task_id, "type": t.get("type"), "model": t.get("model"),
+        "goal": _clip(t.get("goal_summary_en") or t.get("goal_original") or t.get("goal", ""), 800),
         "status": t.get("status"), "verdict": t.get("verdict"), "rounds": t.get("rounds"),
         "tokens": t.get("tokens"), "stopped": t.get("stopped"), "reason": _clip(t.get("reason", ""), 300),
         "report": report,

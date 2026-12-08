@@ -247,6 +247,8 @@ def test_backend_arguments_map_to_cli():
     assert _argv("agentkit_credential_revoke", {"target": "cb_1"}) == ["credential", "revoke", "cb_1"]
     assert _argv("agentkit_task_create", {"goal": "x", "checks": ["pytest"], "backend": "codex"}) == [
         "task", "create", "x", "--check", "pytest", "--backend", "codex"]
+    assert _argv("agentkit_task_create", {"goal": "修复 x", "goal_summary_en": "fix x", "checks": ["true"]}) == [
+        "task", "create", "修复 x", "--goal-summary-en", "fix x", "--check", "true"]
     assert _argv("agentkit_task_create", {"goal": "x", "checks": ["true"], "fresh": True}) == [
         "task", "create", "x", "--check", "true", "--fresh"]
     assert _argv("agentkit_task_report", {"id": "t123abc", "details": True}) == [

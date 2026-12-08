@@ -99,8 +99,8 @@ SPEC: dict = {
                    "fx": ["tokens", "net"], "ex": "agentkit model test cheap"},
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
-    "task create": {"do": "dispatch; --memory, --mcp",
-                    "out": "id,status,deduped,reused?,budget,mcp_grants?,warnings?,lint?",
+    "task create": {"do": "dispatch",
+                    "out": "id,status,deduped,reused?,budget,language,mcp_grants?,warnings?,lint?",
                     "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT"],
                     "fx": ["tokens", "net", "exec", "state"],
                     "ex": "agentkit task create x --check true --mcp b"},
@@ -148,7 +148,7 @@ SPEC: dict = {
                   "fx": ["ro"], "ex": "agentkit plan show"},
     "plan run": {"do": "gated slices; retry 2x, halt", "out": "plan,status,actions", "err": ["AK-PLAN"],
                  "fx": ["tokens", "exec", "state", "repo"], "ex": "agentkit plan run p1a2b3c --once"},
-    "pack": {"do": "task context | code evidence", "out": "task,enabled,tokens,brief,resume? | manifest",
+    "pack": {"do": "task context | code evidence", "out": "task,enabled,tokens,goal,brief,resume? | manifest",
              "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
     "script list": {"do": "stored scripts", "out": "total,scripts", "err": [], "fx": ["ro"], "ex": "agentkit script list"},
     "script show": {"do": "metadata + track record", "out": "name,status,verified_at,runs,failures,fixtures",
@@ -238,7 +238,7 @@ MODES = {
               "or when workers keep failing.",
     "delegate": "task create: a cheap worker spends its tokens in a worktree; you pay ~200-600. For clear goals with a "
                 "test check. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
-    "hybrid": "hard part direct, rest delegated; trust the verifier, never the worker's claim.",
+    "hybrid": "hard part direct, rest delegated; trust the verifier, not the claim.",
 }
 
 SAFETY = [
@@ -249,6 +249,7 @@ SAFETY = [
     "edit/create/delete/rename/patch are checkpointed (checkpoint rollback ID)",
     "money: task create --budget-tokens/--budget-usd/--budget-minutes; usd needs --price-in/--price-out; ':free' ids cost 0",
     "output fits --budget N tokens (default 2000); truncated:true -> run next",
+    "language: chat follows the user; records English; --goal-summary-en adds one (goal verbatim)",
 ]
 
 RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", "AK-TASK-NOGIT", "AK-VERIFY-NOCHECK",
@@ -385,8 +386,16 @@ def compact_detail(path: str, entry) -> dict:
 
 
 def detail_json(path: str, entry) -> dict:
-    """Per-command view: full arg objects (type, default, help) since the caller asked for just this command."""
+    """Per-command view: full arg objects (type, default, help) since the caller asked for just this command.
+
+    An option that declares `metavar` already names its value shape there, so its help line is dropped
+    to keep the per-command view within budget (`agentkit manual --format md` still prints every help)."""
+    p, help_, aliases = entry
     d = detail(path, entry)
+    rows = [x for x in p._actions if not isinstance(x, (argparse._HelpAction, argparse._SubParsersAction))]
+    for a, row in zip(rows, d["args"]):
+        if getattr(a, "metavar", None):
+            row.pop("help", None)
     d["fx"] = ",".join(d["fx"])
     for k in ("args", "err"):
         if not d[k]:

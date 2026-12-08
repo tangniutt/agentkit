@@ -52,7 +52,10 @@ def test_enabled_is_deterministic_plain_text_and_dedups(proj):
 def test_enabled_costs_no_more_than_legacy_on_the_seed(proj):
     root, d = proj
     p = pack.build(root, {}, dict(TASK), "codex", root, d)
-    assert p.manifest["tokens"]["total"] <= p.manifest["tokens"]["legacy_brief"]
+    # C-23 adds one constant, mandatory language directive; everything else must still pay for itself
+    directive = pack.language_directive({})
+    assert directive in p.brief
+    assert p.manifest["tokens"]["total"] - estimate(directive) <= p.manifest["tokens"]["legacy_brief"]
 
 
 def _frames(task, brief, resume=None):

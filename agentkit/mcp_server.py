@@ -201,7 +201,8 @@ TOOLS = [
            "min_samples": {"type": "integer", "minimum": 1}, "capability_threshold": {"type": "number", "minimum": 0, "maximum": 1}},
           ["task_id", "complexity", "blast_radius", "profiles"], {"readOnlyHint": True}),
     _tool("agentkit_task_create", "Create an isolated worker task with frozen fail-to-pass acceptance.",
-          {"goal": {"type": "string"}, "checks": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+          {"goal": {"type": "string"}, "goal_summary_en": {"type": "string"},
+           "checks": {"type": "array", "items": {"type": "string"}, "minItems": 1},
            "allow": {"type": "array", "items": {"type": "string"}}, "attachments": {"type": "array", "items": {"type": "string"}},
            "model": {"type": "string"},
            "backend": {"type": "string", "enum": ["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"]},
@@ -366,6 +367,8 @@ def _argv(name: str, a: dict) -> list:
         return ["credential", "revoke", a["target"]]
     if name == "agentkit_task_create":
         out = ["task", "create", a["goal"]]
+        if a.get("goal_summary_en"):
+            out += ["--goal-summary-en", a["goal_summary_en"]]
         for check in a["checks"]:
             out += ["--check", check]
         for path in a.get("allow") or []:

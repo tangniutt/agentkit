@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1783 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4959 tokens).
+JSON form: `agentkit manual` (overview, ~1800 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
 
 ## Quick start (supervisor)
 
@@ -21,7 +21,7 @@ JSON form: `agentkit manual` (overview, ~1783 tokens), `agentkit manual <command
 
 - **direct**: you read/edit/run; every byte costs YOUR (expensive) tokens. For small/precise edits, hard reasoning, or when workers keep failing.
 - **delegate**: task create: a cheap worker spends its tokens in a worktree; you pay ~200-600. For clear goals with a test check. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.
-- **hybrid**: hard part direct, rest delegated; trust the verifier, never the worker's claim.
+- **hybrid**: hard part direct, rest delegated; trust the verifier, not the claim.
 
 ## Budget and safety rules
 
@@ -32,6 +32,7 @@ JSON form: `agentkit manual` (overview, ~1783 tokens), `agentkit manual <command
 - edit/create/delete/rename/patch are checkpointed (checkpoint rollback ID)
 - money: task create --budget-tokens/--budget-usd/--budget-minutes; usd needs --price-in/--price-out; ':free' ids cost 0
 - output fits --budget N tokens (default 2000); truncated:true -> run next
+- language: chat follows the user; records English; --goal-summary-en adds one (goal verbatim)
 
 ## Recovering from common errors
 
@@ -512,14 +513,15 @@ remove model
 
 ### `agentkit task create`
 
-dispatch; --memory, --mcp
+dispatch
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `goal` | str |  | optional; goal text |
 | `--goal` | str |  | = goal |
+| `--goal-summary-en` | str |  | English summary; goal stays verbatim |
 | `--check` | str |  | repeatable; acceptance command |
-| `--allow-baseline-pass` | bool |  | allow checks passing at base |
+| `--allow-baseline-pass` | bool |  | allow pass at base |
 | `--allow` | str |  | repeatable; glob/dir it may change |
 | `--attach` | str |  | repeatable; image |
 | `--skill` | str |  | repeatable; bundled skill |
@@ -536,7 +538,7 @@ dispatch; --memory, --mcp
 | `--backend` | str | `builtin` | worker backend |
 | `--fresh` | bool |  | no dedupe |
 
-- **Output `data`:** `id,status,deduped,reused?,budget,mcp_grants?,warnings?,lint?`
+- **Output `data`:** `id,status,deduped,reused?,budget,language,mcp_grants?,warnings?,lint?`
 - **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-LINT` (dispatch lint refused the brief ([tasks] lint = "refuse"))
 - **Side effects:** tokens, net, exec, state
 - **Example:** `agentkit task create x --check true --mcp b`
@@ -1161,7 +1163,7 @@ task context | code evidence
 | `--raw` | bool |  | the uncondensed 0.2.9 assembly instead |
 | `--manifest` | bool |  | print the pack.json manifest |
 
-- **Output `data`:** `task,enabled,tokens,brief,resume? | manifest`
+- **Output `data`:** `task,enabled,tokens,goal,brief,resume? | manifest`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
 - **Example:** `agentkit pack --task t1`
