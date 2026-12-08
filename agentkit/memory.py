@@ -450,6 +450,10 @@ def cmd_memory(ctx: Ctx, a) -> Result:
 
         if getattr(a, "apply", None):
             return Result(curator.apply_proposal(ctx, a.apply))
+        if getattr(a, "from_git", False):
+            from . import coldstart
+
+            return Result(coldstart.propose_from_git(ctx, max(1, int(getattr(a, "limit", 500) or 500))))
         return Result(curator.propose(ctx, getattr(a, "task", None), getattr(a, "model", None)))
     raise AKError(f"unknown memory subcommand {sub}", "", "agentkit memory list")
 

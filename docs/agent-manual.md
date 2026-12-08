@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1721 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4937 tokens).
+JSON form: `agentkit manual` (overview, ~1721 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4944 tokens).
 
 ## Quick start (supervisor)
 
@@ -416,6 +416,8 @@ propose memory+skill edits
 | `--task` | str |  | task id whose report and outcome entry inform the proposal |
 | `--model` | str |  | curator model (default: [memory] curator_model, else the worker default) |
 | `--apply` | str |  | apply a proposal file written by a previous curate run |
+| `--from-git` | bool |  | cold start: propose entries mined from git history (no model) |
+| `--limit` | int | `500` | commits to read with --from-git |
 
 - **Output `data`:** `proposal,actions,invalid,by_op,observations,skill_suggestions`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)

@@ -150,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--task", help="task id whose report and outcome entry inform the proposal")
     mc.add_argument("--model", help="curator model (default: [memory] curator_model, else the worker default)")
     mc.add_argument("--apply", metavar="FILE", help="apply a proposal file written by a previous curate run")
+    mc.add_argument("--from-git", action="store_true", help="cold start: propose entries mined from git history (no model)")
+    mc.add_argument("--limit", type=int, default=500, help="commits to read with --from-git")
 
     dr = sub.add_parser("doctor", help="self check with fix hints")
     dr.add_argument("--online", action="store_true", help="also call each configured model once")
