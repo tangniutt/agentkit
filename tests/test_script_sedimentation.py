@@ -280,3 +280,21 @@ def test_script_manual_entries_exist_and_stay_small(ak, repo):
         assert r["ok"] and r["data"]["commands"]
     sizes = ak("manual", "script")["_raw"]
     assert len(sizes) // 4 < 1900
+
+
+# ---------------------------------------------------------------- acceptance demo: gateway health-check + restart
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "scripts" / "gateway-health"
+
+
+def test_gateway_health_example_verifies_and_its_broken_variant_is_refused(tmp_path):
+    fixtures = scripts._load_fixtures(EXAMPLE)
+    kinds = {f.get("kind") for f in fixtures}
+    assert kinds == {"success", "failure"} and any(f.get("edge") for f in fixtures)
+    good = scripts.verify_script((EXAMPLE / "script.py").read_text(encoding="utf-8"), fixtures, tmp_path / "good")
+    assert good["ok"], good
+    bad = scripts.verify_script((EXAMPLE / "broken_no_wait.py").read_text(encoding="utf-8"), fixtures, tmp_path / "bad")
+    assert not bad["ok"]
+    failed = {r["name"] for r in bad["fixtures"] if not r["ok"]}
+    assert "edge-slow-start" in failed, bad
+    assert not scripts.secret_refusal((EXAMPLE / "script.py").read_text(encoding="utf-8"))

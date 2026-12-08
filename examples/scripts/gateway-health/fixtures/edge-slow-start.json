@@ -1,0 +1,25 @@
+{
+ "kind": "success",
+ "edge": true,
+ "input": {
+  "url": "http://127.0.0.1:39102/api/status",
+  "restart": [
+   "python3",
+   "-c",
+   "import os,sys,time,threading,json;from http.server import BaseHTTPRequestHandler as B,HTTPServer as S\n# fixture stand-in for the gateway: dies with the script that launched it, so no fixture leaks into the next\npp=os.getppid()\ndef watch():\n while os.getppid()==pp:time.sleep(0.1)\n os._exit(0)\nthreading.Thread(target=watch,daemon=True).start()\np,d=int(sys.argv[1]),float(sys.argv[2]);time.sleep(d)\nclass H(B):\n def do_GET(s):\n  ok=s.path=='/api/status';s.send_response(200 if ok else 404);s.end_headers();s.wfile.write(json.dumps({'success':ok}).encode())\n def log_message(s,*a):pass\nS(('127.0.0.1',p),H).serve_forever()",
+   "39102",
+   "2.5"
+  ],
+  "timeout_s": 12
+ },
+ "check": {
+  "exit": 0,
+  "stdout": {
+   "was_up": false,
+   "restarted": true,
+   "up": true,
+   "status": 200
+  }
+ },
+ "name": "edge-slow-start"
+}

@@ -1,0 +1,14 @@
+{
+ "kind": "failure",
+ "input": {
+  "url": "http://example.com/api/status",
+  "restart": [
+   "true"
+  ]
+ },
+ "check": {
+  "exit_nonzero": true,
+  "stderr_contains": "only http on loopback"
+ },
+ "name": "failure-non-loopback-refused"
+}

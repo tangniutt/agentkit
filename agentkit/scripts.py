@@ -39,7 +39,6 @@ from .core import AKError, Result, atomic_write, dumps, file_lock
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 STATUSES = ("verified", "unverified", "suspended")
 HISTORY_MAX = 50
-SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE)", re.I)
 SECRET_VALUE_RE = re.compile(r"(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})",
                              re.I)
 SECRET_REF_RE = re.compile(r"(os\.environ\s*\[\s*['\"][A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD)['\"]|getenv\s*\(\s*['\"][A-Za-z0-9_]*(KEY|TOKEN|SECRET|PASSWORD)|\.env\b|~/\.ssh)",
@@ -457,11 +456,10 @@ def _run(ctx, a) -> Result:
     except json.JSONDecodeError as e:
         raise AKError(f"invalid --input JSON: {e}", "pass a JSON object", f"agentkit script run {name} --input '{{}}'",
                       code="AK-USAGE")
+    # Same minimal environment the fixtures ran in: production must not see what verification did not
+    # (proxies, tokens, tool config). Anything else the script needs comes through --input.
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONIOENCODING": "utf-8",
            "HOME": os.environ.get("HOME", ""), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
-    for k, v in os.environ.items():
-        if not SECRET_ENV_RE.search(k):
-            env.setdefault(k, v)
     started = time.time()
     try:
         p = subprocess.run([sys.executable, str(script_path), json.dumps(payload)], capture_output=True, text=True,
