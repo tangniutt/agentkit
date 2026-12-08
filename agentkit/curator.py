@@ -45,6 +45,9 @@ Memory rules:
 - Prefer update over add; delete entries that a newer entry supersedes.
 - Every proposed entry carries evidence: "single" (seen once) or "verified" (reproduced).
 - Do not invent memory ids; update/delete ids must exist in the inventory.
+- Procedures: when thrashing or repetition shows a reusable sequence, propose an add with "kind": "procedure",
+  "applies_to": [task types], and a body of: preconditions, numbered steps, the check that proves it worked.
+  A procedure with 3+ evidence tasks may be proposed as a new skill (skill_suggestions).
 - Track record (used = prompts that carried the entry, helped = of those, verified passes): used >= 5 and
   helped/used < 0.2 -> propose rewriting or deleting it; helped >= 3 -> propose pinning it.
 
@@ -232,8 +235,13 @@ def _validate(entries: list, doc, skill_names=None) -> dict:
             continue
         seen_add.add(new_id)
         evidence = a.get("evidence") if a.get("evidence") in EVIDENCE else "single"
-        actions.append({"op": "add", "id": new_id, "category": cat, "title": title, "body": body,
-                        "evidence": evidence, "reason": reason})
+        row = {"op": "add", "id": new_id, "category": cat, "title": title, "body": body,
+               "evidence": evidence, "reason": reason}
+        if a.get("kind") in memory.KINDS:
+            row["kind"] = a["kind"]
+        if isinstance(a.get("applies_to"), list):
+            row["applies_to"] = [str(x)[:40] for x in a["applies_to"]][:8]
+        actions.append(row)
     if skill_names is None:
         skill_names = {s["name"] for s in _skills_inventory()}
     skills, bad_skills = _validate_skill_suggestions(
@@ -408,6 +416,70 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
     return out
 
 
+# ---------------------------------------------------------------- project pages (C-22 5.1)
+
+_CONSTRAINT_RE = re.compile(r"(hard constraint|constraint|must|never|always|only|硬约束|必须|禁止|不得|只能)", re.I)
+_REJECT_RE = re.compile(r"(rejected|reject|do not use|don't use|否决|弃用|不要用|放弃)", re.I)
+_VERIFY_RE = re.compile(r"(pytest|npm test|cargo test|go test|make test|--check|verify|check command|验收|测试命令)", re.I)
+
+
+def _page_lines(entries: list, pick, limit_tokens: int) -> tuple:
+    from .tokens import estimate
+
+    lines, sources = [], []
+    for m in entries:
+        for raw in [m.get("title", "")] + str(m.get("body", "")).splitlines():
+            ln = " ".join(raw.strip("-*• ").split())
+            if not ln or not pick(m, ln):
+                continue
+            row = f"- {ln[:200]} ({m['id']})"
+            if row in lines:
+                continue
+            if estimate("\n".join(lines + [row])) > limit_tokens:
+                return lines, sources
+            lines.append(row)
+            if m["id"] not in sources:
+                sources.append(m["id"])
+    return lines, sources
+
+
+def build_pages(ctx: Ctx) -> list:
+    """Deterministic page drafts from the current entries; every line cites its source memory id."""
+    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by")]
+    dec = [m for m in mems if m.get("category") == "decisions" or m.get("kind") == "decision"]
+    conv = [m for m in mems if m.get("category") in ("conventions", "lessons")]
+    info = [m for m in mems if m.get("category") in ("project-info", "tools-models")]
+    pages = []
+    specs = {
+        "constraints": (dec + conv, lambda m, ln: bool(_CONSTRAINT_RE.search(ln)) and not _REJECT_RE.search(ln)),
+        "rejected": (dec + conv + [m for m in mems if m.get("category") == "lessons"],
+                     lambda m, ln: bool(_REJECT_RE.search(ln))),
+        "verification": (mems, lambda m, ln: bool(_VERIFY_RE.search(ln))),
+        "architecture": (info, lambda m, ln: ln == " ".join(str(m.get("abstract") or m.get("title") or "").split())
+                         or ln.startswith(("- ", "when ")) or len(ln) > 30),
+    }
+    for pid in memory.PAGES:
+        src, pick = specs[pid]
+        lines, sources = _page_lines(src, pick, memory.PAGE_TOKENS)
+        if lines:
+            pages.append({"id": pid, "body": f"# {pid}\n" + "\n".join(lines), "sources": sources})
+    return pages
+
+
+def propose_pages(ctx: Ctx) -> dict:
+    pages = build_pages(ctx)
+    doc = {"created_at": _utc_now(), "task": None, "model": None, "source": "pages", "actions": [], "invalid": [],
+           "observations": [], "skill_suggestions": [], "pages": [_redact_obj(p) for p in pages],
+           "notes": "project pages drafted from memory entries; review, then apply"}
+    path = _proposal_path(ctx, "pages")
+    atomic_write(path, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
+    from .tokens import estimate
+
+    return {"proposal": ctx.rel(path), "source": "pages",
+            "pages": {p["id"]: estimate(p["body"]) for p in pages}, "requires_apply": True,
+            "next": f"agentkit memory curate --apply {ctx.rel(path)}"}
+
+
 def _redact_obj(obj):
     if isinstance(obj, dict):
         return {k: _redact_obj(v) for k, v in obj.items()}
@@ -458,7 +530,8 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
             continue
         try:
             if op == "add":
-                m = memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator")
+                m = memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator",
+                               kind=a.get("kind"), applies_to=a.get("applies_to"))
             elif op == "update":
                 m = memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
                                         category=a.get("category"))
@@ -475,9 +548,15 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
         if op in ("add", "update") and m.get("masked"):
             row["masked"] = m["masked"]
         applied.append(row)
+    pages_written = []
+    for pg in doc.get("pages") or []:
+        if isinstance(pg, dict) and pg.get("id") in memory.PAGES and isinstance(pg.get("body"), str):
+            memory.write_page(ctx, pg["id"], pg["body"], [str(x) for x in pg.get("sources") or []])
+            pages_written.append(pg["id"])
     doc["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     doc["applied"] = len(applied)
     doc["skipped_count"] = len(skipped)
     atomic_write(p, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
     return {"proposal": ctx.rel(p), "applied": len(applied), "skipped": len(skipped),
-            "actions": applied, "skipped_actions": skipped, "applied_at": doc["applied_at"]}
+            "actions": applied, "skipped_actions": skipped, "applied_at": doc["applied_at"],
+            **({"pages": pages_written} if pages_written else {})}

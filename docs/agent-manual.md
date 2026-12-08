@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4873 tokens).
+JSON form: `agentkit manual` (overview, ~1782 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4966 tokens).
 
 ## Quick start (supervisor)
 
@@ -421,6 +421,7 @@ propose memory+skill edits
 | `--task` | str |  | task id whose report and outcome entry inform the proposal |
 | `--model` | str |  | curator model (default: [memory] curator_model, else the worker default) |
 | `--apply` | str |  | apply a proposal file written by a previous curate run |
+| `--pages` | bool |  | draft the 4 project pages from memory (proposal, no model) |
 | `--from-git` | bool |  | cold start: propose entries mined from git history (no model) |
 | `--limit` | int | `500` | commits to read with --from-git |
 
@@ -1079,6 +1080,73 @@ this manual
 - **Errors:** only the common ones
 - **Side effects:** ro
 - **Example:** `agentkit manual task create`
+
+### `agentkit plan create`
+
+new slice plan; --from copies
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `title` | str |  |  |
+| `--context` | str |  | the whole job in <= 2 lines |
+| `--from` | str |  | copy the slices of this plan as a template |
+
+- **Output `data`:** `id,status,slices`
+- **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state)
+- **Side effects:** state
+- **Example:** `agentkit plan create 'fix calc' --context 'one line'`
+
+### `agentkit plan add`
+
+append a slice
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `id` | str |  |  |
+| `--goal` | str |  | required |
+| `--kind` | str | `build` |  |
+| `--evidence` | str |  | repeatable; file:line pointer or a short passage |
+| `--allow` | str |  | repeatable; path this slice may change |
+| `--check` | str |  | repeatable; acceptance command for this slice |
+| `--clause` | str |  | repeatable; binding contract clause, quoted short |
+
+- **Output `data`:** `plan,slice,kind,checks`
+- **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state), `AK-VERIFY-NOCHECK` (verify/task has no check command)
+- **Side effects:** state
+- **Example:** `agentkit plan add p1a2b3c --goal 'fix add' --check 'pytest -q'`
+
+### `agentkit plan show`
+
+plans | slices | --slice N prompt
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `id` | str |  | optional |
+| `--slice` | int |  |  |
+
+- **Output `data`:** `id,status,slices,measure?`
+- **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state)
+- **Side effects:** ro
+- **Example:** `agentkit plan show p1a2b3c --slice 1`
+
+### `agentkit plan run`
+
+gated slices; retry 2x, halt
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `id` | str |  |  |
+| `--once` | bool |  | advance by one transition and return |
+| `--timeout` | float | `3600` |  |
+| `--model` | str |  |  |
+| `--backend` | str |  |  |
+| `--budget-tokens` | int |  |  |
+| `--budget-minutes` | float |  |  |
+
+- **Output `data`:** `plan,status,actions`
+- **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state)
+- **Side effects:** tokens, exec, state, repo
+- **Example:** `agentkit plan run p1a2b3c --once`
 
 ### `agentkit pack`
 

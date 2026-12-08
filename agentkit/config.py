@@ -209,7 +209,8 @@ _RULES = {
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
-                for z in ("project", "skills", "docs", "decisions", "memory", "resume")}},
+                for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume")},
+             "reminder_rounds": ("int_list", "a list of positive integers")},
     "compress": {"enabled": ("bool", "a boolean"),
                  "run_filters": ("bool", "a boolean"),
                  "dedup": ("bool", "a boolean"),
@@ -226,6 +227,8 @@ def _is_int(value) -> bool:
 
 
 def _valid(kind: str, value) -> bool:
+    if kind == "int_list":
+        return isinstance(value, list) and all(_is_int(v) and v > 0 for v in value)
     if kind in ("positive_int", "nonnegative_int"):
         return _is_int(value) and (value > 0 if kind == "positive_int" else value >= 0)
     if kind in ("positive_number", "nonnegative_number"):

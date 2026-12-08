@@ -60,6 +60,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-INTERNAL` | bug in agentkit (uncaught exception) | agentkit debug-bundle RUN and attach it to an issue |
 | `AK-RUN-INTERRUPTED` | run/verify interrupted; child process group killed | retry; raise --timeout if needed |
 | `AK-SCRIPT-NAME` | invalid script name | lowercase letters, digits, _ or -, up to 48 chars, starting with a letter |
+| `AK-PLAN` | plan or slice missing, malformed, or in the wrong state | agentkit plan show ID |
 | `AK-SCRIPT-UNKNOWN` | no stored script with that name | agentkit script list |
 | `AK-SCRIPT-META` | script registry metadata/source missing or unreadable | agentkit script show NAME; re-propose it |
 | `AK-SCRIPT-SECRET` | script looks like it handles credentials | scripts never touch secrets; remove the reference |

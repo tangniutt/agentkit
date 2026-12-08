@@ -31,7 +31,7 @@ _REQUIRED_MODULES = (
     "config.py", "context.py", "core.py", "credentials.py", "curator.py", "diag.py", "doctor.py", "edit.py", "events.py",
     "fsutil.py",
     "goals.py", "images.py", "lifecycle.py", "lsp.py", "manual.py", "memory.py", "mcp_server.py", "models.py",
-    "netproxy.py", "pack.py", "permissions.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py",
+    "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py",
     "run.py", "router.py", "sandbox.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "verify.py", "worker.py",
 )
 _REQUIRED_FILTERS = (

@@ -1489,6 +1489,9 @@ def run_task(root: Path, tid: str) -> None:
     except OSError:
         pass
     brief_txt, resume_txt = packed.brief, packed.resume
+    if backend == "builtin" and packed.reminder:   # C-22 5.3 (external backends cannot take mid-task messages)
+        worker.reminder = packed.reminder
+        worker.reminder_rounds = _pack.settings(cfg).get("reminder_rounds")
     if t.get("resumes"):
         events.emit("resumed", step=worker.rounds, resume=t["resumes"])
     code = None
@@ -1938,6 +1941,28 @@ def _attribute_memory(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
         pass
 
 
+PAGE_REFRESH_EVERY = 10
+
+
+def _maybe_queue_page_refresh(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
+    """C-22 5.1: every 10 verified passes, queue a 'refresh the project pages' note for the curator (no model call)."""
+    if not (t.get("status") == "done" and (rep.get("verdict") or t.get("verdict")) == "pass"):
+        return
+    try:
+        p = ctx.state("state") / "verified-passes.json"
+        try:
+            n = int(json.loads(p.read_text()).get("count", 0)) + 1
+        except (FileNotFoundError, ValueError):
+            n = 1
+        atomic_write(p, json.dumps({"count": n}).encode("utf-8"))
+        if n % PAGE_REFRESH_EVERY == 0:
+            q = ctx.state("curator", "queue") / "refresh-pages.json"
+            atomic_write(q, json.dumps({"reason": f"{n} verified passes since tracking began",
+                                        "task": t["id"], "next": "agentkit memory curate --pages"}).encode("utf-8"))
+    except (OSError, AKError):
+        pass
+
+
 def learn(root: Path, t: dict) -> None:
     if t.get("learned"):
         return
@@ -1950,6 +1975,7 @@ def learn(root: Path, t: dict) -> None:
         update(root, t["id"], learned=True)
         return  # never learn from a run that looks like cheating
     _attribute_memory(root, ctx, t, rep)
+    _maybe_queue_page_refresh(root, ctx, t, rep)
     stats_p = ctx.state("state") / "model-stats.json"
     try:
         stats = json.loads(stats_p.read_text())
