@@ -967,7 +967,7 @@ def _acceptance_sha(acc: dict) -> str:
     return hashlib.sha256(json.dumps(acc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _mount_reading(ctx: Ctx, a) -> tuple[str, list, list]:
+def _mount_reading(ctx: Ctx, a, packed_mounts: bool = False) -> tuple[str, list, list]:
     """Resolve --skill/--doc mounts for task create (H1).
 
     Bundled skill texts and project docs are prepended to the stored goal as
@@ -980,6 +980,7 @@ def _mount_reading(ctx: Ctx, a) -> tuple[str, list, list]:
     docs = getattr(a, "doc", None) or []
     if not skills and not docs:
         return a.goal, [], []
+    # With [pack] enabled the goal stays the user's own words; pack.build selects sections at run time.
     parts = ["MUST-READ (mounted by the supervisor; binding for this task):"]
     skills_meta = []
     for name in skills:
@@ -1003,6 +1004,8 @@ def _mount_reading(ctx: Ctx, a) -> tuple[str, list, list]:
                           "agentkit task create --help", code="AK-USAGE") from None
         docs_meta.append(rel)
         parts.append(f"----- doc: {rel} -----\n{text}")
+    if packed_mounts:
+        return a.goal, skills_meta, docs_meta
     return "\n".join(parts) + f"\n\nGOAL:\n{a.goal}", skills_meta, docs_meta
 
 
@@ -1023,9 +1026,10 @@ def _select_memory_pack(ctx: Ctx, a) -> list:
                 raise AKError(f"unknown memory id '{mid}'", "id not found; see agentkit memory list",
                               "agentkit memory list", code="AK-USAGE") from None
         return list(dict.fromkeys(ids))
+    touched = list(getattr(a, "allow", None) or [])
     if categories:
-        return [m["id"] for m in memory.select_for_task(ctx, a.goal, categories)]
-    return [m["id"] for m in memory.select_for_task(ctx, a.goal)]
+        return [m["id"] for m in memory.select_for_task(ctx, a.goal, categories, touched=touched)]
+    return [m["id"] for m in memory.select_for_task(ctx, a.goal, touched=touched)]
 
 
 def _record_memory_dispatches(ctx: Ctx, ids) -> list:
@@ -1035,10 +1039,15 @@ def _record_memory_dispatches(ctx: Ctx, ids) -> list:
     picked = []
     for mid in ids:
         try:
-            if memory.note_dispatch(ctx, mid) >= 3:
-                picked.append(mid)
+            n = memory.note_dispatch(ctx, mid)
+            m = memory.get(ctx, mid)
         except AKError:
-            pass
+            continue
+        if m.get("evidence") is not None:   # C-22 4.2: v2 entries qualify on evidence, not on being sent
+            if len(m.get("evidence") or []) >= 3 and not m.get("contradicts"):
+                picked.append(mid)
+        elif n >= 3:
+            picked.append(mid)
     return picked
 
 
@@ -1060,7 +1069,10 @@ def create(ctx: Ctx, a) -> dict:
         )
     if not a.goal or not a.goal.strip():
         raise AKError("task needs a goal", "", 'agentkit task create "fix the failing test in calc.py" --check "pytest -q"')
-    goal_text, skills_meta, docs_meta = _mount_reading(ctx, a)
+    from . import pack as _pack
+
+    packed_mounts = _pack.enabled(cfg)
+    goal_text, skills_meta, docs_meta = _mount_reading(ctx, a, packed_mounts)
     root = ctx.root
     mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []))
     if not ctx.is_git or not shutil.which("git"):
@@ -1159,7 +1171,10 @@ def create(ctx: Ctx, a) -> dict:
         raise AKError(f"reviewer '{reviewer}' is the same as the worker",
                       "[tasks] require_distinct_reviewer is on: the reviewer must differ from the worker (self-review is a known false-pass risk)",
                       "agentkit task create --help", code="AK-CONFIG")
-    h = content_hash(goal_text, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
+    hash_goal = goal_text
+    if packed_mounts and (skills_meta or docs_meta):  # mounts are not in the goal text: keep them in the dedup hash
+        hash_goal = goal_text + "\n" + json.dumps([skills_meta, docs_meta], sort_keys=True)
+    h = content_hash(hash_goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs)
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
     acceptance_sha256 = _acceptance_sha(acceptance)
@@ -1220,6 +1235,9 @@ def create(ctx: Ctx, a) -> dict:
             t["skills"] = skills_meta
         if docs_meta:
             t["docs"] = docs_meta
+        if packed_mounts and (skills_meta or docs_meta):
+            t["mounts"] = [{"skill": s["name"], "version": s["version"]} for s in skills_meta] + \
+                          [{"doc": rel} for rel in docs_meta]
         if memory_pack:
             t["memory_pack"] = memory_pack
         if mcp_grants:
@@ -1458,30 +1476,20 @@ def run_task(root: Path, tid: str) -> None:
     capabilities = worker.capabilities()
     update(root, tid, backend_capabilities=capabilities)
     events.emit("backend_capabilities", step=worker.rounds, component=backend, capabilities=capabilities)
-    brief_txt = ""
-    try:
-        b = memory.brief(Ctx(root=root, cwd=root, budget=500))
-        brief_txt = dumps(b.data)
-    except Exception:
-        pass
-    if t.get("memory_pack"):
-        try:
-            pack_budget = int((cfg.get("memory") or {}).get("pack_tokens", 2000))
-            pack = memory.pack_text(Ctx(root=root, cwd=root), t["memory_pack"], pack_budget)
-            if pack:
-                brief_txt += "\n\nMemory pack for this task:\n" + pack
-        except Exception:
-            pass
-    resume_txt = None
-    if t.get("resumes"):
-        if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
-            diff = subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", t["base"], "--"],
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
-            resume_txt = "Continue from the existing worktree and current diff. Do not repeat completed work.\n" + diff[:6000]
-        else:
-            from .worker import resume_context
+    # C-22 P1: the single funnel for worker context (memory, mounts, resume) - every backend takes it from here
+    from . import pack as _pack
 
-            resume_txt = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")})
+    try:
+        packed = _pack.build(root, cfg, t, backend, wt, d)
+    except Exception as e:  # the funnel never blocks a task: fall back to the 0.2.9 assembly
+        packed = _pack.build(root, cfg, t, backend, wt, d, force=False)
+        packed.manifest["fallback"] = f"error: {str(e)[:160]}"
+    try:
+        _pack.write_manifest(d, packed.manifest)
+    except OSError:
+        pass
+    brief_txt, resume_txt = packed.brief, packed.resume
+    if t.get("resumes"):
         events.emit("resumed", step=worker.rounds, resume=t["resumes"])
     code = None
     outcome = None
@@ -1906,6 +1914,30 @@ def verify_task(root: Path, tid: str) -> dict:
 # ---------------------------------------------------------------- auto memory (M-21)
 
 
+def _attribute_memory(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
+    """C-22 4.3 (manager revision): used/helped come from what the prompt carried (pack.json) joined with the
+    verifier's verdict; the worker's own USED_MEMORY line is only the fallback when no manifest exists."""
+    from . import memory
+
+    ids: list = []
+    mp = tpath(root, t["id"]) / "pack.json"
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else None
+    except (OSError, ValueError):
+        man = None
+    if man and man.get("enabled"):
+        ids = [k["id"] for k in man.get("kept") or [] if k.get("zone") in ("memory", "decisions") and k.get("id") != "index"]
+    elif man is not None:
+        ids = list(t.get("memory_pack") or [])
+    else:
+        ids = memory.parse_used_line(t.get("claim") or "")
+    passed = t.get("status") == "done" and (rep.get("verdict") or t.get("verdict")) == "pass"
+    try:
+        memory.record_use(ctx, ids, passed, t["id"])
+    except Exception:
+        pass
+
+
 def learn(root: Path, t: dict) -> None:
     if t.get("learned"):
         return
@@ -1917,6 +1949,7 @@ def learn(root: Path, t: dict) -> None:
     if rep.get("suspicious"):
         update(root, t["id"], learned=True)
         return  # never learn from a run that looks like cheating
+    _attribute_memory(root, ctx, t, rep)
     stats_p = ctx.state("state") / "model-stats.json"
     try:
         stats = json.loads(stats_p.read_text())

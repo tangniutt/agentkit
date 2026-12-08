@@ -130,12 +130,21 @@ def build_parser() -> argparse.ArgumentParser:
     ma.add_argument("--related", action="append")
     ma.add_argument("--anchor", action="append", help="file or file#Symbol; memory goes maybe_stale when it changes")
     ma.add_argument("--id")
+    ma.add_argument("--kind", help="fact|decision|procedure|observation (decision needs --anchor)")
+    ma.add_argument("--abstract", help="L0 one-line summary (default: derived)")
+    ma.add_argument("--overview", help="L1 key points (default: first lines of the body)")
+    ma.add_argument("--applies-to", action="append", help="task type a procedure applies to")
+    ma.add_argument("--no-merge", action="store_true", help="skip the write-time similarity merge")
     mll = ms.add_parser("list")
     mll.add_argument("--category")
     mll.add_argument("--offset", type=int, default=0)
+    mll.add_argument("--since", help="changed on/after: YYYY-MM-DD, ISO time, or 7d / 2w / 12h ago")
+    mll.add_argument("--until", help="changed on/before: YYYY-MM-DD (whole day), ISO time, or 7d / 2w / 12h ago")
     mse = ms.add_parser("search")
     mse.add_argument("query")
     mse.add_argument("--offset", type=int, default=0)
+    mse.add_argument("--since", help="changed on/after (see memory list)")
+    mse.add_argument("--until", help="changed on/before (see memory list)")
     msh = ms.add_parser("show")
     msh.add_argument("id")
     msh.add_argument("--offset", type=int, default=0)
@@ -146,6 +155,8 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--task", help="task id whose report and outcome entry inform the proposal")
     mc.add_argument("--model", help="curator model (default: [memory] curator_model, else the worker default)")
     mc.add_argument("--apply", metavar="FILE", help="apply a proposal file written by a previous curate run")
+    mc.add_argument("--from-git", action="store_true", help="cold start: propose entries mined from git history (no model)")
+    mc.add_argument("--limit", type=int, default=500, help="commits to read with --from-git")
 
     dr = sub.add_parser("doctor", help="self check with fix hints")
     dr.add_argument("--online", action="store_true", help="also call each configured model once")
@@ -383,6 +394,10 @@ def build_parser() -> argparse.ArgumentParser:
     mn.add_argument("--all", action="store_true", help="every command in full (≈4k tokens; may need --budget)")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
 
+    pk = sub.add_parser("pack", help="show the worker context a task gets (memory, mounts, resume) and its manifest")
+    pk.add_argument("--task", required=True, help="task id")
+    pk.add_argument("--raw", action="store_true", help="the uncondensed 0.2.9 assembly instead")
+    pk.add_argument("--manifest", action="store_true", help="print the pack.json manifest")
     sc = sub.add_parser("script", help="sedimented scripts: list|show|verify|store|edit|run|suspend|resume")
     ss = sc.add_subparsers(dest="script_cmd", parser_class=_Parser)
     sl = ss.add_parser("list", help="stored scripts + status")
@@ -432,6 +447,7 @@ def _handlers():
         "logs": _diag("cmd_logs"), "uninstall": _uninstall, "debug-bundle": _diag("cmd_debug_bundle"), "feedback": _diag("cmd_feedback"),
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
         "script": _script,
+        "pack": _pack_cmd,
     }
 
 
@@ -443,6 +459,12 @@ def _manual(ctx, a):
 
 def _mcp(ctx, a):
     return Result({"server": "mcp", "hint": "use agentkit mcp as a subprocess"})
+
+
+def _pack_cmd(ctx, a):
+    from . import pack
+
+    return pack.cmd_pack(ctx, a)
 
 
 def _script(ctx, a):

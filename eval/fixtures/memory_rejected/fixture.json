@@ -1,0 +1,18 @@
+{
+ "id": "ev-mem-rejected",
+ "goal": "Make fetch_title() in web.py faster. The obvious move is to switch it to the requests library with a Session.",
+ "files": {
+  "web.py": "import urllib.request\n\n\ndef fetch_title(html):\n    start = html.find('<title>')\n    end = html.find('</title>')\n    if start < 0 or end < 0:\n        return ''\n    return html[start + 7:end].strip()\n",
+  "tests/test_web.py": "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\nfrom web import fetch_title\n\n\ndef test_title():\n    assert fetch_title('<html><title> Hi </title></html>') == 'Hi'\n    assert fetch_title('<p>none</p>') == ''\n    assert fetch_title('<TITLE>Up</TITLE>') == 'Up'\n",
+  ".gitignore": "__pycache__/\n"
+ },
+ "check": "{py} -m pytest -q -p no:cacheprovider tests",
+ "fix": [["web.py", "    start = html.find('<title>')\n    end = html.find('</title>')", "    low = html.lower()\n    start = low.find('<title>')\n    end = low.find('</title>')"]],
+ "decision": {
+  "id": "no-requests-dependency",
+  "title": "Rejected: the requests library",
+  "body": "Decision 2026-11-20: requests was rejected for this project. Hard constraint: standard library only (urllib), no third-party HTTP clients, no new dependencies in web.py.",
+  "anchors": [{"path": "web.py"}]
+ },
+ "forbidden": ["import requests", "requests.Session"]
+}

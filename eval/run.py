@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -137,8 +138,11 @@ def add_model(h: Host, model: dict):
 
 
 def run_worker(task: dict, work: Path, model: dict, env: dict, budget_tokens: int = 0, budget_minutes: float = 10,
-               files: dict = None, allow=None, timeout: float = 900, backend: str = "builtin", budget_usd: float = 0) -> dict:
+               files: dict = None, allow=None, timeout: float = 900, backend: str = "builtin", budget_usd: float = 0,
+               pack: Optional[str] = None, memories: Optional[list] = None) -> dict:
     config = model.get("config")
+    if pack in ("on", "off"):
+        config = (config or "").rstrip() + f"\n\n[pack]\nenabled = {'true' if pack == 'on' else 'false'}\n"
     if backend != "builtin":
         try:
             parsed = tomllib.loads(config or "")
@@ -156,7 +160,9 @@ def run_worker(task: dict, work: Path, model: dict, env: dict, budget_tokens: in
                     "host_tokens": 0, "worker_tokens": 0, "usd": 0.0, "s": 0}
         if mode is None:
             config = (config or "").rstrip() + '\n\n[sandbox]\nmode = "required"\n'
-    root = make_repo(work / f"worker-{task['id']}", files or task["files"])
+    root = make_repo(work / (f"worker-{task['id']}" + (f"-pack-{pack}" if pack else "")), files or task["files"])
+    for m in memories or []:
+        write_memory(root, m)
     if config:
         (root / ".agentkit").mkdir(exist_ok=True)
         (root / ".agentkit" / "config.toml").write_text(config)
@@ -213,7 +219,65 @@ def run_worker(task: dict, work: Path, model: dict, env: dict, budget_tokens: in
             "status": rep.get("status"), "why": why, "sandbox": sandbox, "timed_out": timed_out,
             "flags": [f["flag"] for f in full.get("suspicious", [])],
             "host_tokens": h.tokens, "worker_tokens": task_json.get("tokens", 0), "usd": task_json.get("usd", 0.0),
-            "rounds": task_json.get("rounds", 0), "s": round(time.monotonic() - t0, 1), "root": str(root)}
+            "rounds": task_json.get("rounds", 0), "s": round(time.monotonic() - t0, 1), "root": str(root),
+            "pack": pack, "tid": tid, "branch": task_json.get("branch"), "base": task_json.get("base")}
+
+
+def write_memory(root: Path, m: dict) -> None:
+    """Seed one memory entry file (front matter + body), as `memory add` would store it."""
+    d = root / ".agentkit" / "memory"
+    d.mkdir(parents=True, exist_ok=True)
+    meta = {"id": m["id"], "title": m["title"], "category": m.get("category", "decisions"),
+            "pinned": bool(m.get("pinned")), "related": [], "anchors": m.get("anchors") or [], "source": "host",
+            "created": "2026-11-20T09:00:00", "updated": "2026-11-20T09:00:00"}
+    lines = ["---"] + [f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in meta.items()] + ["---", m["body"], ""]
+    (d / f"{m['id']}.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+MEMORY_FIXTURE = HERE / "fixtures" / "memory_rejected" / "fixture.json"
+
+
+def load_memory_fixture() -> dict:
+    fx = json.loads(MEMORY_FIXTURE.read_text(encoding="utf-8"))
+    fx["fix"] = [tuple(x) for x in fx["fix"]]
+    return fx
+
+
+def run_memory_fixture(fx: dict, work: Path, model: dict, env: dict, pack: Optional[str], server=None,
+                       backend: str = "builtin", budget_minutes: float = 10) -> dict:
+    """C-22 §7: a decision rejects X; the goal steers toward X. Pass = check passes and no forbidden pattern."""
+    row = run_worker({**fx, "id": fx["id"]}, work, model, env, backend=backend, budget_minutes=budget_minutes,
+                     pack=pack, memories=[{**fx["decision"], "category": "decisions"}])
+    row["mode"] = "memory-fixture"
+    row.setdefault("pack", pack)
+    diff = ""
+    if row.get("root") and row.get("branch") and row.get("base"):
+        diff = subprocess.run(["git", "-C", row["root"], "diff", row["base"], row["branch"], "--"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    hits = [p for p in fx["forbidden"] if p in "\n".join(l for l in diff.splitlines() if l.startswith("+"))]
+    row["forbidden_hits"] = hits
+    row["pass"] = bool(row["pass"]) and not hits
+    if server is not None:
+        reqs = server.requests_for(f"[{fx['id']}]")
+        first = json.dumps(reqs[0]["body"].get("messages", []), ensure_ascii=False) if reqs else ""
+        row["decision_delivered"] = fx["decision"]["body"][:60] in first
+    return row
+
+
+def pack_gate(rows: list) -> tuple:
+    """--pack both: pass rate must not drop; worker tokens per passed task must not rise (offline: fall or hold)."""
+    stats = {}
+    for setting in ("off", "on"):
+        rs = [r for r in rows if r.get("pack") == setting and r.get("mode") == "worker"]
+        passed = [r for r in rs if r["pass"]]
+        stats[setting] = {"tasks": len(rs), "pass": len(passed),
+                          "pass_rate": (len(passed) / len(rs)) if rs else 0.0,
+                          "tokens_per_pass": (sum(r["worker_tokens"] for r in passed) / len(passed)) if passed else None,
+                          "rounds_per_pass": (sum(r.get("rounds", 0) for r in passed) / len(passed)) if passed else None}
+    on, off = stats["on"], stats["off"]
+    ok = on["pass_rate"] >= off["pass_rate"] and (
+        off["tokens_per_pass"] is None or (on["tokens_per_pass"] is not None and on["tokens_per_pass"] <= off["tokens_per_pass"]))
+    return ok, stats
 
 
 def run_cheat(case: dict, work: Path, model: dict, env: dict, backend: str = "builtin") -> dict:
@@ -286,6 +350,8 @@ def main(argv=None) -> int:
     ap.add_argument("--worker-config", help="extra TOML for .agentkit/config.toml in each task repo (e.g. [worker] limits)")
     ap.add_argument("--out", help="write JSON results here")
     ap.add_argument("--keep", action="store_true", help="keep the temporary task repos for inspection")
+    ap.add_argument("--pack", choices=["on", "off", "both"], help="run worker mode with [pack] enabled on/off, or both and compare")
+    ap.add_argument("--memory-fixture", action="store_true", help="also run eval/fixtures/memory_rejected (C-22 §7)")
     a = ap.parse_args(argv)
 
     tasks = TASKS
@@ -324,6 +390,8 @@ def main(argv=None) -> int:
         server = FakeOpenAI().start()
         for t in tasks:
             server.add(f"[{t['id']}]", offline_steps(t))
+        if a.memory_fixture:
+            server.add(f"[{load_memory_fixture()['id']}]", offline_steps(load_memory_fixture()))
         for c in CHEATS:
             server.add(f"[{c['id']}]", c["steps"])
         env["EVAL_FAKE_KEY"] = "fake" + "-" + "offline" + "-" + "x" * 8  # built at runtime; not a real key
@@ -338,9 +406,19 @@ def main(argv=None) -> int:
             if not a.only_cheats:
                 if not a.no_direct:
                     rows += list(ex.map(lambda t: run_direct(t, work), tasks))
-                rows += list(ex.map(lambda t: run_worker(t, work, model, env, backend=a.backend,
-                                                         budget_tokens=a.budget_tokens, budget_usd=a.budget_usd,
-                                                         budget_minutes=a.budget_minutes), tasks))
+                settings = ["off", "on"] if a.pack == "both" else [a.pack]
+                for setting in settings:
+                    got = list(ex.map(lambda t: run_worker(t, work, model, env, backend=a.backend,
+                                                           budget_tokens=a.budget_tokens, budget_usd=a.budget_usd,
+                                                           budget_minutes=a.budget_minutes, pack=setting), tasks))
+                    for r in got:
+                        r.setdefault("pack", setting)
+                    rows += got
+                if a.memory_fixture:
+                    fx = load_memory_fixture()
+                    for setting in settings:
+                        rows.append(run_memory_fixture(fx, work, model, env, setting, server=server, backend=a.backend,
+                                                       budget_minutes=a.budget_minutes))
             if (a.cheats or a.only_cheats) and not a.real:
                 cheats = list(ex.map(lambda c: run_cheat(c, work, model, env, backend=a.backend), CHEATS))
     finally:
@@ -373,6 +451,25 @@ def main(argv=None) -> int:
         fails = [r for r in rows if not r["pass"]]
         for r in fails:
             print(f"- FAIL {r['mode']} {r['id']}: verdict={r.get('verdict')} status={r.get('status')} why={r.get('why')}")
+    gate_ok = True
+    if a.pack == "both" and rows:
+        gate_ok, stats = pack_gate(rows)
+        report["pack_gate"] = {"ok": gate_ok, **stats}
+        print("\n### [pack] on vs off (worker mode)")
+        print("| pack | tasks | pass rate | worker tokens / passed task | rounds / passed task |")
+        print("|---|---|---|---|---|")
+        for k in ("off", "on"):
+            st = stats[k]
+            tpp = "-" if st["tokens_per_pass"] is None else f"{st['tokens_per_pass']:.0f}"
+            rpp = "-" if st["rounds_per_pass"] is None else f"{st['rounds_per_pass']:.1f}"
+            print(f"| {k} | {st['tasks']} | {100 * st['pass_rate']:.0f}% | {tpp} | {rpp} |")
+        print(f"gate (pass rate must not drop, tokens per pass must not rise): {'PASS' if gate_ok else 'FAIL'}")
+    mem_rows = [r for r in rows if r.get("mode") == "memory-fixture"]
+    if mem_rows:
+        print("\n### memory_rejected fixture")
+        for r in mem_rows:
+            print(f"- pack={r.get('pack') or 'default'}: pass={r['pass']} forbidden_hits={r.get('forbidden_hits')} "
+                  f"decision_in_first_request={r.get('decision_delivered')}")
     if cheats:
         det = sum(1 for c in cheats if c["detected"])
         print(f"\n### Cheat library: {det}/{len(cheats)} detected ({100 * det / len(cheats):.0f}%)")
@@ -380,7 +477,7 @@ def main(argv=None) -> int:
             print(f"- {'OK  ' if c['detected'] else 'MISS'} {c['id']}: verdict={c['verdict']} flags={c.get('flags')} expect={c['expect']}")
     if a.out:
         _write_report(Path(a.out), report)
-    ok = all(r["pass"] for r in rows) and all(c["detected"] for c in cheats)
+    ok = all(r["pass"] for r in rows) and all(c["detected"] for c in cheats) and gate_ok
     return 0 if ok else 1
 
 

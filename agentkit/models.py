@@ -389,9 +389,13 @@ def usage_of(resp: dict, messages: list, extra_tokens: int = 0) -> tuple:
     tin = u.get("prompt_tokens")
     tout = u.get("completion_tokens")
     if tin is None:
-        tin = len(json.dumps(messages)) // 4 + int(extra_tokens)
+        from .tokens import estimate_json
+
+        tin = estimate_json(messages) + int(extra_tokens)
     if tout is None:
-        tout = len(json.dumps(resp["choices"][0]["message"])) // 4
+        from .tokens import estimate_json
+
+        tout = estimate_json(resp["choices"][0]["message"])
     return int(tin), int(tout)
 
 

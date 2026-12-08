@@ -71,7 +71,7 @@ SPEC: dict = {
     "verify": {"do": "checks in clean copy", "out": "verdict,checks,changed,suspicious,cost,receipt?,code?",
                "err": ["AK-VERIFY-NOCHECK", "AK-VERIFY-INVALID", "AK-RUN-DENIED", "AK-GIT", "AK-DISK-FULL"],
                "fx": ["exec"], "ex": "agentkit verify --check 'pytest -q'"},
-    "memory add": {"do": "save a memory", "out": "id,category,pinned,anchors", "err": ["AK-MEMORY"], "fx": ["state"],
+    "memory add": {"do": "save a memory", "out": "id,category,pinned,anchors,masked?,merged_into?", "err": ["AK-MEMORY"], "fx": ["state"],
                    "ex": "agentkit memory add 'run tests' 'pytest -q' -c tools-models"},
     "memory list": {"do": "list memories", "out": "total,offset,memories['id: title [category]']", "err": ["AK-MEMORY"],
                     "fx": ["ro"], "ex": "agentkit memory list"},
@@ -140,6 +140,8 @@ SPEC: dict = {
     "credential": {"do": "grant metadata; no secrets",
                    "out": "grant,binding,active? | revocation_id", "err": ["AK-CONFIG"],
                    "fx": ["state"], "ex": "agentkit credential show t1"},
+    "pack": {"do": "worker context + manifest", "out": "task,enabled,tokens,brief,resume? | manifest",
+             "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
     "script list": {"do": "stored scripts", "out": "total,scripts", "err": [], "fx": ["ro"], "ex": "agentkit script list"},
     "script show": {"do": "metadata + track record", "out": "name,status,verified_at,runs,failures,fixtures",
                     "err": ["AK-SCRIPT-UNKNOWN"], "fx": ["ro"], "ex": "agentkit script show health"},
@@ -224,11 +226,10 @@ QUICK_START = [
 ]
 
 MODES = {
-    "direct": "you read/edit/run, no model needed; every byte costs YOUR (expensive) tokens. "
-              "Choose for small/precise edits, hard reasoning, or when workers keep failing.",
-    "delegate": "task create: a cheap/free worker spends its tokens in an isolated worktree; you pay ~200-600 "
-                "(create + wait + report). Choose for clear goals with a test check, multi-file or exploratory work. "
-                "Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
+    "direct": "you read/edit/run; every byte costs YOUR (expensive) tokens. For small/precise edits, hard reasoning, "
+              "or when workers keep failing.",
+    "delegate": "task create: a cheap worker spends its tokens in a worktree; you pay ~200-600. For clear goals with a "
+                "test check. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
     "hybrid": "hard part direct, rest delegated; trust the verifier, never the worker's claim.",
 }
 
@@ -246,12 +247,11 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
            "AK-VERIFY-INVALID", "AK-VERIFY-SUSPICIOUS", "AK-BUDGET", "AK-WORKER-STUCK", "AK-TASK-INTERRUPTED",
            "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-STALE", "AK-RUN-DENIED", "AK-INTERNAL"]
 
-COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); lines with "
-               "error/fail/assert/traceback are never dropped. Unfiltered (redacted) text: logs RUN --raw "
-               "(RUN = filtered.raw or a check's log), or run --raw. Worker context: repeats become same_as_turn; "
-               "old ones age to one-line summaries. Tune in .agentkit/config.toml [compress].")
+COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/"
+               "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: "
+               "repeats -> same_as_turn, old turns -> one-line summaries. Tune [compress] in .agentkit/config.toml.")
 
-NOTATION = "args: name:type, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
+NOTATION = "args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
 
 
@@ -327,9 +327,10 @@ def arg_info(p: argparse.ArgumentParser) -> list:
 
 
 def compact_arg(d: dict) -> str:
-    s = d["name"]
-    if d["type"] != "bool":
-        s += ":" + d["type"]
+    if d["type"] == "bool":
+        s = f"[{d['name']}]"   # a flag
+    else:
+        s = d["name"] + ("" if d["type"] == "str" else ":" + d["type"])  # str is implicit
     if d.get("nargs") not in (None, "1"):
         s += d["nargs"]
     if "default" in d:

@@ -21,6 +21,7 @@ from typing import Optional
 from . import memory, tasks
 from .core import AKError, Ctx, atomic_write, dumps
 from .redact import redact_text
+from .secretscan import scan as _secret_scan
 
 BODY_CHARS = 400
 MAX_TOKENS = 2000
@@ -44,6 +45,8 @@ Memory rules:
 - Prefer update over add; delete entries that a newer entry supersedes.
 - Every proposed entry carries evidence: "single" (seen once) or "verified" (reproduced).
 - Do not invent memory ids; update/delete ids must exist in the inventory.
+- Track record (used = prompts that carried the entry, helped = of those, verified passes): used >= 5 and
+  helped/used < 0.2 -> propose rewriting or deleting it; helped >= 3 -> propose pinning it.
 
 Observation triggers (record only what the evidence shows):
 (a) correction: the user or manager corrected an approach.
@@ -82,6 +85,8 @@ def _entry_brief(ctx: Ctx, m: dict) -> dict:
     return {
         "id": m.get("id", ""), "title": m.get("title", ""), "category": m.get("category", ""),
         "pinned": bool(m.get("pinned")), "dispatches": int(m.get("dispatches") or 0),
+        "used": int(m.get("used") or 0), "helped": int(m.get("helped") or 0),
+        "evidence": len(m.get("evidence") or []), "kind": m.get("kind") or "fact",
         "updated": m.get("updated"), "stale_anchors": memory.stale_anchors(ctx, m),
         "body": _clip(m.get("body", ""), BODY_CHARS),
     }
@@ -408,7 +413,7 @@ def _redact_obj(obj):
         return {k: _redact_obj(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_redact_obj(v) for v in obj]
-    return redact_text(obj) if isinstance(obj, str) else obj
+    return redact_text(_secret_scan(obj)[0]) if isinstance(obj, str) else obj
 
 
 def _redact_action(a: dict) -> dict:
@@ -453,10 +458,10 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
             continue
         try:
             if op == "add":
-                memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator")
+                m = memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator")
             elif op == "update":
-                memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
-                                    category=a.get("category"))
+                m = memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
+                                        category=a.get("category"))
             else:
                 mp = memory._memory_path(ctx, a["id"])
                 if not mp.exists():
@@ -466,7 +471,10 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
         except (AKError, OSError) as e:
             skipped.append({"op": op, "id": a.get("id"), "why": _clip(e, 200)})
             continue
-        applied.append({"op": op, "id": a.get("id")})
+        row = {"op": op, "id": a.get("id")}
+        if op in ("add", "update") and m.get("masked"):
+            row["masked"] = m["masked"]
+        applied.append(row)
     doc["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     doc["applied"] = len(applied)
     doc["skipped_count"] = len(skipped)
