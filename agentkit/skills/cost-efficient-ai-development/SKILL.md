@@ -1,6 +1,6 @@
 ---
 name: cost-efficient-ai-development
-description: 跨厂商的 AI 编程成本优化与智能模型调度工作流。用于任务难度与风险分级、模型能力评估、先低成本执行再按证据升级、Planner/Implementer/Reviewer 分层、Token/预算控制、验证成功率与每成功任务成本统计，以及建立可复现的 Skill eval。适用于用户要求省钱、选模型、动态升级、比较模型或优化 AI 编程质量与成本时。
+description: Cross-vendor AI coding cost optimization and intelligent model routing workflow. For grading task difficulty and risk, assessing model capability, executing at low cost first and escalating on evidence, Planner/Implementer/Reviewer layering, token and budget control, tracking verified success rate and cost per successful task, and building reproducible Skill evals. Use when the user wants to save money, choose a model, escalate dynamically, compare models, or optimize AI coding quality and cost.
 ---
 
 # AI 编程成本优化与智能模型调度专家
