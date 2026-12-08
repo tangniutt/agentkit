@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4856 tokens).
+JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4873 tokens).
 
 ## Quick start (supervisor)
 
@@ -333,8 +333,13 @@ save a memory
 | `--related` | str |  | repeatable |
 | `--anchor` | str |  | repeatable; file or file#Symbol; memory goes maybe_stale when it changes |
 | `--id` | str |  |  |
+| `--kind` | str |  | fact\|decision\|procedure\|observation (decision needs --anchor) |
+| `--abstract` | str |  | L0 one-line summary (default: derived) |
+| `--overview` | str |  | L1 key points (default: first lines of the body) |
+| `--applies-to` | str |  | repeatable; task type a procedure applies to |
+| `--no-merge` | bool |  | skip the write-time similarity merge |
 
-- **Output `data`:** `id,category,pinned,anchors,masked?`
+- **Output `data`:** `id,category,pinned,anchors,masked?,merged_into?`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)
 - **Side effects:** state
 - **Example:** `agentkit memory add 'run tests' 'pytest -q' -c tools-models`

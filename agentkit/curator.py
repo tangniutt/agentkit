@@ -45,6 +45,8 @@ Memory rules:
 - Prefer update over add; delete entries that a newer entry supersedes.
 - Every proposed entry carries evidence: "single" (seen once) or "verified" (reproduced).
 - Do not invent memory ids; update/delete ids must exist in the inventory.
+- Track record (used = prompts that carried the entry, helped = of those, verified passes): used >= 5 and
+  helped/used < 0.2 -> propose rewriting or deleting it; helped >= 3 -> propose pinning it.
 
 Observation triggers (record only what the evidence shows):
 (a) correction: the user or manager corrected an approach.
@@ -83,6 +85,8 @@ def _entry_brief(ctx: Ctx, m: dict) -> dict:
     return {
         "id": m.get("id", ""), "title": m.get("title", ""), "category": m.get("category", ""),
         "pinned": bool(m.get("pinned")), "dispatches": int(m.get("dispatches") or 0),
+        "used": int(m.get("used") or 0), "helped": int(m.get("helped") or 0),
+        "evidence": len(m.get("evidence") or []), "kind": m.get("kind") or "fact",
         "updated": m.get("updated"), "stale_anchors": memory.stale_anchors(ctx, m),
         "body": _clip(m.get("body", ""), BODY_CHARS),
     }

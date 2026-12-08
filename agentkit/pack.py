@@ -248,6 +248,8 @@ def _entry_text(m: dict) -> str:
 
 
 def _entry_l1(m: dict) -> str:
+    if m.get("overview"):
+        return f"## {m.get('title', '')} ({m['id']})\n{_clean(m['overview'])}"
     body = _clean(m.get("body", ""))
     lines = body.splitlines()[:4]
     short = "\n".join(lines)[:400]
@@ -256,7 +258,18 @@ def _entry_l1(m: dict) -> str:
 
 
 def _entry_l0(m: dict) -> str:
-    return f"- {m['id']}: {m.get('title', '')} [{m.get('category', '')}]"
+    kind = m.get("kind")
+    tag = m.get("category", "")
+    if kind == "observation":
+        tag = f"observation ×{len(m.get('evidence') or [])}"
+    elif kind and kind != "fact":
+        tag = f"{tag}/{kind}"
+    return f"- {m['id']}: {m.get('abstract') or m.get('title', '')} [{tag}]"
+
+
+def _weak_observation(m: dict) -> bool:
+    """C-22 4.2: an induced conclusion with fewer than 3 supporting tasks is listed, never injected."""
+    return m.get("kind") == "observation" and len(m.get("evidence") or []) < 3
 
 
 # ---------------------------------------------------------------- budget fill
@@ -394,7 +407,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                                     "; ".join(r["id"].split(":", 1)[-1] for r in left) + ")", must=True, level="L0"))
 
     # memory: decisions (anchor-forced), pinned, task pack, then an index of the rest
-    mems = memory.load_all(ctx)
+    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by")]
     by_id = {m["id"]: m for m in mems}
     pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
     dec_items, mem_items = [], []
@@ -407,8 +420,9 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                   m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))])
         dec_items.append(it)
         used_ids.add(m["id"])
-    for rank, m in enumerate([by_id[i] for i in pack_ids if i not in used_ids] +
-                             [m for m in mems if m.get("pinned") and m["id"] not in used_ids and m["id"] not in pack_ids]):
+    for rank, m in enumerate([by_id[i] for i in pack_ids if i not in used_ids and not _weak_observation(by_id[i])] +
+                             [m for m in mems if m.get("pinned") and m["id"] not in used_ids and m["id"] not in pack_ids
+                              and not _weak_observation(m)]):
         score = 10.0 - rank * 0.1 if m["id"] in pack_ids else 5.0 - rank * 0.01
         mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", m["id"],
                               alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))

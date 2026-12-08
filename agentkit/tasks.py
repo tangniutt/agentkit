@@ -1026,9 +1026,10 @@ def _select_memory_pack(ctx: Ctx, a) -> list:
                 raise AKError(f"unknown memory id '{mid}'", "id not found; see agentkit memory list",
                               "agentkit memory list", code="AK-USAGE") from None
         return list(dict.fromkeys(ids))
+    touched = list(getattr(a, "allow", None) or [])
     if categories:
-        return [m["id"] for m in memory.select_for_task(ctx, a.goal, categories)]
-    return [m["id"] for m in memory.select_for_task(ctx, a.goal)]
+        return [m["id"] for m in memory.select_for_task(ctx, a.goal, categories, touched=touched)]
+    return [m["id"] for m in memory.select_for_task(ctx, a.goal, touched=touched)]
 
 
 def _record_memory_dispatches(ctx: Ctx, ids) -> list:
@@ -1038,10 +1039,15 @@ def _record_memory_dispatches(ctx: Ctx, ids) -> list:
     picked = []
     for mid in ids:
         try:
-            if memory.note_dispatch(ctx, mid) >= 3:
-                picked.append(mid)
+            n = memory.note_dispatch(ctx, mid)
+            m = memory.get(ctx, mid)
         except AKError:
-            pass
+            continue
+        if m.get("evidence") is not None:   # C-22 4.2: v2 entries qualify on evidence, not on being sent
+            if len(m.get("evidence") or []) >= 3 and not m.get("contradicts"):
+                picked.append(mid)
+        elif n >= 3:
+            picked.append(mid)
     return picked
 
 
@@ -1908,6 +1914,30 @@ def verify_task(root: Path, tid: str) -> dict:
 # ---------------------------------------------------------------- auto memory (M-21)
 
 
+def _attribute_memory(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
+    """C-22 4.3 (manager revision): used/helped come from what the prompt carried (pack.json) joined with the
+    verifier's verdict; the worker's own USED_MEMORY line is only the fallback when no manifest exists."""
+    from . import memory
+
+    ids: list = []
+    mp = tpath(root, t["id"]) / "pack.json"
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else None
+    except (OSError, ValueError):
+        man = None
+    if man and man.get("enabled"):
+        ids = [k["id"] for k in man.get("kept") or [] if k.get("zone") in ("memory", "decisions") and k.get("id") != "index"]
+    elif man is not None:
+        ids = list(t.get("memory_pack") or [])
+    else:
+        ids = memory.parse_used_line(t.get("claim") or "")
+    passed = t.get("status") == "done" and (rep.get("verdict") or t.get("verdict")) == "pass"
+    try:
+        memory.record_use(ctx, ids, passed, t["id"])
+    except Exception:
+        pass
+
+
 def learn(root: Path, t: dict) -> None:
     if t.get("learned"):
         return
@@ -1919,6 +1949,7 @@ def learn(root: Path, t: dict) -> None:
     if rep.get("suspicious"):
         update(root, t["id"], learned=True)
         return  # never learn from a run that looks like cheating
+    _attribute_memory(root, ctx, t, rep)
     stats_p = ctx.state("state") / "model-stats.json"
     try:
         stats = json.loads(stats_p.read_text())

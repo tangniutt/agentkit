@@ -24,6 +24,12 @@ from .symbols import find_symbol
 
 CATEGORIES = ("project-info", "conventions", "lessons", "tools-models", "preferences", "decisions")
 BRIEF_TOKENS = 500
+KINDS = ("fact", "decision", "procedure", "observation")
+# C-22 3.2: optional v2 front matter, written only when set (old files parse and round-trip unchanged)
+V2_FIELDS = ("kind", "abstract", "overview", "evidence", "contradicts", "supersedes", "superseded_by", "used", "helped",
+             "applies_to")
+MERGE_THRESHOLD = 0.8
+PROPOSE_THRESHOLD = 0.5
 _ID_RE = re.compile(r"[\w-]{1,80}\Z", re.UNICODE)
 
 
@@ -65,7 +71,8 @@ def _memory_path(ctx: Ctx, mid: str) -> Path:
 
 
 def _write(ctx: Ctx, m: dict):
-    keys = ["id", "title", "category", "pinned", "related", "anchors", "source", "created", "updated", "dispatches"]
+    keys = ["id", "title", "category", "pinned", "related", "anchors", "source", "created", "updated", "dispatches",
+            *V2_FIELDS]
     lines = ["---"]
     for k in keys:
         if k in m and m[k] is not None:
@@ -182,14 +189,117 @@ def _mask(ctx: Ctx, mid: str, **fields) -> tuple:
     return out, found
 
 
+def _l0(title: str, body: str) -> str:
+    t = " ".join(str(title or "").split())
+    if len(t) >= 12:
+        return t[:80]
+    first = re.split(r"(?<=[.!?。！？])\s", " ".join(str(body or "").split()), maxsplit=1)[0]
+    return (first or t)[:80]
+
+
+def _l1(body: str) -> str:
+    lines = [ln.strip() for ln in str(body or "").splitlines() if ln.strip()]
+    return "\n".join(lines[:3])[:400]
+
+
+def _tokset(text: str) -> set:
+    return {w.lower() for w in re.findall(r"\w+", str(text), flags=re.UNICODE) if len(w) > 1 or not w.isascii()}
+
+
+def jaccard(a: str, b: str) -> float:
+    x, y = _tokset(a), _tokset(b)
+    if not x and not y:
+        return 1.0
+    return len(x & y) / len(x | y) if (x | y) else 0.0
+
+
+def _anchor_set(anchors) -> set:
+    out = set()
+    for a in anchors or []:
+        if isinstance(a, dict) and a.get("path"):
+            out.add(str(a["path"]))
+        elif isinstance(a, str):
+            out.add(a.split("#")[0])
+    return out
+
+
+def similar(ctx: Ctx, title: str, body: str, category: str, top: int = 3) -> list:
+    """[(jaccard, entry)] for the closest entries in the same category (FTS candidates, grep fallback)."""
+    mems = [m for m in load_all(ctx) if m.get("category") == category and not m.get("superseded_by")]
+    if not mems:
+        return []
+    rows = _fts_search(ctx, mems, title + " " + body)
+    if rows is None:
+        rows = _grep_search(mems, title + " " + body)
+    by_id = {m["id"]: m for m in mems}
+    cands = [by_id[r[0]] for r in rows if r[0] in by_id][:top]
+    text = f"{title}\n{body}"
+    return sorted(((jaccard(text, f"{m.get('title', '')}\n{m.get('body', '')}"), m) for m in cands),
+                  key=lambda x: -x[0])
+
+
+def _merge_proposal(ctx: Ctx, new_id: str, other: dict, score: float, why: str) -> str:
+    from .curator import _proposal_path, _utc_now
+
+    doc = {"created_at": _utc_now(), "task": None, "model": None, "source": "write-time-merge",
+           "actions": [{"op": "update", "id": other["id"], "body": f"{other.get('body', '').rstrip()}\n\n(merged from {new_id})",
+                        "reason": f"similar to {new_id} (jaccard {score:.2f}); {why}"},
+                       {"op": "delete", "id": new_id, "reason": f"merge into {other['id']}"}],
+           "invalid": [], "observations": [], "skill_suggestions": [],
+           "notes": "write-time merge proposal: review both entries, edit the kept one, then apply"}
+    path = _proposal_path(ctx, "merge")
+    atomic_write(path, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
+    return ctx.rel(path)
+
+
 def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=None, anchors=None,
-        mid: Optional[str] = None, source="host") -> dict:
+        mid: Optional[str] = None, source="host", kind: Optional[str] = None, abstract: Optional[str] = None,
+        overview: Optional[str] = None, applies_to=None, evidence_task: Optional[str] = None,
+        merge: bool = True) -> dict:
     if category not in CATEGORIES:
         raise AKError(f"bad category: {category}", f"use one of {', '.join(CATEGORIES)}", None)
+    if kind is not None and kind not in KINDS:
+        raise AKError(f"bad kind: {kind}", f"use one of {', '.join(KINDS)}", None, code="AK-USAGE")
+    if kind == "decision" and not anchors:
+        raise AKError("a decision needs an anchor", "pass --anchor FILE or FILE#Symbol: the code the decision binds",
+                      "agentkit memory add TITLE BODY -c decisions --kind decision --anchor src/x.py", code="AK-USAGE")
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    explicit_id = mid is not None
     mid = mid or slugify(title)
+    made_anchors = [make_anchor(ctx, a) for a in (anchors or [])]
+    merged_note = None
+    # C-22 4.1 write-time merge: only for new host/curator entries without an explicit id
+    if merge and not explicit_id and source != "auto" and not _memory_path(ctx, mid).exists():
+        thr = MERGE_THRESHOLD
+        try:
+            thr = float(((getattr(ctx, "config", None) or {}).get("memory") or {}).get("merge_threshold", thr))
+        except (TypeError, ValueError):
+            pass
+        best = similar(ctx, title, body, category)
+        if best:
+            score, other = best[0]
+            same_kind = (other.get("kind") or "fact") == (kind or "fact")
+            overlap = bool(_anchor_set(other.get("anchors")) & _anchor_set(made_anchors))
+            if score >= thr and same_kind and overlap:
+                m = update_entry(ctx, other["id"], body=body)
+                ev = list(m.get("evidence") or [])
+                if evidence_task and evidence_task not in ev:
+                    ev.append(evidence_task)
+                m["evidence"] = ev
+                m["merges"] = int(m.get("merges") or 0) + 1
+                m.pop("masked", None)
+                _write(ctx, {k: v for k, v in m.items() if k != "merges"})
+                m["merged_into"] = other["id"]
+                m["similarity"] = round(score, 2)
+                return m
+            if score >= PROPOSE_THRESHOLD:
+                why = ("same kind and shared anchors required for an automatic merge" if score >= thr
+                       else "medium similarity")
+                merged_note = {"similar_to": other["id"], "similarity": round(score, 2),
+                               "proposal": _merge_proposal(ctx, mid, other, score, why)}
     existing = _memory_path(ctx, mid)
     created = now
+    old = None
     if existing.exists():
         old = _parse(existing)
         if old.get("title") == title or mid == old.get("id"):
@@ -197,13 +307,59 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
     clean, masked = _mask(ctx, mid, title=title, body=body)
     m = {
         "id": mid, "title": clean["title"], "category": category, "pinned": bool(pinned),
-        "related": related or [], "anchors": [make_anchor(ctx, a) for a in (anchors or [])],
+        "related": related or [], "anchors": made_anchors,
         "source": source, "created": created, "updated": now, "body": clean["body"],
     }
+    if old:  # keep the track record of an entry that is rewritten in place (auto entries, explicit ids)
+        for k in ("evidence", "contradicts", "supersedes", "superseded_by", "used", "helped", "kind", "applies_to"):
+            if old.get(k) is not None:
+                m[k] = old[k]
+    if kind is not None:
+        m["kind"] = kind
+    if applies_to:
+        m["applies_to"] = list(applies_to)
+    if evidence_task:
+        m["evidence"] = list(dict.fromkeys(list(m.get("evidence") or []) + [evidence_task]))
+    if abstract is not None or overview is not None or kind is not None:
+        m["abstract"] = (abstract if abstract is not None else _l0(m["title"], m["body"]))[:80]
+        m["overview"] = (overview if overview is not None else _l1(m["body"]))[:400]
     _write(ctx, m)
     if masked:
         m["masked"] = masked
+    if merged_note:
+        m["merge"] = merged_note
     return m
+
+
+def record_use(ctx: Ctx, ids, passed: bool, task_id: Optional[str] = None) -> list:
+    """C-22 4.3: count that a task's prompt carried these entries (used) and whether it passed (helped).
+
+    Counters only; title/body/updated stay untouched."""
+    done = []
+    for mid in dict.fromkeys(ids or []):
+        try:
+            m = get(ctx, mid)
+        except AKError:
+            continue
+        m["used"] = int(m.get("used") or 0) + 1
+        if passed:
+            m["helped"] = int(m.get("helped") or 0) + 1
+            if task_id:
+                m["evidence"] = list(dict.fromkeys(list(m.get("evidence") or []) + [task_id]))
+        _write(ctx, m)
+        done.append(mid)
+    return done
+
+
+_USED_RE = re.compile(r"^\s*USED_MEMORY:\s*(.+)$", re.M)
+
+
+def parse_used_line(text: str) -> list:
+    """External-backend fallback: 'USED_MEMORY: id1, id2' in the worker's final message."""
+    out = []
+    for m in _USED_RE.finditer(str(text or "")):
+        out += [x.strip() for x in m.group(1).split(",") if _ID_RE.fullmatch(x.strip() or "-")]
+    return list(dict.fromkeys(out))
 
 
 def update_entry(ctx: Ctx, mid: str, title: Optional[str] = None, body: Optional[str] = None,
@@ -280,11 +436,16 @@ def _grep_search(mems: list, query: str) -> list:
     return [(mid, snip) for _, mid, snip in scored]
 
 
-def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5) -> list:
-    """Rank memories against a task query and return up to `limit` full entry dicts.
+RRF_K = 60
+_QPATH = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.\w{1,8}(?![\w/])")
 
-    Pre-filters by category when given; unmatched entries are dropped."""
-    mems = load_all(ctx)
+
+def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touched=None) -> list:
+    """Rank memories for a task: RRF (k=60) over FTS bm25, anchor hits and recency (C-22 4.4).
+
+    Candidates must match the text (FTS/grep) or hit an anchor; recency only reorders them.
+    Superseded entries never come back. Signature unchanged (touched is optional)."""
+    mems = [m for m in load_all(ctx) if not m.get("superseded_by")]
     if categories:
         wanted = set(categories)
         mems = [m for m in mems if m.get("category") in wanted]
@@ -292,14 +453,27 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5) -> li
     if rows is None:
         rows = _grep_search(mems, query)
     by_id = {m["id"]: m for m in mems}
-    out = []
-    for mid, _snip in rows:
-        m = by_id.get(mid)
-        if m is not None:
-            out.append(m)
-        if len(out) >= limit:
-            break
-    return out
+    fts = [mid for mid, _ in rows if mid in by_id]
+    paths = set(touched or []) | set(_QPATH.findall(str(query or "")))
+
+    def hits(m):
+        n = 0
+        for a in _anchor_set(m.get("anchors")):
+            for p in paths:
+                if a == p or a.startswith(p.rstrip("/") + "/") or p.startswith(a.rstrip("/") + "/") \
+                        or a.endswith("/" + p) or p.endswith("/" + a):
+                    n += 1
+        return n
+
+    anchored = sorted([m["id"] for m in mems if hits(m)], key=lambda i: -hits(by_id[i]))
+    cands = list(dict.fromkeys(fts + anchored))
+    recent = sorted(cands, key=lambda i: str(by_id[i].get("updated") or ""), reverse=True)
+    score: dict = {}
+    for ranking in (fts, anchored, recent):
+        for r, mid in enumerate(ranking):
+            score[mid] = score.get(mid, 0.0) + 1.0 / (RRF_K + r + 1)
+    order = sorted(cands, key=lambda i: (-score[i], fts.index(i) if i in fts else 1e9, i))
+    return [by_id[i] for i in order[:limit]]
 
 
 def _line(ctx: Ctx, m: dict) -> str:
@@ -369,8 +543,15 @@ def cmd_memory(ctx: Ctx, a) -> Result:
     sub = a.mem_cmd
     if sub == "add":
         body = a.body if a.body is not None else sys.stdin.read()
-        m = add(ctx, a.title, body, a.category, a.pin, a.related or [], a.anchor or [], a.id)
+        m = add(ctx, a.title, body, a.category, a.pin, a.related or [], a.anchor or [], a.id,
+                kind=getattr(a, "kind", None), abstract=getattr(a, "abstract", None),
+                overview=getattr(a, "overview", None), applies_to=getattr(a, "applies_to", None),
+                merge=not getattr(a, "no_merge", False))
         out = {"id": m["id"], "category": m["category"], "pinned": m["pinned"], "anchors": m["anchors"]}
+        if m.get("merged_into"):
+            out.update(merged_into=m["merged_into"], similarity=m["similarity"])
+        if m.get("merge"):
+            out["merge_proposal"] = m["merge"]
         if m.get("masked"):
             out["masked"] = m["masked"]
             out["warning"] = "secret-like text was masked before storing; keep keys in env vars, not memory"
@@ -385,6 +566,9 @@ def cmd_memory(ctx: Ctx, a) -> Result:
         m = get(ctx, a.id)
         st = stale_anchors(ctx, m)
         data = {k: m.get(k) for k in ("id", "title", "category", "pinned", "related", "anchors", "updated")}
+        for k in ("kind", "abstract", "evidence", "contradicts", "superseded_by", "used", "helped", "applies_to"):
+            if m.get(k) not in (None, [], ""):
+                data[k] = m[k]
         data["maybe_stale"] = bool(st)
         if st:
             data["stale_anchors"] = st
