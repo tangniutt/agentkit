@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1782 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4966 tokens).
+JSON form: `agentkit manual` (overview, ~1783 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4959 tokens).
 
 ## Quick start (supervisor)
 
@@ -536,8 +536,8 @@ dispatch; --memory, --mcp
 | `--backend` | str | `builtin` | worker backend |
 | `--fresh` | bool |  | no dedupe |
 
-- **Output `data`:** `id,status,deduped,reused?,budget,mcp_grants?,verdict?,warnings?`
-- **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state)
+- **Output `data`:** `id,status,deduped,reused?,budget,mcp_grants?,warnings?,lint?`
+- **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-LINT` (dispatch lint refused the brief ([tasks] lint = "refuse"))
 - **Side effects:** tokens, net, exec, state
 - **Example:** `agentkit task create x --check true --mcp b`
 
@@ -1094,7 +1094,7 @@ new slice plan; --from copies
 - **Output `data`:** `id,status,slices`
 - **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state)
 - **Side effects:** state
-- **Example:** `agentkit plan create 'fix calc' --context 'one line'`
+- **Example:** `agentkit plan create fix`
 
 ### `agentkit plan add`
 
@@ -1113,11 +1113,11 @@ append a slice
 - **Output `data`:** `plan,slice,kind,checks`
 - **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state), `AK-VERIFY-NOCHECK` (verify/task has no check command)
 - **Side effects:** state
-- **Example:** `agentkit plan add p1a2b3c --goal 'fix add' --check 'pytest -q'`
+- **Example:** `agentkit plan add p1a2b3c --goal x --check true`
 
 ### `agentkit plan show`
 
-plans | slices | --slice N prompt
+list | slices | slice prompt
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -1127,7 +1127,7 @@ plans | slices | --slice N prompt
 - **Output `data`:** `id,status,slices,measure?`
 - **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state)
 - **Side effects:** ro
-- **Example:** `agentkit plan show p1a2b3c --slice 1`
+- **Example:** `agentkit plan show`
 
 ### `agentkit plan run`
 
@@ -1150,11 +1150,14 @@ gated slices; retry 2x, halt
 
 ### `agentkit pack`
 
-worker context + manifest
+task context | code evidence
 
 | arg | type | default | notes |
 |---|---|---|---|
-| `--task` | str |  | required; task id |
+| `--task` | str |  | task id |
+| `--query` | str |  | task text for a code evidence pack (file:line passages) |
+| `--tokens` | int | `2000` | evidence pack budget |
+| `--out` | str |  | write the evidence pack here (mount it with task create --doc FILE) |
 | `--raw` | bool |  | the uncondensed 0.2.9 assembly instead |
 | `--manifest` | bool |  | print the pack.json manifest |
 

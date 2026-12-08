@@ -28,10 +28,10 @@ SUMS = "SHA256SUMS"
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _REQUIRED_MODULES = (
     "__init__.py", "__main__.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py",
-    "config.py", "context.py", "core.py", "credentials.py", "curator.py", "diag.py", "doctor.py", "edit.py", "events.py",
+    "config.py", "context.py", "core.py", "credentials.py", "curator.py", "diag.py", "doctor.py", "edit.py", "events.py", "evidence.py",
     "fsutil.py",
     "goals.py", "images.py", "lifecycle.py", "lsp.py", "manual.py", "memory.py", "mcp_server.py", "models.py",
-    "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py",
+    "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py", "resumepack.py",
     "run.py", "router.py", "sandbox.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "verify.py", "worker.py",
 )
 _REQUIRED_FILTERS = (

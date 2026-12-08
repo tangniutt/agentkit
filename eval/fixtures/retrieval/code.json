@@ -1,0 +1,150 @@
+{
+ "queries": [
+  {
+   "q": "CJK aware token estimate function",
+   "relevant": [
+    "agentkit/tokens.py:estimate"
+   ]
+  },
+  {
+   "q": "mask secrets before memory is written",
+   "relevant": [
+    "agentkit/memory.py:_mask",
+    "agentkit/secretscan.py:scan"
+   ]
+  },
+  {
+   "q": "Luhn check for card numbers",
+   "relevant": [
+    "agentkit/secretscan.py:_luhn"
+   ]
+  },
+  {
+   "q": "Chinese resident ID checksum",
+   "relevant": [
+    "agentkit/secretscan.py:_cn_id"
+   ]
+  },
+  {
+   "q": "parse --since and --until time windows",
+   "relevant": [
+    "agentkit/memory.py:parse_when"
+   ]
+  },
+  {
+   "q": "mine git history for commit conventions",
+   "relevant": [
+    "agentkit/coldstart.py:_conventions"
+   ]
+  },
+  {
+   "q": "files that change together co-change pairs",
+   "relevant": [
+    "agentkit/coldstart.py:_cochange"
+   ]
+  },
+  {
+   "q": "split markdown into sections for skill selection",
+   "relevant": [
+    "agentkit/pack.py:split_sections"
+   ]
+  },
+  {
+   "q": "BM25 scores against the goal",
+   "relevant": [
+    "agentkit/pack.py:bm25_scores"
+   ]
+  },
+  {
+   "q": "fill a zone budget keeping must items",
+   "relevant": [
+    "agentkit/pack.py:_fill"
+   ]
+  },
+  {
+   "q": "touched paths from allow list goal and diff",
+   "relevant": [
+    "agentkit/pack.py:touched_paths"
+   ]
+  },
+  {
+   "q": "jaccard similarity between memory entries",
+   "relevant": [
+    "agentkit/memory.py:jaccard"
+   ]
+  },
+  {
+   "q": "count used and helped for memory entries",
+   "relevant": [
+    "agentkit/memory.py:record_use"
+   ]
+  },
+  {
+   "q": "RRF recall select memories for a task",
+   "relevant": [
+    "agentkit/memory.py:select_for_task"
+   ]
+  },
+  {
+   "q": "assemble the goal text of one slice",
+   "relevant": [
+    "agentkit/plans.py:slice_goal"
+   ]
+  },
+  {
+   "q": "advance a plan by one transition accept retry halt",
+   "relevant": [
+    "agentkit/plans.py:step"
+   ]
+  },
+  {
+   "q": "relay card from git diff stat",
+   "relevant": [
+    "agentkit/plans.py:_relay_card"
+   ]
+  },
+  {
+   "q": "verify script fixtures before storing",
+   "relevant": [
+    "agentkit/scripts.py:verify_script",
+    "agentkit/scripts.py:verify_fixture"
+   ]
+  },
+  {
+   "q": "suspend a script after a production failure",
+   "relevant": [
+    "agentkit/scripts.py:_run"
+   ]
+  },
+  {
+   "q": "draft the four project pages",
+   "relevant": [
+    "agentkit/curator.py:build_pages"
+   ]
+  },
+  {
+   "q": "dispatch lint warnings for a brief",
+   "relevant": [
+    "agentkit/tasks.py:dispatch_lint"
+   ]
+  },
+  {
+   "q": "resume pack state summary at segment boundary",
+   "relevant": [
+    "agentkit/resumepack.py:compute"
+   ]
+  },
+  {
+   "q": "render the resume pack text",
+   "relevant": [
+    "agentkit/resumepack.py:render"
+   ]
+  },
+  {
+   "q": "chunk python files by symbol with ast",
+   "relevant": [
+    "agentkit/evidence.py:chunk_python"
+   ]
+  }
+ ]
+}

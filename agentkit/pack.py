@@ -332,7 +332,12 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
                               max_chars=max(6000, budget * 4))
         head = ""
         manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
-    text = head + body
+    from .resumepack import render
+
+    rp = render(t.get("resume_state"))
+    if rp:
+        manifest["resume"]["resume_pack"] = True
+    text = (rp + "\n\n" if rp else "") + head + body
     if estimate(text) > budget:
         note = f"\n(truncated by the resume budget; full diff: git diff {t['base']})"
         cut = len(text)
@@ -533,6 +538,22 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
     from .core import AKError, Result
     from .tasks import load as task_load, tpath
 
+    if getattr(a, "query", None):
+        from . import evidence
+
+        ev = evidence.build(ctx, a.query, max(200, int(a.tokens or 2000)))
+        data = {"query": a.query[:200], "tokens": ev["tokens"], "indexed": ev["indexed"], "passages": ev["passages"]}
+        if a.out:
+            out = ctx.resolve(a.out)
+            atomic_write(out, ev["text"].encode("utf-8"))
+            data["out"] = ctx.rel(out)
+            data["next"] = f"agentkit task create GOAL --doc {ctx.rel(out)} --check CMD"
+        else:
+            data["text"] = ev["text"]
+        return Result(data)
+    if not getattr(a, "task", None):
+        raise AKError("pack needs --task ID or --query TEXT", "", "agentkit pack --query 'fix retry in fetch()'",
+                      code="AK-USAGE")
     try:
         t = task_load(ctx.root, a.task)
     except AKError as e:

@@ -465,6 +465,9 @@ def _grep_search(mems: list, query: str) -> list:
 
 
 RRF_K = 60
+# arm weights, measured on eval/retrieval_bench: recency at full weight drowned the text and anchor arms
+# (recall@5 0.77 vs 0.96 BM25-only); as a tie-breaker it helps
+RRF_WEIGHTS = {"fts": 1.0, "anchor": 1.0, "recency": 0.1}
 _QPATH = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.\w{1,8}(?![\w/])")
 
 
@@ -497,9 +500,9 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
     cands = list(dict.fromkeys(fts + anchored))
     recent = sorted(cands, key=lambda i: str(by_id[i].get("updated") or ""), reverse=True)
     score: dict = {}
-    for ranking in (fts, anchored, recent):
+    for arm, ranking in (("fts", fts), ("anchor", anchored), ("recency", recent)):
         for r, mid in enumerate(ranking):
-            score[mid] = score.get(mid, 0.0) + 1.0 / (RRF_K + r + 1)
+            score[mid] = score.get(mid, 0.0) + RRF_WEIGHTS[arm] / (RRF_K + r + 1)
     order = sorted(cands, key=lambda i: (-score[i], fts.index(i) if i in fts else 1e9, i))
     return [by_id[i] for i in order[:limit]]
 

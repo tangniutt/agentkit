@@ -1,0 +1,118 @@
+# Copyright 2026 tangniutt and contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Smoothness WP4: the resume pack - kill the re-orientation tax.
+
+At every segment boundary (the worker returns: finished, paused, stopped, failed) the runner records a
+compact state summary on the task: files changed so far, the current and next step (from the worker's
+own plan when it made one), and open blockers (the last failing command or error). On resume, pack.py
+puts this summary first in the resume context, so the new session starts editing instead of
+re-surveying. Deterministic, from git + the transcript; no model.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+_STEP_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•]|\[[ xX]\])\s*(.+)$")
+_FAIL_RE = re.compile(r"(error|failed|failure|traceback|assert|exit [1-9]|exit_code\"?: ?[1-9])", re.I)
+
+
+def _changed(wt: Path, base: str) -> list:
+    try:
+        out = subprocess.run(["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", timeout=60).stdout
+        committed = subprocess.run(["git", "-C", str(wt), "diff", "--name-only", base, "--"], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    files = [ln[3:].strip() for ln in out.splitlines() if ln[3:].strip()] + [ln.strip() for ln in committed.splitlines()]
+    return [f for f in dict.fromkeys(files) if not f.startswith(".agentkit")][:30]
+
+
+def _transcript_facts(transcript: Optional[Path]) -> tuple:
+    plan, blockers, edits = [], [], 0
+    if not transcript or not transcript.exists():
+        return plan, blockers, edits
+    pending = {}
+    for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                pending[tc.get("id")] = (fn.get("name"), str(fn.get("arguments") or ""))
+                if fn.get("name") == "plan":
+                    try:
+                        text = str((json.loads(fn.get("arguments") or "{}") or {}).get("plan") or "")
+                    except (ValueError, TypeError, AttributeError):
+                        text = ""
+                    steps = [mm.group(1).strip() for ln in text.splitlines() if (mm := _STEP_RE.match(ln))]
+                    if steps:
+                        plan, edits = steps, 0   # progress is counted against the newest plan
+        elif m.get("role") == "tool":
+            name, args = pending.get(m.get("tool_call_id"), ("?", ""))
+            content = str(m.get("content") or "")
+            failed = _failed(name, content)
+            if name in ("edit", "patch", "create") and not failed:
+                edits += 1
+            if name in ("run", "edit", "patch", "create") and failed:
+                blockers.append(f"{name} {args[:80]} -> {' '.join(content.split())[:160]}")
+            elif name == "run" and blockers and args[:80] in blockers[-1]:
+                blockers.pop()  # the same command passed later
+    return plan, blockers[-3:], edits
+
+
+def _failed(name: str, content: str) -> bool:
+    try:
+        r = json.loads(content)
+    except ValueError:
+        return bool(_FAIL_RE.search(content[:600]))
+    if not isinstance(r, dict):
+        return False
+    if r.get("ok") is False:
+        return True
+    data = r.get("data") if isinstance(r.get("data"), dict) else {}
+    return name == "run" and bool(data.get("exit_code")) or bool(data.get("timed_out"))
+
+
+def compute(t: dict, wt: Path, transcript: Optional[Path] = None, rounds: int = 0) -> dict:
+    files = _changed(wt, t.get("base") or "HEAD")
+    plan, blockers, edits = _transcript_facts(transcript)
+    # one successful edit completes one planned step (in order); a step is never "done" with no changed file
+    done = plan[:min(edits, len(plan))] if files else []
+    todo = plan[len(done):]
+    state = {"files_changed": files, "rounds": rounds}
+    if plan:
+        state["done_steps"] = done[:10]
+        state["current_step"] = todo[0] if todo else "all planned steps touched; run the checks"
+        if len(todo) > 1:
+            state["next_step"] = todo[1]
+    if blockers:
+        state["blockers"] = blockers
+    if t.get("reason"):
+        state["stopped_because"] = str(t["reason"])[:160]
+    return state
+
+
+def render(state: Optional[dict]) -> str:
+    if not state:
+        return ""
+    lines = ["RESUME PACK (state when the last session ended):"]
+    files = state.get("files_changed") or []
+    lines.append("- files changed so far: " + (", ".join(files) if files else "(none)"))
+    for k, label in (("done_steps", "done"), ("current_step", "current step"), ("next_step", "next step")):
+        v = state.get(k)
+        if v:
+            lines.append(f"- {label}: " + ("; ".join(v) if isinstance(v, list) else v))
+    for b in state.get("blockers") or []:
+        lines.append(f"- open blocker: {b}")
+    if state.get("stopped_because"):
+        lines.append(f"- stopped because: {state['stopped_because']}")
+    lines.append("Start with the current step: edit first, re-read only the lines you change.")
+    return "\n".join(lines)
