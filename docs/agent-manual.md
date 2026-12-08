@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1722 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4980 tokens).
+JSON form: `agentkit manual` (overview, ~1763 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4964 tokens).
 
 ## Quick start (supervisor)
 
@@ -61,19 +61,19 @@ C-08: run/check output is filtered per command (data.filtered{filter,lines,raw})
 
 ## Side-effect legend
 
-- `ro`: read-only (may write .agentkit/ logs)
-- `repo`: changes repo files; checkpointed first (undo: checkpoint rollback)
-- `state`: writes .agentkit/ state or config only
-- `exec`: executes shell commands (permission rules apply)
-- `tokens`: calls a model: spends tokens / USD
-- `destructive`: deletes data that has no checkpoint
+- `ro`: read-only
+- `repo`: changes repo files; checkpointed
+- `state`: writes .agentkit/ only
+- `exec`: runs shell commands
+- `tokens`: calls a model (tokens/USD)
+- `destructive`: deletes, no checkpoint
 - `net`: network access
 
 ## Commands
 
 ### `agentkit read`
 
-read file | file:START-END | file#Symbol
+file | file:A-B | file#Sym
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -88,7 +88,7 @@ read file | file:START-END | file#Symbol
 
 ### `agentkit search`
 
-regex/keyword search, results path:line:text
+regex/keyword search
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -107,7 +107,7 @@ regex/keyword search, results path:line:text
 
 ### `agentkit ls`
 
-list a directory (respects .gitignore)
+list dir
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -123,7 +123,7 @@ list a directory (respects .gitignore)
 
 ### `agentkit glob`
 
-find files by glob, e.g. '**/*.py'
+find files by glob
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -177,7 +177,7 @@ replace a unique snippet
 
 ### `agentkit patch`
 
-atomic multi-file ops from JSON {"ops":[...]} (stdin or --file)
+atomic multi-file ops
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -222,7 +222,7 @@ delete files (checkpointed)
 
 ### `agentkit rename`
 
-rename/move a file (checkpointed)
+rename/move file
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -236,7 +236,7 @@ rename/move a file (checkpointed)
 
 ### `agentkit run`
 
-run a shell command with timeout + budgeted output
+shell cmd, filtered
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -245,7 +245,7 @@ run a shell command with timeout + budgeted output
 | `--cwd` | str |  | working directory inside the repo |
 | `--raw` | bool |  | no command-aware output filter (C-08) |
 
-- **Output `data`:** `exit_code,timed_out,duration_s,stderr_tail,stdout_tail,logs,filtered?`
+- **Output `data`:** `exit_code,timed_out,stdout_tail,stderr_tail,logs`
 - **Errors:** `AK-RUN-DENIED` (command refused by a permission rule (M-22)), `AK-PATH` (path missing, outside the repo, a directory, or protected)
 - **Side effects:** exec
 - **Example:** `agentkit run 'pytest -q' --timeout 120`
@@ -258,14 +258,14 @@ list snapshots, newest first
 |---|---|---|---|
 | `--offset` | int | `0` |  |
 
-- **Output `data`:** `total,offset,checkpoints['ID time reason [files]']`
+- **Output `data`:** `total,checkpoints['ID time reason']`
 - **Errors:** `AK-CHECKPOINT` (unknown checkpoint or checkpoint failure)
 - **Side effects:** ro
 - **Example:** `agentkit checkpoint list`
 
 ### `agentkit checkpoint diff`
 
-diff a snapshot against the current files
+snapshot vs current files
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -275,11 +275,11 @@ diff a snapshot against the current files
 - **Output `data`:** `id,changed,offset,diff[lines]`
 - **Errors:** `AK-CHECKPOINT` (unknown checkpoint or checkpoint failure)
 - **Side effects:** ro
-- **Example:** `agentkit checkpoint diff cp-00003`
+- **Example:** `agentkit checkpoint diff cp-3`
 
 ### `agentkit checkpoint rollback`
 
-restore files from a snapshot (safety snapshot first)
+restore a snapshot
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -288,7 +288,7 @@ restore files from a snapshot (safety snapshot first)
 - **Output `data`:** `rolled_back_to,hash_match,files,undo`
 - **Errors:** `AK-CHECKPOINT` (unknown checkpoint or checkpoint failure)
 - **Side effects:** repo
-- **Example:** `agentkit checkpoint rollback cp-00003`
+- **Example:** `agentkit checkpoint rollback cp-3`
 
 ### `agentkit checkpoint create`
 
@@ -306,7 +306,7 @@ snapshot files now
 
 ### `agentkit verify`
 
-run checks in a clean worktree/copy, ≤300-token report
+checks in clean copy
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -396,7 +396,7 @@ delete a memory
 
 ### `agentkit memory brief`
 
-AGENTS.md head + pinned memories (≤500 tok)
+AGENTS.md + pinned, ≤500 tok
 
 - **Output `data`:** `agents_md,core,index,total`
 - **Errors:** only the common ones
@@ -426,7 +426,7 @@ self check with fix hints
 |---|---|---|---|
 | `--online` | bool |  | also call each configured model once |
 
-- **Output `data`:** `healthy,healthy_for,direct_ready,dispatch_ready,mode,checks`
+- **Output `data`:** `healthy,direct_ready,dispatch_ready,checks`
 - **Errors:** only the common ones
 - **Side effects:** ro, tokens if --online
 - **Example:** `agentkit doctor`
@@ -465,7 +465,7 @@ add model; env name
 
 models; no keys
 
-- **Output `data`:** `models[{name,model,tier,limit,key_env,scope}],default`
+- **Output `data`:** `models[{name,model,tier,key_env}],default`
 - **Errors:** only the common ones
 - **Side effects:** ro
 - **Example:** `agentkit model list`
@@ -537,14 +537,14 @@ dispatch; --memory, --mcp
 |---|---|---|---|
 | `ids` | str |  | zero or more |
 
-- **Output `data`:** `id,status,budget,verdict?,rounds,tok,s,idle_s?,queue?,code?,at?,log?`
+- **Output `data`:** `id,status,budget,verdict?,tok,s,code?,at?,log?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit task status t1a2b3c`
+- **Example:** `agentkit task status t1`
 
 ### `agentkit task cancel`
 
-stop a queued/running task (this is 'stop')
+stop queued/running task
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -553,7 +553,7 @@ stop a queued/running task (this is 'stop')
 - **Output `data`:** `status of each task`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** state
-- **Example:** `agentkit task cancel t1a2b3c`
+- **Example:** `agentkit task cancel t1`
 
 ### `agentkit task report`
 
@@ -564,10 +564,10 @@ verdict; details=rounds
 | `ids` | str |  | zero or more |
 | `--details` | bool |  | include full per-round token and action details |
 
-- **Output `data`:** `task,status,verdict,checks,changed,cost,rounds?,error?`
+- **Output `data`:** `status,verdict,checks,changed,cost,error?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit task report t1a2b3c`
+- **Example:** `agentkit task report t1`
 
 ### `agentkit task wait`
 
@@ -582,7 +582,7 @@ wait; inline done report
 - **Output `data`:** `done + report keys | done,tasks[status]`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit task wait t1a2b3c`
+- **Example:** `agentkit task wait t1`
 
 ### `agentkit task resume`
 
@@ -601,7 +601,7 @@ resume; batch paused
 - **Output `data`:** `id,status,resumes,handoff?,models? (next: task wait)`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit task resume t1a2b3c`
+- **Example:** `agentkit task resume t1`
 
 ### `agentkit task handoff`
 
@@ -619,7 +619,7 @@ handoff; keep budgets
 - **Output `data`:** `id,status,resumes,from_model,to_model,handoffs`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit task handoff t1a2b3c --model w2`
+- **Example:** `agentkit task handoff t1 --model w2`
 
 ### `agentkit task diff`
 
@@ -633,11 +633,11 @@ budgeted diff
 - **Output `data`:** `task,offset,diff`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-GIT` (a git command failed)
 - **Side effects:** ro
-- **Example:** `agentkit task diff t1a2b3c`
+- **Example:** `agentkit task diff t1`
 
 ### `agentkit task steer`
 
-append a constraint while queued or paused
+add constraint (queued/paused)
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -647,11 +647,11 @@ append a constraint while queued or paused
 - **Output `data`:** `id,status,steering`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-USAGE` (bad command line arguments)
 - **Side effects:** state
-- **Example:** `agentkit task steer t1a2b3c 'keep API'`
+- **Example:** `agentkit task steer t1 'keep API'`
 
 ### `agentkit task answer`
 
-answer a worker question and resume
+answer worker, resume
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -661,7 +661,7 @@ answer a worker question and resume
 - **Output `data`:** `id,status,resumes`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-TASK-WAITING` (worker is waiting for a supervisor answer), `AK-USAGE` (bad command line arguments)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit task answer t1a2b3c 'yes'`
+- **Example:** `agentkit task answer t1 'yes'`
 
 ### `agentkit task accept`
 
@@ -675,7 +675,7 @@ accept verified pass (no merge); --force: needs_review
 - **Output `data`:** `id,accepted,verdict,merged(false),next`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** state
-- **Example:** `agentkit task accept t1a2b3c --force`
+- **Example:** `agentkit task accept t1 --force`
 
 ### `agentkit task reject`
 
@@ -689,11 +689,11 @@ record rejection and reason
 - **Output `data`:** `id,rejected,verdict`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** state
-- **Example:** `agentkit task reject t1a2b3c 'wrong approach'`
+- **Example:** `agentkit task reject t1 'wrong approach'`
 
 ### `agentkit task clean`
 
-remove finished worktrees/branches
+rm finished worktrees
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -745,7 +745,7 @@ Goal/task status
 - **Output `data`:** `id,status,iteration`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit goal status g1a2b3c`
+- **Example:** `agentkit goal status g1`
 
 ### `agentkit goal report`
 
@@ -758,7 +758,7 @@ Goal plus task evidence
 - **Output `data`:** `id,status,iteration,task,receipt`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit goal report g1a2b3c`
+- **Example:** `agentkit goal report g1`
 
 ### `agentkit goal cancel`
 
@@ -771,11 +771,11 @@ cancel Goal/task
 - **Output `data`:** `status`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** state
-- **Example:** `agentkit goal cancel g1a2b3c`
+- **Example:** `agentkit goal cancel g1`
 
 ### `agentkit goal run`
 
-execute, verify and retry within limits
+run, verify, retry
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -788,7 +788,7 @@ execute, verify and retry within limits
 - **Output `data`:** `id,status,verdict?,iterations,receipt?`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit goal run g1a2b3c --timeout 60`
+- **Example:** `agentkit goal run g1 --timeout 60`
 
 ### `agentkit goal wait`
 
@@ -802,7 +802,7 @@ wait for terminal Goal
 - **Output `data`:** `status`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit goal wait g1a2b3c --timeout 60`
+- **Example:** `agentkit goal wait g1 --timeout 60`
 
 ### `agentkit goal steer`
 
@@ -816,7 +816,7 @@ append constraint; keep outcome
 - **Output `data`:** `id,status,steering`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-USAGE` (bad command line arguments)
 - **Side effects:** state
-- **Example:** `agentkit goal steer g1a2b3c 'keep API'`
+- **Example:** `agentkit goal steer g1 'keep API'`
 
 ### `agentkit goal resume`
 
@@ -833,11 +833,11 @@ resume unfinished Goal/task
 - **Output `data`:** `id,status,task_id`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit goal resume g1a2b3c --budget-tokens 400000`
+- **Example:** `agentkit goal resume g1 --budget-tokens 400000`
 
 ### `agentkit goal answer`
 
-answer the worker question and continue Goal
+answer worker, continue
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -847,11 +847,11 @@ answer the worker question and continue Goal
 - **Output `data`:** `id,status,task_id,task_resumes`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-TASK-WAITING` (worker is waiting for a supervisor answer), `AK-USAGE` (bad command line arguments)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit goal answer g1a2b3c 'yes'`
+- **Example:** `agentkit goal answer g1 'yes'`
 
 ### `agentkit code search`
 
-search code passages; auto falls back to builtin
+search code passages
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -886,7 +886,7 @@ find symbol definitions
 
 ### `agentkit code refs`
 
-find references (LSP or lexical)
+references (LSP/lexical)
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -950,7 +950,7 @@ recall XERJ memory
 
 ### `agentkit credential`
 
-show/revoke grant/binding metadata; no secrets
+grant metadata; no secrets
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -960,7 +960,7 @@ show/revoke grant/binding metadata; no secrets
 - **Output `data`:** `grant,binding,active? | revocation_id`
 - **Errors:** `AK-CONFIG` (unreadable .agentkit/config.toml or bad config value)
 - **Side effects:** state
-- **Example:** `agentkit credential show t1a2b3c`
+- **Example:** `agentkit credential show t1`
 
 ### `agentkit logs`
 
@@ -973,10 +973,10 @@ run/task events; --raw shows output
 | `--tail` | int |  | last N events |
 | `--raw` | bool |  | raw (redacted) stdout/stderr of a run log id (run-...) |
 
-- **Output `data`:** `id,events,shown,format,lines,hints | --raw: id,stdout,stderr`
+- **Output `data`:** `id,events,lines | --raw: stdout,stderr`
 - **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id)
 - **Side effects:** ro
-- **Example:** `agentkit logs t1a2b3c --errors`
+- **Example:** `agentkit logs t1 --errors`
 
 ### `agentkit debug-bundle`
 
@@ -990,7 +990,7 @@ redacted bug-report archive
 - **Output `data`:** `bundle,bytes,files,error_codes,note`
 - **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id)
 - **Side effects:** state
-- **Example:** `agentkit debug-bundle t1a2b3c`
+- **Example:** `agentkit debug-bundle t1`
 
 ### `agentkit feedback`
 
@@ -1040,7 +1040,7 @@ artifacts/signatures; never publishes
 
 ### `agentkit uninstall`
 
-remove package/config/data/worktrees; dry run
+remove all; dry run default
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -1049,14 +1049,14 @@ remove package/config/data/worktrees; dry run
 | `--keep-package` | bool |  | do not pip uninstall the package |
 | `--delete-branches` | bool |  | also delete agentkit/<task> branches |
 
-- **Output `data`:** `plan{repos,user_paths,package,dry_run,hint}|uninstalled,repos,package`
+- **Output `data`:** `plan{repos,user_paths,package}|uninstalled`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** destructive
 - **Example:** `agentkit uninstall --this-repo`
 
 ### `agentkit manual`
 
-this manual: overview | <command> detail | --all
+this manual
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -1068,6 +1068,120 @@ this manual: overview | <command> detail | --all
 - **Errors:** only the common ones
 - **Side effects:** ro
 - **Example:** `agentkit manual task create`
+
+### `agentkit script list`
+
+stored scripts
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `--status` | str |  |  |
+
+- **Output `data`:** `total,scripts`
+- **Errors:** only the common ones
+- **Side effects:** ro
+- **Example:** `agentkit script list`
+
+### `agentkit script show`
+
+metadata + track record
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+
+- **Output `data`:** `name,status,verified_at,runs,failures,fixtures`
+- **Errors:** `AK-SCRIPT-UNKNOWN` (no stored script with that name)
+- **Side effects:** ro
+- **Example:** `agentkit script show health`
+
+### `agentkit script verify`
+
+run fixtures, no store
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+| `--file` | str |  | verify this source instead of the stored one |
+
+- **Output `data`:** `ok,problems,fixtures`
+- **Errors:** `AK-SCRIPT-UNKNOWN` (no stored script with that name)
+- **Side effects:** exec
+- **Example:** `agentkit script verify health`
+
+### `agentkit script store`
+
+verify, then register
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+| `--file` | str |  | required; script source (.py) |
+| `--purpose` | str |  | required; what it does; why it is deterministic |
+| `--input` | str |  | repeatable; input field NAME[:desc], repeatable |
+| `--output` | str |  | repeatable; output field NAME[:desc], repeatable |
+| `--from` | str |  | repeatable; source task id, repeatable |
+| `--fixtures` | str |  | fixture directory (default: ./fixtures next to the source) |
+
+- **Output `data`:** `name,status,stored,fixtures`
+- **Errors:** `AK-SCRIPT-SECRET` (script looks like it handles credentials)
+- **Side effects:** exec, state
+- **Example:** `agentkit script store h --file h.py --purpose p`
+
+### `agentkit script edit`
+
+replace source; voids verify
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+| `--file` | str |  | required; new source (.py) |
+
+- **Output `data`:** `name,status`
+- **Errors:** `AK-SCRIPT-SECRET` (script looks like it handles credentials)
+- **Side effects:** state
+- **Example:** `agentkit script edit h --file h.py`
+
+### `agentkit script run`
+
+run verified; 0 tokens
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+| `--input` | str |  | JSON input (default {}) |
+
+- **Output `data`:** `name,exit,output`
+- **Errors:** `AK-SCRIPT-UNVERIFIED` (script changed or failed verification since it was stored), `AK-SCRIPT-SUSPENDED` (script is suspended after a production failure), `AK-SCRIPT-FAILED` (script exited non-zero in production; it was suspended)
+- **Side effects:** exec
+- **Example:** `agentkit script run h`
+
+### `agentkit script suspend`
+
+take out of service
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+| `--reason` | str |  |  |
+
+- **Output `data`:** `name,status`
+- **Errors:** only the common ones
+- **Side effects:** state
+- **Example:** `agentkit script suspend h`
+
+### `agentkit script resume`
+
+re-verify, back in service
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `name` | str |  |  |
+
+- **Output `data`:** `name,status`
+- **Errors:** `AK-SCRIPT-UNVERIFIED` (script changed or failed verification since it was stored)
+- **Side effects:** exec, state
+- **Example:** `agentkit script resume h`
 
 ### `agentkit mcp`
 
