@@ -71,7 +71,7 @@ SPEC: dict = {
     "verify": {"do": "checks in clean copy", "out": "verdict,checks,changed,suspicious,cost,receipt?,code?",
                "err": ["AK-VERIFY-NOCHECK", "AK-VERIFY-INVALID", "AK-RUN-DENIED", "AK-GIT", "AK-DISK-FULL"],
                "fx": ["exec"], "ex": "agentkit verify --check 'pytest -q'"},
-    "memory add": {"do": "save a memory", "out": "id,category,pinned,anchors", "err": ["AK-MEMORY"], "fx": ["state"],
+    "memory add": {"do": "save a memory", "out": "id,category,pinned,anchors,masked?", "err": ["AK-MEMORY"], "fx": ["state"],
                    "ex": "agentkit memory add 'run tests' 'pytest -q' -c tools-models"},
     "memory list": {"do": "list memories", "out": "total,offset,memories['id: title [category]']", "err": ["AK-MEMORY"],
                     "fx": ["ro"], "ex": "agentkit memory list"},

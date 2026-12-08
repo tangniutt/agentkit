@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Per-task MCP grants for workers (`task create --mcp`).
+- Round-limit mechanism removed across all backends; budgets (tokens / USD / minutes) are the only stop.
+- Script sedimentation: `agentkit script list|show|verify|store|edit|run|suspend|resume`. Deterministic operations are stored only after their fixtures (success, failure, edge) pass and a broken variant is shown to fail; any edit voids verification; a production failure suspends the script. Runs cost zero model tokens and use the same minimal environment as verification. Demo: `examples/scripts/gateway-health`.
+- Memory write-time secret/privacy scan (C-22 addendum 1): every memory write path (add, update, curator apply, automatic learning, curator proposal files) masks credential- and identifier-shaped text with `[MASKED:<rule>]`, reports it (`masked` in the output) and appends it to `.agentkit/logs/memory-masked.jsonl`; 50+ deterministic rules with checksum validation for card and ID numbers.
+- Dependency: `tree-sitter-language-pack` pinned below 2.0 (2.0.0 removed `get_parser`, breaking symbol reads and the edit syntax gate).
+
 ## 0.2.9
 
 Released 2026-12-03.

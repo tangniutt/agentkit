@@ -19,6 +19,7 @@ from typing import Optional
 
 from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, room_for, sha256_bytes
 from .redact import redact_text
+from .secretscan import scan as _secret_scan
 from .symbols import find_symbol
 
 CATEGORIES = ("project-info", "conventions", "lessons", "tools-models", "preferences")
@@ -159,6 +160,28 @@ def stale_anchors(ctx: Ctx, m: dict) -> list:
 # ---------------------------------------------------------------- write paths
 
 
+def _mask(ctx: Ctx, mid: str, **fields) -> tuple:
+    """C-22 addendum 1: scan each text field before it is written; mask hits and report them.
+
+    Returns (masked_fields, findings). Every finding is also appended to the masking audit log so a
+    write path that ignores the return value still never stores a secret silently."""
+    out, found = {}, []
+    for name, value in fields.items():
+        if not isinstance(value, str):
+            out[name] = value
+            continue
+        masked, hits = _secret_scan(value)
+        out[name] = redact_text(masked)        # the output redactor stays as the backstop
+        found += [{"field": name, **h} for h in hits]
+    if found:
+        log = ctx.state("logs", create=True) / "memory-masked.jsonl"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with open(log, "a", encoding="utf-8") as fh:
+            for f in found:
+                fh.write(json.dumps({"at": stamp, "id": mid, **f}, ensure_ascii=False) + "\n")
+    return out, found
+
+
 def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=None, anchors=None,
         mid: Optional[str] = None, source="host") -> dict:
     if category not in CATEGORIES:
@@ -171,12 +194,15 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
         old = _parse(existing)
         if old.get("title") == title or mid == old.get("id"):
             created = old.get("created", now)  # same topic: newer memory replaces older (conflict rule)
+    clean, masked = _mask(ctx, mid, title=title, body=body)
     m = {
-        "id": mid, "title": redact_text(title), "category": category, "pinned": bool(pinned),
+        "id": mid, "title": clean["title"], "category": category, "pinned": bool(pinned),
         "related": related or [], "anchors": [make_anchor(ctx, a) for a in (anchors or [])],
-        "source": source, "created": created, "updated": now, "body": redact_text(body),
+        "source": source, "created": created, "updated": now, "body": clean["body"],
     }
     _write(ctx, m)
+    if masked:
+        m["masked"] = masked
     return m
 
 
@@ -188,12 +214,12 @@ def update_entry(ctx: Ctx, mid: str, title: Optional[str] = None, body: Optional
         if category not in CATEGORIES:
             raise AKError(f"bad category: {category}", f"use one of {', '.join(CATEGORIES)}", None, code="AK-MEMORY")
         m["category"] = category
-    if title is not None:
-        m["title"] = redact_text(title)
-    if body is not None:
-        m["body"] = redact_text(body)
+    clean, masked = _mask(ctx, mid, **{k: v for k, v in (("title", title), ("body", body)) if v is not None})
+    m.update(clean)
     m["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     _write(ctx, m)
+    if masked:
+        m["masked"] = masked
     return m
 
 
@@ -296,7 +322,11 @@ def cmd_memory(ctx: Ctx, a) -> Result:
     if sub == "add":
         body = a.body if a.body is not None else sys.stdin.read()
         m = add(ctx, a.title, body, a.category, a.pin, a.related or [], a.anchor or [], a.id)
-        return Result({"id": m["id"], "category": m["category"], "pinned": m["pinned"], "anchors": m["anchors"]})
+        out = {"id": m["id"], "category": m["category"], "pinned": m["pinned"], "anchors": m["anchors"]}
+        if m.get("masked"):
+            out["masked"] = m["masked"]
+            out["warning"] = "secret-like text was masked before storing; keep keys in env vars, not memory"
+        return Result(out)
     if sub == "forget":
         p = _memory_path(ctx, a.id)
         if not p.exists():

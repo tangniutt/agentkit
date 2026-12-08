@@ -21,6 +21,7 @@ from typing import Optional
 from . import memory, tasks
 from .core import AKError, Ctx, atomic_write, dumps
 from .redact import redact_text
+from .secretscan import scan as _secret_scan
 
 BODY_CHARS = 400
 MAX_TOKENS = 2000
@@ -408,7 +409,7 @@ def _redact_obj(obj):
         return {k: _redact_obj(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_redact_obj(v) for v in obj]
-    return redact_text(obj) if isinstance(obj, str) else obj
+    return redact_text(_secret_scan(obj)[0]) if isinstance(obj, str) else obj
 
 
 def _redact_action(a: dict) -> dict:
@@ -453,10 +454,10 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
             continue
         try:
             if op == "add":
-                memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator")
+                m = memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator")
             elif op == "update":
-                memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
-                                    category=a.get("category"))
+                m = memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
+                                        category=a.get("category"))
             else:
                 mp = memory._memory_path(ctx, a["id"])
                 if not mp.exists():
@@ -466,7 +467,10 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
         except (AKError, OSError) as e:
             skipped.append({"op": op, "id": a.get("id"), "why": _clip(e, 200)})
             continue
-        applied.append({"op": op, "id": a.get("id")})
+        row = {"op": op, "id": a.get("id")}
+        if op in ("add", "update") and m.get("masked"):
+            row["masked"] = m["masked"]
+        applied.append(row)
     doc["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     doc["applied"] = len(applied)
     doc["skipped_count"] = len(skipped)
