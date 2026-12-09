@@ -36,6 +36,13 @@ BRIEF_DEFAULT = Path(__file__).resolve().parent / "officer-brief.md"
 POLL_DEFAULT = 30.0
 MAX_RUNTIME_DEFAULT = 14400.0
 SCREEN_TIMEOUT_DEFAULT = 120.0
+# Default officer model for the preliminary screen: a different company from
+# the DeepSeek worker line, on a free quota large enough for one call per
+# completed job. (GLM-5.3 was the first choice, but its RunCrate free tier
+# closed in Dec 2026 — "Free requests are off. Add credit" — and this project
+# never pays. gemini-3.5-flash-lite verified on the box 2026-12-09: a real
+# officer-shaped call answered in ~2 s with a SCREEN-VERDICT line.)
+OFFICER_MODEL_DEFAULT = "gemini-3.5-flash-lite"
 DEAD_GRACE_DEFAULT = 3.0
 PROGRESS_TIMEOUT_DEFAULT = 900.0
 TAIL_CHARS = 3000
@@ -466,7 +473,8 @@ def main(argv=None):
     if not args.no_screen:
         st = officer.load_state()
         officer.screen_runner = make_screen_runner(
-            st.get("officer_model"), st.get("worker_model", "DeepSeek-V4.1-Flash-TR"))
+            st.get("officer_model") or OFFICER_MODEL_DEFAULT,
+            st.get("worker_model", "DeepSeek-V4.1-Flash-TR"))
     return officer.run()
 
 
