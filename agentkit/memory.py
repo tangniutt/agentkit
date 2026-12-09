@@ -471,33 +471,11 @@ RRF_WEIGHTS = {"fts": 1.0, "anchor": 1.0, "recency": 0.1}
 _QPATH = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.\w{1,8}(?![\w/])")
 
 
-def _decision_narrow(ctx: Ctx, query: str, candidates: list, cfg: Optional[dict] = None) -> Optional[list]:
-    """C-24 b: let the optional decision model narrow the candidate list BEFORE RRF ranks it.
-
-    Returns a smaller list of the same entries, or None for "no advice". RRF still makes the final
-    selection and ordering over whatever comes back; a fallback returns the list unchanged. Because
-    the three-way RRF then runs over a subset, the only observable effect is fewer, more relevant
-    candidates. Narrowing is skipped below 3 candidates (nothing meaningful to remove). Never raises.
-    """
-    from . import decision
-
-    if len(candidates) < 3:
-        return None
-    try:
-        advice = decision.seat_call(ctx, "pack_prefilter", decision.prefilter_prompt(query, candidates), cfg=cfg)
-        return decision.seat_pack_keep(advice, candidates)
-    except Exception:
-        return None
-
-
-def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touched=None, cfg: Optional[dict] = None) -> list:
+def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touched=None) -> list:
     """Rank memories for a task: RRF (k=60) over FTS bm25, anchor hits and recency (C-22 4.4).
 
     Candidates must match the text (FTS/grep) or hit an anchor; recency only reorders them.
-    Superseded entries never come back. Signature unchanged (touched is optional).
-
-    C-24 b: when ``[decision_model]`` is enabled (``cfg`` defaults to ``ctx.config``), the model may
-    narrow the candidate list before RRF. None = today's list. RRF then decides order and cut."""
+    Superseded entries never come back. Signature unchanged (touched is optional)."""
     mems = [m for m in load_all(ctx) if not m.get("superseded_by")]
     if categories:
         wanted = set(categories)
@@ -520,11 +498,6 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
 
     anchored = sorted([m["id"] for m in mems if hits(m)], key=lambda i: -hits(by_id[i]))
     cands = list(dict.fromkeys(fts + anchored))
-    narrowed = _decision_narrow(ctx, query, [by_id[i] for i in cands], cfg)
-    if narrowed is not None:
-        cands = [m["id"] for m in narrowed]
-        fts = [i for i in fts if i in cands]        # RRF arms see only the surviving candidates;
-        anchored = [i for i in anchored if i in cands]   # the arms themselves are unchanged
     recent = sorted(cands, key=lambda i: str(by_id[i].get("updated") or ""), reverse=True)
     score: dict = {}
     for arm, ranking in (("fts", fts), ("anchor", anchored), ("recency", recent)):

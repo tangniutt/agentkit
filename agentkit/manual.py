@@ -84,7 +84,7 @@ SPEC: dict = {
     "memory brief": {"do": "AGENTS.md + pinned, ≤500 tok",
                      "out": "agents_md,core,index,total", "err": [], "fx": ["ro"], "ex": "agentkit memory brief"},
     "memory curate": {"do": "propose memory+skill edits",
-                      "out": "proposal,actions,invalid,by_op,observations,skill_suggestions,triage?",
+                      "out": "proposal,actions,invalid,by_op,observations,skill_suggestions",
                       "err": ["AK-MEMORY"],
                       "fx": ["state"], "ex": "agentkit memory curate --task t123"},
     "doctor": {"out": "healthy,direct_ready,dispatch_ready,checks", "err": [], "fx": ["ro"],

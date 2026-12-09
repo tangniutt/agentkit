@@ -118,74 +118,7 @@ def test_build_evidence_includes_skill_inventory(tmp_path):
     ctx = _ctx(tmp_path)
     ev = curator.build_evidence(ctx)
     assert ev["skills"] and all(s["name"] and s["description"] for s in ev["skills"])
-
-
-# ---------------------------------------------------------------- C-24 a: pre-triage seat
-
-def test_triage_without_a_decision_model_keeps_the_model_order(tmp_path, monkeypatch):
-    """Feature absent -> the seat is never called and the proposal file has no triage block."""
-    from agentkit import decision
-
-    monkeypatch.setattr(decision, "seat_call", lambda *a, **k: (_ for _ in ()).throw(AssertionError("called")))
-    ctx = _ctx(tmp_path)
-    _seed(ctx)
-    stub = _StubClient({"actions": [
-        {"op": "add", "category": "lessons", "title": "A", "body": "a", "reason": "first"},
-        {"op": "noop", "id": "watchdog-lessons", "reason": "second"},
-    ]})
-    out = curator.propose(ctx, client=stub)
-    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
-    assert [a.get("id") or a["title"] for a in doc["actions"]] == ["a", "watchdog-lessons"]
-    assert "triage" not in doc and "triage" not in out
-
-
-def test_triage_single_action_is_not_worth_a_call(tmp_path, monkeypatch):
-    from agentkit import decision
-
-    monkeypatch.setattr(decision, "seat_call", lambda *a, **k: (_ for _ in ()).throw(AssertionError("called")))
-    ctx = _ctx(tmp_path)
-    ctx.config = {"decision_model": {"enabled": True, "endpoint": "http://127.0.0.1:9/v1"}}
-    _seed(ctx)
-    stub = _StubClient({"actions": [{"op": "add", "category": "lessons", "title": "A", "body": "a", "reason": "r"}]})
-    out = curator.propose(ctx, client=stub)
-    assert out["actions"] == 1 and "triage" not in out
-
-
-def test_triage_engagement_reorders_and_annotates_but_keeps_every_action(tmp_path, monkeypatch):
-    from agentkit import decision
-
-    advice = decision.Advice("curator_triage", {"scores": [{"i": 1, "score": 0.9}, {"i": 0, "score": 0.1}],
-                                              "confidence": 0.85}, 0.85, 0.01)
-    monkeypatch.setattr(decision, "seat_call", lambda *a, **k: advice)
-    ctx = _ctx(tmp_path)
-    _seed(ctx)
-    stub = _StubClient({"actions": [
-        {"op": "add", "category": "lessons", "title": "First", "body": "a", "reason": "r0"},
-        {"op": "add", "category": "lessons", "title": "Second", "body": "b", "reason": "r1"},
-        {"op": "noop", "id": "watchdog-lessons", "reason": "r2"},
-    ]})
-    out = curator.propose(ctx, client=stub)
-    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
-    assert [a.get("title") or a.get("id") for a in doc["actions"]][:2] == ["Second", "First"]
-    assert len(doc["actions"]) == 3 and out["actions"] == 3 and out["triage"] == "engaged"
-    assert doc["triage"] == {"scores": {"1": 0.9, "0": 0.1}, "confidence": 0.85}
-    # still proposal-only: memory is untouched and apply still validates the reordered list
-    assert sorted(m["id"] for m in memory.load_all(ctx)) == ["release-checklist", "watchdog-lessons"]
-    assert curator.apply_proposal(ctx, out["proposal"])["applied"] == 2
-
-
-def test_triage_falling_back_never_drops_an_action(tmp_path, monkeypatch):
-    from agentkit import decision
-
-    monkeypatch.setattr(decision, "seat_call", lambda *a, **k: None)
-    ctx = _ctx(tmp_path)
-    _seed(ctx)
-    stub = _StubClient({"actions": [
-        {"op": "add", "category": "lessons", "title": "First", "body": "a", "reason": "r0"},
-        {"op": "noop", "id": "watchdog-lessons", "reason": "r1"},
-    ]})
-    out = curator.propose(ctx, client=stub)
-    assert out["actions"] == 2 and "triage" not in out
+    assert "acceptance" in {s["name"] for s in ev["skills"]}
 
 
 def test_apply_proposal_adds_and_deletes(tmp_path):

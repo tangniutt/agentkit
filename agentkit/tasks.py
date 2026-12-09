@@ -1062,15 +1062,11 @@ _BOUNDS_RE = re.compile(r"\b(boundar(y|ies)|only (touch|change|edit)|do not (tou
 LINT_GOAL_TOKENS = 1500
 
 
-def dispatch_lint(cfg: dict, a, goal_text: str, ctx: Optional[Ctx] = None) -> list:
+def dispatch_lint(cfg: dict, a, goal_text: str) -> list:
     """Smoothness WP5: invariants of a good brief, as named warnings (judgment stays in the skills).
 
     Each rule is one that proved itself in real dispatches: wide briefs stalled td12e84 and td90ee2
-    in survey tours until a narrow, files-first steer; budgets and checks are contract requirements.
-
-    C-24 c: when ``ctx`` is given and ``[decision_model]`` engages, up to 3 ``HINT:`` lines are
-    appended. They never add/remove a ``LINT-*`` verdict: the pass/fail set is identical with and
-    without the model, and a fallback returns exactly today's list."""
+    in survey tours until a narrow, files-first steer; budgets and checks are contract requirements."""
     from .tokens import estimate
 
     if str((cfg.get("tasks") or {}).get("lint", "warn")) == "off":
@@ -1090,20 +1086,7 @@ def dispatch_lint(cfg: dict, a, goal_text: str, ctx: Optional[Ctx] = None) -> li
     if n > limit:
         out.append(f"LINT-WIDE: the brief is {n} tokens (> {limit}); slice it (agentkit plan) or point at evidence "
                    "instead of pasting it")
-    if ctx is not None:
-        out += _lint_hints(ctx, goal, goal_text, out)
     return out
-
-
-def _lint_hints(ctx: Ctx, goal: str, goal_text: str, verdicts: list) -> list:
-    """C-24 c: advisory HINT lines from the decision model; [] on every fallback. Never raises."""
-    from . import decision
-
-    try:
-        advice = decision.seat_call(ctx, "dispatch_lint", decision.lint_prompt(goal, goal_text, verdicts))
-        return decision.seat_lint_hints(advice) or []
-    except Exception:
-        return []
 
 
 def create(ctx: Ctx, a) -> dict:
@@ -1244,7 +1227,7 @@ def create(ctx: Ctx, a) -> dict:
         warnings.append("image attachments will be sent to the selected model and may contain sensitive information")
     if same_reviewer:
         warnings.append(f"reviewer '{reviewer}' is the same as the worker; self-review is a known false-pass risk (declare a distinct --reviewer)")
-    lint = dispatch_lint(cfg, a, goal_text, ctx)
+    lint = dispatch_lint(cfg, a, goal_text)
     if lint and str((cfg.get("tasks") or {}).get("lint", "warn")) == "refuse":
         raise AKError("dispatch lint refused the brief", "; ".join(lint),
                       "add the missing parts, or set [tasks] lint = \"warn\"", data={"lint": lint, "task_created": False},

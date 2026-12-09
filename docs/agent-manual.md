@@ -426,7 +426,7 @@ propose memory+skill edits
 | `--from-git` | bool |  | cold start: propose entries mined from git history (no model) |
 | `--limit` | int | `500` | commits to read with --from-git |
 
-- **Output `data`:** `proposal,actions,invalid,by_op,observations,skill_suggestions,triage?`
+- **Output `data`:** `proposal,actions,invalid,by_op,observations,skill_suggestions`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)
 - **Side effects:** state
 - **Example:** `agentkit memory curate --task t123`
