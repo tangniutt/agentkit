@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cursor CLI stream-json adapter contract and process behavior."""
 import json
+import time
 import os
 import sys
 from pathlib import Path
@@ -282,3 +283,36 @@ def test_cursor_sdk_requires_explicit_model(tmp_path):
 def test_cursor_sdk_transport_validation(tmp_path):
     with pytest.raises(ValueError, match="transport"):
         CursorBackend({"workers": {"cursor": {"transport": "invalid"}}}, {}, tmp_path, tmp_path)
+
+
+def test_worker_death_mid_stream_fails_fast(tmp_path):
+    """A dead cursor worker whose grandchild holds stdout open must fail, not hang."""
+    work = tmp_path / "work"
+    task_dir = tmp_path / "task"
+    work.mkdir()
+    task_dir.mkdir()
+    (work / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    script = tmp_path / "dying_cursor.py"
+    script.write_text('''import json, os, subprocess, sys
+print(json.dumps({"type": "system", "subtype": "init", "apiKeySource": "env", "cwd": os.getcwd(),
+    "session_id": "ses_dead", "model": "fake", "permissionMode": "default", "mcp_servers": []}))
+sys.stdout.flush()
+# A detached grandchild inherits stdout and keeps the pipe's write end open.
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"],
+                 stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)
+sys.stderr.write("cursor worker died abruptly\\n")
+sys.stderr.flush()
+sys.exit(1)
+''', encoding="utf-8")
+    config = tmp_path / "cursor-config"
+    cfg = {"workers": {"cursor": {"command": [sys.executable, str(script)], "model": "fake-model",
+                                  "config_dir": str(config)}}}
+    task = {"id": "t123abc", "goal": "fix add", "checks": [], "allow": [], "model": "fake-model",
+            "budget": {"tokens": 0, "usd": 0, "minutes": 5}, "prior": {}}
+    backend = CursorBackend(cfg, task, work, task_dir)
+    started = time.monotonic()
+    outcome = backend.run("memory", None)
+    elapsed = time.monotonic() - started
+    assert elapsed < 20
+    assert outcome.status == "failed" and outcome.code == "AK-WORKER-CRASH"
+    assert "died mid-stream" in outcome.reason and "cursor worker died abruptly" in outcome.reason

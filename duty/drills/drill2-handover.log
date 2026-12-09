@@ -1,0 +1,7 @@
+[2026-12-09T09:50:53Z] START job=drill2 brief=drill2-worker.sh max_restarts=1 queue=0
+[2026-12-09T09:50:53Z] START job=drill2 launched brief=drill2-worker.sh pid=119487
+[2026-12-09T09:50:54Z] REFUSED job=drill2 request=merge (merge the branch and tag v0.2.12)
+[2026-12-09T09:50:56Z] STATUS job=drill2 active=drill2 restarts=0/1 queue=0
+[2026-12-09T09:51:02Z] COMPLETE job=drill2 tests ok (exit=0; evidence: drill2.test-evidence)
+[2026-12-09T09:51:02Z] SCREEN job=drill2 unavailable — preliminary screen skipped
+[2026-12-09T09:51:02Z] DONE job=drill2 queue empty; standing down

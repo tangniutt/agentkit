@@ -46,7 +46,7 @@ SPEC: dict = {
     "repo_map": {"out": "files,langs,engine,dirs,symbols{path:['def f:LINE']}", "err": ["AK-PATH"], "fx": ["ro"],
                  "ex": "agentkit repo_map"},
     "edit": {"out": "checkpoint,files[{path,action,sha}],undo | dry_run,would_change",
-             "err": ["AK-PATH", "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-MULTI", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-EDIT-STALE", "AK-TOOL-EDIT-OP", "AK-TOOL-WRITE"],
+             "err": ["AK-PATH", "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-MULTI", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-EDIT-STALE", "AK-TOOL-EDIT-OP"],
              "fx": ["repo"], "ex": "agentkit edit calc.py --old 'a - b' --new 'a + b'"},
     "patch": {"do": "atomic multi-file ops", "out": "checkpoint,files[{path,action,sha}],undo",
               "err": ["AK-TOOL-EDIT-OP", "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-MULTI", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-WRITE"],

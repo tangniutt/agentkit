@@ -1,0 +1,3 @@
+[2026-12-09T09:51:15Z] START job=drill3 brief=drill3-worker.sh max_restarts=3 queue=0
+[2026-12-09T09:51:15Z] START job=drill3 launched brief=drill3-worker.sh pid=119515
+[2026-12-09T09:52:16Z] STOPPED-NO-PROGRESS job=drill3 no log growth or repo change for 60s; killed pid=119517; not relaunched (note: note-drill3.txt)

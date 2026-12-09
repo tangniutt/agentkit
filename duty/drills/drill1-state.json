@@ -1,0 +1,13 @@
+{
+  "active_job": "drill1",
+  "brief": "/data/home/repos/agentkit/duty/drills/drill1-worker.sh",
+  "max_restarts": 2,
+  "restarts_used": 1,
+  "queue": [],
+  "test_cmd": "python3 -c \"t=open('/data/home/agentkit-work/drill1-counter').read().count('run'); print('runs',t); raise SystemExit(0 if t==2 else 1)\"",
+  "progress_timeout_s": 120,
+  "max_runtime_s": 300,
+  "started_at": "2026-12-09T09:50:00Z",
+  "officer_model": "zai-org/GLM-5.3",
+  "worker_model": "DeepSeek-V4.1-Flash-TR"
+}

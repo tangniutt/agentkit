@@ -1,0 +1,13 @@
+{
+  "active_job": "drill3",
+  "brief": "/data/home/repos/agentkit/duty/drills/drill3-worker.sh",
+  "max_restarts": 3,
+  "restarts_used": 0,
+  "queue": [],
+  "test_cmd": "",
+  "progress_timeout_s": 60,
+  "max_runtime_s": 300,
+  "started_at": "2026-12-09T09:52:00Z",
+  "officer_model": "zai-org/GLM-5.3",
+  "worker_model": "DeepSeek-V4.1-Flash-TR"
+}

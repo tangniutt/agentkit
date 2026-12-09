@@ -13,9 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from agentkit import release
+from agentkit import __version__ as VERSION  # release targets the package version (bumped per release)
 from agentkit.core import AKError, Ctx
-
-VERSION = "0.2.10"
 
 
 def _project(root: Path, version: str = VERSION):

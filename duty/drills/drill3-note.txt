@@ -1,0 +1,1 @@
+stopped drill3 at 2026-12-09T09:52:16Z: no progress for 60s
