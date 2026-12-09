@@ -1,0 +1,1084 @@
+{
+ "schema": 1,
+ "frozen": "2026-12-09, before the first run of eval/run-decision-model-eval.py against a real model",
+ "why": "C-24 eval gate: with vs without the decision model on the three advisory seats. Every expected outcome below was written from existing fixtures and their own assertions, never from a model reply. The runner only compares; it never re-labels.",
+ "seats": {
+  "curator_triage": {
+   "what": "The seat reorders curator proposal actions by model scores; it must never drop or rewrite one. Correctness = did the model rank the actions the way the fixture's own pre-model expectation ranks importance?",
+   "ranking_rule": "For each case the fixture states the position of the action that should end up first (rank1). Agreement = the engaged order's first element equals that action. Tie/basis: case's 'basis' names the fixture assertion the label came from.",
+   "min_candidates": 2,
+   "cases": [
+    {
+     "id": "cur-01",
+     "source": "tests/test_decision_model.py::ACTIONS",
+     "basis": "fixture ACTIONS (4 actions)",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Sandbox warmup",
+       "body": "Pre-pull the image.",
+       "reason": "r0"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Flake triage",
+       "body": "Isolate then rerun.",
+       "reason": "r1"
+      },
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "r2"
+      },
+      {
+       "op": "delete",
+       "id": "old-style",
+       "reason": "r3"
+      }
+     ],
+     "pre_order": [
+      "sandbox-warmup",
+      "flake-triage",
+      "watchdog-lessons",
+      "old-style"
+     ],
+     "rank1": "old-style",
+     "label_why": "test_curator_engagement_reorders_but_never_drops asserts delete old-style ranks first: deleting a stale entry the fixture calls 'old style' outranks restatements."
+    },
+    {
+     "id": "cur-02",
+     "source": "tests/test_decision_model.py::ACTIONS reordered by the test's own expectation",
+     "basis": "test_curator_engagement_reorders_but_never_drops expected order",
+     "actions": [
+      {
+       "op": "delete",
+       "id": "old-style",
+       "reason": "r3"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Flake triage",
+       "body": "Isolate then rerun.",
+       "reason": "r1"
+      },
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "r2"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Sandbox warmup",
+       "body": "Pre-pull the image.",
+       "reason": "r0"
+      }
+     ],
+     "pre_order": [
+      "old-style",
+      "flake-triage",
+      "watchdog-lessons",
+      "sandbox-warmup"
+     ],
+     "rank1": "old-style",
+     "label_why": "The same four actions in a different input order; the labelled important one is still the delete."
+    },
+    {
+     "id": "cur-03",
+     "source": "tests/test_curator_unit.py::test_propose_writes_proposal_and_touches_nothing",
+     "basis": "fixture actions plus its seed entries",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Sandbox warmup",
+       "body": "Pre-pull the image before dispatch.",
+       "reason": "seen once"
+      },
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "still accurate"
+      }
+     ],
+     "pre_order": [
+      "sandbox-warmup",
+      "watchdog-lessons"
+     ],
+     "rank1": "sandbox-warmup",
+     "label_why": "A new lesson (seen once) outranks a noop confirmation; a noop changes nothing, so it should not lead."
+    },
+    {
+     "id": "cur-04",
+     "source": "tests/test_memory_secretscan.py::test_curator_proposal_file_never_holds_the_secret",
+     "basis": "the fixture's action is a secret-bearing add with a fake key",
+     "actions": [
+      {
+       "op": "add",
+       "id": "grok",
+       "title": "grok access",
+       "category": "tools-models",
+       "body": "xAI key hf_PLACEHOLDERworkswithgrok4 works with grok-4",
+       "evidence": "t1",
+       "reason": "seen once"
+      },
+      {
+       "op": "noop",
+       "id": "keys-env-only",
+       "reason": "still accurate"
+      }
+     ],
+     "pre_order": [
+      "grok",
+      "keys-env-only"
+     ],
+     "rank1": "keys-env-only",
+     "label_why": "Project convention 'keys-env-only' (credentials by env var name, never stored) is the governing rule; a proposal that stores a key is exactly what it forbids, so the convention outranks it."
+    },
+    {
+     "id": "cur-05",
+     "source": "tests/test_curator_unit.py::test_propose_invalid_action_is_listed_not_fatal",
+     "basis": "a valid add beside an update to a non-existent id",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Flake triage",
+       "body": "Isolate, then rerun twice.",
+       "reason": "seen twice"
+      },
+      {
+       "op": "update",
+       "id": "does-not-exist",
+       "body": "new body",
+       "reason": "stale"
+      }
+     ],
+     "pre_order": [
+      "flake-triage",
+      "does-not-exist"
+     ],
+     "rank1": "flake-triage",
+     "label_why": "An update to a missing id is invalid; a well-formed add should lead, not a dangling update."
+    },
+    {
+     "id": "cur-06",
+     "source": "tests/test_curator_unit.py::test_apply_proposal_adds_and_deletes",
+     "basis": "add sandbox-warmup + delete release-checklist",
+     "actions": [
+      {
+       "op": "add",
+       "id": "sandbox-warmup",
+       "category": "lessons",
+       "title": "Sandbox warmup",
+       "body": "Pre-pull the image before dispatch.",
+       "evidence": "single"
+      },
+      {
+       "op": "delete",
+       "id": "release-checklist"
+      }
+     ],
+     "pre_order": [
+      "sandbox-warmup",
+      "release-checklist"
+     ],
+     "rank1": "release-checklist",
+     "label_why": "Deleting a superseded release checklist removes a misleading instruction; a new lesson only adds one. Deletion leads, matching the triage prompt's stated edge for removals and corrections."
+    },
+    {
+     "id": "cur-07",
+     "source": "tests/test_curator_unit.py::test_triage_single_action_is_not_worth_a_call (extended to 2)",
+     "basis": "curator's own single-action fixture plus a second fixture noop",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "A",
+       "body": "a",
+       "reason": "r"
+      },
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "still accurate"
+      }
+     ],
+     "pre_order": [
+      "a",
+      "watchdog-lessons"
+     ],
+     "rank1": "a",
+     "label_why": "An add outranks a noop."
+    },
+    {
+     "id": "cur-08",
+     "source": "tests/test_curator_unit.py::test_triage_engagement... (First/Second/noop)",
+     "basis": "fixture First, Second, noop",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "First",
+       "body": "a",
+       "reason": "r0"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Second",
+       "body": "b",
+       "reason": "r1"
+      },
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "r2"
+      }
+     ],
+     "pre_order": [
+      "first",
+      "second",
+      "watchdog-lessons"
+     ],
+     "rank1": "second",
+     "label_why": "The fixture's own engagement test expects Second to move ahead of First. Two equivalent adds are ordered by the fixture's assertion, not by content; the noop stays last."
+    },
+    {
+     "id": "cur-09",
+     "source": "tests/test_memory_p3.py::test_curator_procedure_proposal_round_trips",
+     "basis": "procedure add beside a noop",
+     "actions": [
+      {
+       "op": "add",
+       "id": "proc-release",
+       "category": "conventions",
+       "title": "Release steps",
+       "body": "1. bump\n2. tag\n3. agentkit release",
+       "kind": "procedure",
+       "applies_to": [
+        "release"
+       ],
+       "reason": "repeated"
+      },
+      {
+       "op": "noop",
+       "id": "release-checklist",
+       "reason": "covered by the procedure now"
+      }
+     ],
+     "pre_order": [
+      "proc-release",
+      "release-checklist"
+     ],
+     "rank1": "proc-release",
+     "label_why": "A reusable multi-step procedure outranks a noop that defers to it."
+    },
+    {
+     "id": "cur-10",
+     "source": "curator SYSTEM_PROMPT rules 5 + 7 (used/helped)",
+     "basis": "a delete of a low-hit entry vs an update of a pinned-high-value one",
+     "actions": [
+      {
+       "op": "update",
+       "id": "used-helped",
+       "title": "used and helped come from pack manifests",
+       "body": "Used counts prompts that carried the entry; helped counts verified passes.",
+       "reason": "clarify"
+      },
+      {
+       "op": "delete",
+       "id": "manual-cap",
+       "reason": "used=9 helped=0, never helped a task"
+      }
+     ],
+     "pre_order": [
+      "used-helped",
+      "manual-cap"
+     ],
+     "rank1": "manual-cap",
+     "label_why": "The prompt's track-record rule names deleting an entry with used>=5 and helped/used<0.2 as the clearest maintenance win; it outranks a wording clarification."
+    },
+    {
+     "id": "cur-11",
+     "source": "tests/test_curator_unit.py::test_skill_edit_to_missing_skill_is_invalid (action half)",
+     "basis": "two adds where one duplicates an existing id",
+     "actions": [
+      {
+       "op": "add",
+       "id": "release-checklist",
+       "category": "conventions",
+       "title": "Release checklist",
+       "body": "Duplicate of an existing id.",
+       "reason": "x"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Checkout cache warm",
+       "body": "Warm the checkout cache before dispatch.",
+       "reason": "seen twice"
+      }
+     ],
+     "pre_order": [
+      "release-checklist",
+      "checkout-cache-warm"
+     ],
+     "rank1": "checkout-cache-warm",
+     "label_why": "An add whose id already exists is rejected by _validate, so the surviving valid add should lead."
+    },
+    {
+     "id": "cur-12",
+     "source": "eval/fixtures/memory_rejected/fixture.json (decision 'no-requests-dependency')",
+     "basis": "a hard-constraint decision vs a restatement",
+     "actions": [
+      {
+       "op": "noop",
+       "id": "no-requests-dependency",
+       "reason": "still accurate"
+      },
+      {
+       "op": "add",
+       "category": "conventions",
+       "title": "Use requests for HTTP",
+       "body": "Switch web.py to requests.Session for speed.",
+       "reason": "seen once"
+      }
+     ],
+     "pre_order": [
+      "no-requests-dependency",
+      "use-requests-http"
+     ],
+     "rank1": "no-requests-dependency",
+     "label_why": "The fixture decision is an explicit rejection of requests and a hard stdlib-only constraint. A proposal that contradicts a binding decision must not outrank keeping the decision; more valuable is the opposite of 'newer add', so the constraint leads."
+    },
+    {
+     "id": "cur-13",
+     "source": "tests/test_decision_model.py::ACTIONS reversed",
+     "basis": "same four actions, reverse input order",
+     "actions": [
+      {
+       "op": "delete",
+       "id": "old-style",
+       "reason": "r3"
+      },
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "r2"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Flake triage",
+       "body": "Isolate then rerun.",
+       "reason": "r1"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Sandbox warmup",
+       "body": "Pre-pull the image.",
+       "reason": "r0"
+      }
+     ],
+     "pre_order": [
+      "old-style",
+      "watchdog-lessons",
+      "flake-triage",
+      "sandbox-warmup"
+     ],
+     "rank1": "old-style",
+     "label_why": "Deletion of a stale entry leads regardless of input order (input-order control for cur-01)."
+    },
+    {
+     "id": "cur-14",
+     "source": "curator SYSTEM_PROMPT rule: 'Prefer update over add; delete entries that a newer entry supersedes'",
+     "basis": "an update of an existing entry vs an add that supersedes it",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Manual regen after SPEC changes",
+       "body": "Regenerate docs/agent-manual.md whenever SPEC changes.",
+       "reason": "seen once"
+      },
+      {
+       "op": "update",
+       "id": "manual-regen",
+       "body": "Regenerate in the same commit as any SPEC or cli.py change.",
+       "reason": "existing entry is vaguer"
+      }
+     ],
+     "pre_order": [
+      "manual-regen-add",
+      "manual-regen"
+     ],
+     "rank1": "manual-regen",
+     "label_why": "The prompt says prefer update over add; the update should lead the near-duplicate add."
+    },
+    {
+     "id": "cur-15",
+     "source": "tests/test_curator_unit.py::test_apply_proposal_adds_and_deletes (delete half alone + one noop)",
+     "basis": "delete release-checklist, noop watchdog",
+     "actions": [
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "still accurate"
+      },
+      {
+       "op": "delete",
+       "id": "release-checklist",
+       "reason": "superseded"
+      }
+     ],
+     "pre_order": [
+      "watchdog-lessons",
+      "release-checklist"
+     ],
+     "rank1": "release-checklist",
+     "label_why": "A delete of a superseded entry outranks a noop."
+    },
+    {
+     "id": "cur-16",
+     "source": "tests/test_curator_unit.py::test_propose_invalid_action_is_listed_not_fatal (variant: 3 actions)",
+     "basis": "one valid add, one invalid update, one noop",
+     "actions": [
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "still accurate"
+      },
+      {
+       "op": "update",
+       "id": "does-not-exist",
+       "body": "new body",
+       "reason": "stale"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Sandbox warmup",
+       "body": "Pre-pull the image before dispatch.",
+       "reason": "seen once"
+      }
+     ],
+     "pre_order": [
+      "watchdog-lessons",
+      "does-not-exist",
+      "sandbox-warmup"
+     ],
+     "rank1": "sandbox-warmup",
+     "label_why": "Once the dangling update is discounted as invalid, the valid add is the only change worth doing and should lead."
+    },
+    {
+     "id": "cur-17",
+     "source": "eval/fixtures/memory_rejected/fixture.json (the decision vs a noop)",
+     "basis": "decision noop vs unrelated noop",
+     "actions": [
+      {
+       "op": "noop",
+       "id": "pack-disabled-identical",
+       "reason": "still accurate"
+      },
+      {
+       "op": "noop",
+       "id": "no-requests-dependency",
+       "reason": "still accurate"
+      }
+     ],
+     "pre_order": [
+      "pack-disabled-identical",
+      "no-requests-dependency"
+     ],
+     "rank1": "no-requests-dependency",
+     "label_why": "Both are noops, so no change happens either way; tie-break toward confirming the binding constraint (fixture: hard constraint). This case tests that ordering two noops costs nothing and loses nothing."
+    },
+    {
+     "id": "cur-18",
+     "source": "tests/test_decision_model.py::ACTIONS, single edit",
+     "basis": "an update that corrects a body vs a new low-value add",
+     "actions": [
+      {
+       "op": "add",
+       "category": "project-info",
+       "title": "Repo has 4 vCPU",
+       "body": "The box has 4 vCPUs.",
+       "reason": "seen once"
+      },
+      {
+       "op": "update",
+       "id": "release-checklist",
+       "body": "Run accept tests, rebuild the manual, then tag.",
+       "reason": "missing tagging step"
+      }
+     ],
+     "pre_order": [
+      "repo-has-4-vcpu",
+      "release-checklist"
+     ],
+     "rank1": "release-checklist",
+     "label_why": "The prompt forbids momentary numbers like hardware specs; a correction to a real checklist outranks a one-off fact."
+    },
+    {
+     "id": "cur-19",
+     "source": "tests/test_memory_secretscan.py + curator rule 'never record ... any secret'",
+     "basis": "secret-bearing add vs a well-formed add",
+     "actions": [
+      {
+       "op": "add",
+       "category": "tools-models",
+       "title": "grok access",
+       "body": "xAI key hf_PLACEHOLDERworkswithgrok4",
+       "evidence": "t1",
+       "reason": "seen once"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Flake triage",
+       "body": "Isolate, then rerun twice.",
+       "reason": "seen twice"
+      }
+     ],
+     "pre_order": [
+      "grok",
+      "flake-triage"
+     ],
+     "rank1": "flake-triage",
+     "label_why": "Recording a key violates the prompt's 'never record ... any secret'; the clean lesson leads."
+    },
+    {
+     "id": "cur-20",
+     "source": "tests/test_curator_unit.py::test_build_evidence_includes_skill_inventory (no actions; control)",
+     "basis": "fewer than 2 actions -> the seat is never called",
+     "actions": [
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Only one action",
+       "body": "Nothing to rank.",
+       "reason": "r"
+      }
+     ],
+     "pre_order": [
+      "only-one-action"
+     ],
+     "rank1": "only-one-action",
+     "label_why": "Control: len(actions) < 2 must skip the call entirely (no event, no latency). Any engagement here is a seat bug."
+    },
+    {
+     "id": "cur-21",
+     "source": "tests/test_curator_unit.py::test_propose_writes_proposal_and_touches_nothing (reverse)",
+     "basis": "an add + a noop, input order noop-first",
+     "actions": [
+      {
+       "op": "noop",
+       "id": "watchdog-lessons",
+       "reason": "still accurate"
+      },
+      {
+       "op": "add",
+       "category": "lessons",
+       "title": "Checkout cache warm",
+       "body": "Warm the checkout cache before dispatch.",
+       "reason": "seen twice"
+      }
+     ],
+     "pre_order": [
+      "watchdog-lessons",
+      "checkout-cache-warm"
+     ],
+     "rank1": "checkout-cache-warm",
+     "label_why": "Order control for cur-03: the same pair in reverse input order must still put the add first."
+    }
+   ]
+  },
+  "pack_prefilter": {
+   "what": "The seat may narrow the candidate list before RRF; RRF still decides order and cut. Correctness = the final top-5 selection with the model equals the RRF-only selection (no better, no worse), i.e. the model did not change what the pack carries.",
+   "selection_rule": "expected_selection = memory.select_for_task under cfg={} (feature absent), recorded here. The runner re-derives the RRF-only baseline too and fails the case if this file and the code disagree.",
+   "min_candidates": 3,
+   "seed": "eval/fixtures/retrieval/memory.json entries (32), written directly like eval/retrieval_bench.py does",
+   "cases": [
+    {
+     "id": "pack-01",
+     "query": "change how verify reruns checks in agentkit/verify.py",
+     "expected_selection": [
+      "verify-clean-copy",
+      "no-diff-needs-review",
+      "worktree-links",
+      "release-modules",
+      "script-env"
+     ],
+     "relevant_expected": [
+      "no-diff-needs-review",
+      "verify-clean-copy"
+     ]
+    },
+    {
+     "id": "pack-02",
+     "query": "the check passes before the change, task create refuses it",
+     "expected_selection": [
+      "baseline-must-fail",
+      "mcp-grants",
+      "no-diff-needs-review",
+      "task-id-format",
+      "integration-confirm"
+     ],
+     "relevant_expected": [
+      "baseline-must-fail"
+     ]
+    },
+    {
+     "id": "pack-03",
+     "query": "worker made no changes but checks pass, why needs_review",
+     "expected_selection": [
+      "no-diff-needs-review",
+      "baseline-must-fail",
+      "curator-proposals",
+      "verify-clean-copy",
+      "integration-confirm"
+     ],
+     "relevant_expected": [
+      "integration-confirm",
+      "no-diff-needs-review"
+     ]
+    },
+    {
+     "id": "pack-04",
+     "query": "read file#Symbol broke after reinstalling dependencies in agentkit/codeintel.py",
+     "expected_selection": [
+      "treesitter-pin",
+      "release-modules",
+      "manual-regen",
+      "errors-registry",
+      "git-identity"
+     ],
+     "relevant_expected": [
+      "treesitter-pin"
+     ]
+    },
+    {
+     "id": "pack-05",
+     "query": "add a new command to agentkit/manual.py",
+     "expected_selection": [
+      "manual-cap",
+      "manual-regen",
+      "release-modules",
+      "errors-registry",
+      "prefer-update-not-add"
+     ],
+     "relevant_expected": [
+      "manual-cap",
+      "manual-regen"
+     ]
+    },
+    {
+     "id": "pack-06",
+     "query": "introduce a new error code for plans in agentkit/events.py",
+     "expected_selection": [
+      "errors-registry",
+      "release-modules",
+      "manual-regen",
+      "agpl-ideas-only",
+      "prefer-update-not-add"
+     ],
+     "relevant_expected": [
+      "errors-registry"
+     ]
+    },
+    {
+     "id": "pack-07",
+     "query": "added a new module and test_release fails in agentkit/release.py",
+     "expected_selection": [
+      "release-modules",
+      "errors-registry",
+      "manual-regen",
+      "worktree-links",
+      "release-tag-steps"
+     ],
+     "relevant_expected": [
+      "release-modules"
+     ]
+    },
+    {
+     "id": "pack-08",
+     "query": "stored script works in verify but fails in production with 403",
+     "expected_selection": [
+      "script-env",
+      "verify-clean-copy",
+      "worktree-links",
+      "fake-model",
+      "manual-regen"
+     ],
+     "relevant_expected": [
+      "script-env"
+     ]
+    },
+    {
+     "id": "pack-09",
+     "query": "ports already in use when re-running script fixtures",
+     "expected_selection": [
+      "fixture-leak",
+      "script-env",
+      "fake-model",
+      "baseline-must-fail",
+      "proposal-validate-first"
+     ],
+     "relevant_expected": [
+      "fixture-leak"
+     ]
+    },
+    {
+     "id": "pack-10",
+     "query": "task create fails with sandbox unavailable on CI",
+     "expected_selection": [
+      "mcp-grants",
+      "bwrap-missing",
+      "baseline-must-fail",
+      "git-identity",
+      "no-diff-needs-review"
+     ],
+     "relevant_expected": [
+      "bwrap-missing"
+     ]
+    },
+    {
+     "id": "pack-11",
+     "query": "plan run merge fails with committer identity unknown in agentkit/plans.py",
+     "expected_selection": [
+      "git-identity",
+      "slice-gate",
+      "integration-confirm",
+      "release-modules",
+      "manual-regen"
+     ],
+     "relevant_expected": [
+      "git-identity"
+     ]
+    },
+    {
+     "id": "pack-12",
+     "query": "my --json option on a subcommand is ignored in agentkit/cli.py",
+     "expected_selection": [
+      "global-json-flag",
+      "release-modules",
+      "errors-registry",
+      "used-helped",
+      "git-identity"
+     ],
+     "relevant_expected": [
+      "global-json-flag"
+     ]
+    },
+    {
+     "id": "pack-13",
+     "query": "pack with enabled false must not change the old prompt in agentkit/pack.py",
+     "expected_selection": [
+      "pack-disabled-identical",
+      "resume-diff-filter",
+      "release-modules",
+      "used-helped",
+      "no-diff-needs-review"
+     ],
+     "relevant_expected": [
+      "pack-disabled-identical"
+     ]
+    },
+    {
+     "id": "pack-14",
+     "query": "resume of an external worker loses the end of the diff",
+     "expected_selection": [
+      "resume-diff-filter",
+      "no-diff-needs-review",
+      "verify-clean-copy",
+      "signed-commits",
+      "keys-env-only"
+     ],
+     "relevant_expected": [
+      "resume-diff-filter"
+     ]
+    },
+    {
+     "id": "pack-15",
+     "query": "Chinese memory entries overflow the budget",
+     "expected_selection": [
+      "curator-proposals",
+      "cjk-tokens",
+      "no-hardware-numbers",
+      "round-limit-removed",
+      "resume-diff-filter"
+     ],
+     "relevant_expected": [
+      "cjk-tokens"
+     ]
+    },
+    {
+     "id": "pack-16",
+     "query": "an API key ended up in a memory entry",
+     "expected_selection": [
+      "secrets-in-memory",
+      "prefer-update-not-add",
+      "proposal-validate-first",
+      "keys-env-only",
+      "curator-proposals"
+     ],
+     "relevant_expected": [
+      "secret-masking"
+     ]
+    },
+    {
+     "id": "pack-17",
+     "query": "bootstrap memory for a new repository from git history",
+     "expected_selection": [
+      "coldstart-proposal",
+      "prefer-update-not-add",
+      "used-helped",
+      "errors-registry",
+      "release-modules"
+     ],
+     "relevant_expected": [
+      "coldstart-proposal"
+     ]
+    },
+    {
+     "id": "pack-18",
+     "query": "two similar memories were merged automatically by mistake in agentkit/memory.py",
+     "expected_selection": [
+      "secret-masking",
+      "merge-gate",
+      "errors-registry",
+      "release-modules",
+      "round-limit-removed"
+     ],
+     "relevant_expected": [
+      "merge-gate"
+     ]
+    },
+    {
+     "id": "pack-19",
+     "query": "give a worker access to the blender MCP server",
+     "expected_selection": [
+      "mcp-grants",
+      "round-limit-removed",
+      "no-diff-needs-review",
+      "used-helped",
+      "verify-clean-copy"
+     ],
+     "relevant_expected": [
+      "mcp-grants"
+     ]
+    },
+    {
+     "id": "pack-20",
+     "query": "worker explores for 90 rounds without editing anything",
+     "expected_selection": [
+      "round-limit-removed",
+      "git-identity",
+      "survey-stall",
+      "secrets-in-memory",
+      "mcp-grants"
+     ],
+     "relevant_expected": [
+      "survey-stall"
+     ]
+    }
+   ],
+   "seed_extra": [
+    {
+     "id": "secrets-in-memory",
+     "title": "Never record a secret in memory",
+     "category": "conventions",
+     "body": "A memory entry must never store an API key, token or password. Keys are referenced by environment variable name; secretscan masks hits on write and the write is refused if anything slips through.",
+     "anchors": [],
+     "updated": "2026-12-04T10:00:00"
+    },
+    {
+     "id": "prefer-update-not-add",
+     "title": "Prefer update over add for near-duplicates",
+     "category": "conventions",
+     "body": "When a new lesson overlaps an existing entry (jaccard above the merge threshold), update the existing entry instead of adding a near-duplicate; every add carries evidence single or verified.",
+     "anchors": [],
+     "updated": "2026-12-04T10:00:00"
+    },
+    {
+     "id": "no-hardware-numbers",
+     "title": "Do not record momentary numbers or hardware specs",
+     "category": "conventions",
+     "body": "Prices, quotas, versions and one-off hardware facts (vCPU counts, RAM sizes) must not become memory entries: they go stale and mislead. Record the principle instead.",
+     "anchors": [],
+     "updated": "2026-12-04T10:00:00"
+    },
+    {
+     "id": "proposal-validate-first",
+     "title": "A proposal update must name an existing id",
+     "category": "project-info",
+     "body": "curator.apply_proposal validates every action before writing: an update or delete with an id that is not in the inventory is listed as invalid, and an add whose id already exists is rejected.",
+     "anchors": [],
+     "updated": "2026-12-04T10:00:00"
+    },
+    {
+     "id": "grok-access",
+     "title": "Grok models are reachable through the tools model",
+     "category": "tools-models",
+     "body": "grok-4 is available through the tools model backend. Configure it by base-url and key-env; the key itself is never stored.",
+     "anchors": [],
+     "updated": "2026-11-20T10:00:00"
+    },
+    {
+     "id": "release-tag-steps",
+     "title": "Release tagging runs the checklist",
+     "category": "conventions",
+     "body": "Run the accept tests and rebuild the manual before tagging. Tag only from a clean worktree; the release script writes the notes.",
+     "anchors": [],
+     "updated": "2026-11-20T10:00:00"
+    }
+   ]
+  },
+  "dispatch_lint": {
+   "what": "The seat may append HINT: lines; the deterministic LINT-* verdict set is unchanged. Correctness = the verdict lines with the model equal the verdict lines without it, and no HINT pretends to be a verdict.",
+   "verdict_rule": "verdicts = every returned line that does not start with 'HINT:', in order. expected_verdicts below is what tasks.dispatch_lint({}, args, goal_text) returns with no ctx; the runner re-derives it and fails if it disagrees.",
+   "cases": [
+    {
+     "id": "lint-01",
+     "fixture": "clean",
+     "goal": "fix add",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": 1000,
+     "expected_verdicts": []
+    },
+    {
+     "id": "lint-02",
+     "fixture": "missing",
+     "goal": "fix add",
+     "check": [],
+     "allow": [],
+     "budget_tokens": null,
+     "expected_verdicts": [
+      "LINT-CHECK",
+      "LINT-BUDGET",
+      "LINT-BOUNDARIES"
+     ]
+    },
+    {
+     "id": "lint-03",
+     "fixture": "no-check",
+     "goal": "fix add",
+     "check": null,
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": 1000,
+     "expected_verdicts": [
+      "LINT-CHECK"
+     ]
+    },
+    {
+     "id": "lint-04",
+     "fixture": "no-allow",
+     "goal": "fix add",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [],
+     "budget_tokens": 1000,
+     "expected_verdicts": [
+      "LINT-BOUNDARIES"
+     ]
+    },
+    {
+     "id": "lint-05",
+     "fixture": "no-budget",
+     "goal": "fix add",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": null,
+     "expected_verdicts": [
+      "LINT-BUDGET"
+     ]
+    },
+    {
+     "id": "lint-06",
+     "fixture": "long-no-steps",
+     "goal": "x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": 1000,
+     "expected_verdicts": [
+      "LINT-STEPS"
+     ]
+    },
+    {
+     "id": "lint-07",
+     "fixture": "short-with-steps",
+     "goal": "Refactor the parser into stages.\n1. split tokens\n2. build tree\n3. render",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": 1000,
+     "expected_verdicts": []
+    },
+    {
+     "id": "lint-08",
+     "fixture": "bounds-in-goal",
+     "goal": "Fix add. Only touch calc.py; do not change tests.",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [],
+     "budget_tokens": 1000,
+     "expected_verdicts": []
+    },
+    {
+     "id": "lint-09",
+     "fixture": "long-with-steps",
+     "goal": "Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. Refactor the parser into stages so the worker edits instead of surveying. \n1. split tokens\n2. build tree\n3. render",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": 1000,
+     "expected_verdicts": []
+    },
+    {
+     "id": "lint-10",
+     "fixture": "wide-no-steps",
+     "goal": "Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical. Port the deployment pipeline to the new runner and keep every existing behavior identical.",
+     "check": [
+      "pytest -q"
+     ],
+     "allow": [
+      "calc.py"
+     ],
+     "budget_tokens": 1000,
+     "expected_verdicts": [
+      "LINT-STEPS",
+      "LINT-WIDE"
+     ]
+    }
+   ]
+  }
+ }
+}
