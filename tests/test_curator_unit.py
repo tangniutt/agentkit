@@ -38,6 +38,22 @@ def _proposal_files(ctx):
     return sorted(d.glob("*.json")) if d.exists() else []
 
 
+class _ScriptedClient:
+    """Fake ChatClient returning a scripted sequence of replies (or raising); records call kwargs."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []  # (messages, kwargs) per call
+
+    def chat(self, messages, timeout=None, max_tokens=None):
+        self.calls.append((messages, {"timeout": timeout, "max_tokens": max_tokens}))
+        reply = self.replies[min(len(self.calls), len(self.replies)) - 1]
+        if isinstance(reply, Exception):
+            raise reply
+        return {"choices": [{"message": {"content": reply}}]}
+
+
+
 def test_propose_writes_proposal_and_touches_nothing(tmp_path):
     ctx = _ctx(tmp_path)
     _seed(ctx)
@@ -140,3 +156,58 @@ def test_apply_proposal_adds_and_deletes(tmp_path):
     assert ids == ["sandbox-warmup", "watchdog-lessons"]
     doc = json.loads(prop.read_text(encoding="utf-8"))
     assert doc["applied_at"] and doc["applied"] == 2
+
+
+# ---------------------------------------------------------------- reasoning-model robustness
+# DeepSeek-V4.1-Flash spends most of MAX_TOKENS on reasoning and can return empty content; the
+# curator must budget for that, wait long enough, and retry once when there is no JSON to parse.
+
+
+def _valid_payload():
+    return json.dumps({"actions": [
+        {"op": "delete", "id": "release-checklist", "reason": "superseded by the release runbook"},
+        {"op": "add", "category": "conventions", "title": "Release runbook",
+         "body": "Tag only after the accept suite is green.", "evidence": "verified", "reason": "newer entry"},
+    ]})
+
+
+def test_empty_then_valid_retries_once(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _ScriptedClient(["", _valid_payload()])
+    out = curator.propose(ctx, client=stub)
+    assert out["parse_error"] is False and out["actions"] == 2
+    assert [a["op"] for a in json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))["actions"]] == ["delete", "add"]
+    assert len(stub.calls) == 2
+
+
+def test_empty_twice_is_honest_failure(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _ScriptedClient(["", ""])
+    out = curator.propose(ctx, client=stub)
+    assert out["parse_error"] is True and out["actions"] == 0
+    assert len(stub.calls) == 2, "at most one retry"
+    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
+    assert doc["parse_error"] and doc["actions"] == []
+
+
+def test_exception_is_not_retried(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _ScriptedClient([RuntimeError("gateway down")])
+    out = curator.propose(ctx, client=stub)
+    assert out["parse_error"] is True and "gateway down" in out["model_error"]
+    assert len(stub.calls) == 1, "a model error is recorded, not retried"
+    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
+    assert doc["model_error"] and doc["actions"] == []
+
+
+def test_call_uses_reasoning_budget_and_long_timeout(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _ScriptedClient([_valid_payload()])
+    curator.propose(ctx, client=stub)
+    _, kwargs = stub.calls[0]
+    assert kwargs["max_tokens"] == 8000
+    assert kwargs["timeout"] == 300

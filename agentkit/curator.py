@@ -24,7 +24,12 @@ from .redact import redact_text
 from .secretscan import scan as _secret_scan
 
 BODY_CHARS = 400
-MAX_TOKENS = 2000
+# Reasoning models (DeepSeek-V4.1-Flash and peers) spend most of the output budget thinking before the
+# JSON answer starts; 2000 starves the answer and leaves content empty. 8000 lets thinking and answer
+# both fit. That generation also outlives the ChatClient default (120 s), so the curator passes its own
+# longer timeout instead of changing the default for every caller.
+MAX_TOKENS = 8000
+CURATE_TIMEOUT = 300.0
 SKILL_DESC_CHARS = 240
 SKILL_FIELD_CHARS = 400
 EVIDENCE = ("single", "verified")
@@ -381,16 +386,22 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": dumps(ev)}]
     text = ""
-    try:
-        resp = client.chat(messages, timeout=None, max_tokens=MAX_TOKENS)
-        msg = (resp.get("choices") or [{}])[0].get("message") or {}
-        text = str(msg.get("content") or "")
-    except Exception as e:  # model failure: keep the evidence, do not crash the supervisor
-        text = ""
-        model_err = _clip(e, 300)
-    else:
-        model_err = None
-    parsed = _parse_json(text)
+    model_err = None
+    parsed = None
+    # One retry when the reply carries no parseable JSON (reasoning models occasionally return empty
+    # content). An exception is a model_error and is recorded, not retried.
+    for attempt in range(2):
+        try:
+            resp = client.chat(messages, timeout=CURATE_TIMEOUT, max_tokens=MAX_TOKENS)
+            msg = (resp.get("choices") or [{}])[0].get("message") or {}
+            text = str(msg.get("content") or "")
+        except Exception as e:  # model failure: keep the evidence, do not crash the supervisor
+            text = ""
+            model_err = _clip(e, 300)
+            break
+        parsed = _parse_json(text)
+        if parsed is not None or attempt == 1:
+            break
     skill_names = {s["name"] for s in ev["skills"]}
     norm = _validate(ev["entries"], parsed, skill_names)
     by_op = {op: sum(1 for a in norm["actions"] if a["op"] == op) for op in ("add", "update", "delete", "noop")}
