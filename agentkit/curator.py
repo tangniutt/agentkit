@@ -42,6 +42,10 @@ OBS_TYPES = ("correction", "thrashing", "repetition", "failure", "blind_spot")
 CONFIDENCE = ("low", "medium", "high")
 SKILL_OPS = ("add", "edit", "delete")
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+# Window mode (tiered curation): the daily/weekly scheduled passes look at every task that finished
+# inside a window instead of one task. The task list is capped so one busy week cannot flood the prompt.
+MODES = ("light", "deep")
+WINDOW_TASKS = 20
 
 SYSTEM_PROMPT = """You are the memory curator for a coding agent's project memory store.
 Review the entries and task evidence and propose maintenance actions. You also observe finished work for
@@ -84,6 +88,22 @@ Output ONLY a JSON object, no prose and no markdown fences:
  "skill_suggestions": [{"skill": "<bundled skill>", "op": "add|edit|delete", "change": "...",
    "reason": "...", "evidence": "...", "scope": "...", "confidence": "low|medium|high"}],
  "notes": "..."}"""
+
+# One paragraph per window mode, appended to SYSTEM_PROMPT by system_prompt(). Task mode adds none.
+MODE_PROMPTS = {
+    "light": "Window mode (light, daily): several finished tasks are reviewed together. Focus on near-duplicates "
+             "that only show across tasks (merge them), promoting today's observations into durable entries, "
+             "refreshing the project pages, and flagging stale anchors. Do NOT propose deleting long-standing entries.",
+    "deep": "Window mode (deep, weekly): full-library hygiene. On top of the light focus, propose demote or delete "
+            "for entries with no recall evidence in this window or before it, refresh L0/L1 summaries, and suggest "
+            "skills only when repeated occurrences across the window's tasks back them.",
+}
+
+
+def system_prompt(mode: Optional[str] = None) -> str:
+    """SYSTEM_PROMPT plus the window-mode paragraph; task mode (no mode) is unchanged."""
+    para = MODE_PROMPTS.get(mode or "")
+    return SYSTEM_PROMPT + ("\n\n" + para if para else "")
 
 
 def _utc_now() -> str:
@@ -162,11 +182,79 @@ def _skills_inventory() -> list:
     return inv
 
 
-def build_evidence(ctx: Ctx, task_id: Optional[str] = None) -> dict:
-    """Entry inventory (bodies clipped), stale flags, bundled skills, and the task report + outcome entry when given."""
+_REL_RE = re.compile(r"^(\d{1,4})([mhdw])$")
+_REL_SECS = {"m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
+_STAMP_FMT = "%Y-%m-%dT%H:%M:%S"
+
+
+def parse_since(value, now: Optional[float] = None) -> float:
+    """Resolve a --since value ('30m', '24h', '7d', '2w', '2026-12-01', ISO time) to an epoch cutoff.
+
+    Durations count back from now; a bare date means local midnight; an ISO time is used as given.
+    """
+    v = str(value or "").strip()
+    if not v:
+        raise AKError("--since needs a value", "use 30m / 24h / 7d / 2w, 2026-12-01, or an ISO time",
+                      "agentkit memory curate --since 7d", code="AK-USAGE")
+    m = _REL_RE.match(v.lower())
+    if m:
+        return (now if now is not None else time.time()) - int(m.group(1)) * _REL_SECS[m.group(2)]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        try:
+            return time.mktime(time.strptime(v, "%Y-%m-%d"))
+        except ValueError:
+            pass
+    v2 = v.replace(" ", "T").rstrip("Z")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            return time.mktime(time.strptime(v2[:19], fmt))
+        except ValueError:
+            continue
+    raise AKError(f"invalid --since '{v}'", "use 30m / 24h / 7d / 2w, 2026-12-01, or an ISO time",
+                  "agentkit memory curate --since 7d", code="AK-USAGE")
+
+
+def _window_tasks(ctx: Ctx, since: float) -> tuple:
+    """Task briefs for work that finished inside the window, newest first, capped at WINDOW_TASKS."""
+    picked = []
+    for t in tasks.all_tasks(ctx.root):
+        # Ended and no longer resumable: paused/interrupted/stopped work is still in flight, not finished.
+        if t.get("status") not in tasks.TERMINAL or t.get("status") in tasks.RESUMABLE:
+            continue
+        try:
+            ended = float(t.get("ended") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ended >= since:
+            picked.append((ended, t["id"]))
+    picked.sort(reverse=True)
+    ids = [tid for _, tid in picked]
+    briefs = []
+    for tid in ids[:WINDOW_TASKS]:
+        try:
+            briefs.append(_task_evidence(ctx, tid))
+        except AKError:
+            continue
+    return briefs, max(0, len(ids) - WINDOW_TASKS)
+
+
+def build_evidence(ctx: Ctx, task_id: Optional[str] = None, since: Optional[float] = None,
+                   mode: Optional[str] = None) -> dict:
+    """Entry inventory (bodies clipped), stale flags, bundled skills, and the task evidence.
+
+    Task mode adds one task's report + outcome entry; window mode adds every task that finished
+    inside the window as `window: {since, mode, tasks, truncated?}`.
+    """
     entries = [_entry_brief(ctx, m) for m in memory.load_all(ctx)]
     ev: dict = {"entries": entries, "count": len(entries), "skills": _skills_inventory()}
-    if task_id:
+    if since is not None:
+        briefs, omitted = _window_tasks(ctx, since)
+        win = {"since": time.strftime(_STAMP_FMT, time.localtime(since)), "mode": mode or "light",
+               "tasks": briefs}
+        if omitted:
+            win["truncated"] = omitted
+        ev["window"] = win
+    elif task_id:
         ev["task"] = _task_evidence(ctx, task_id)
         try:
             ev["outcome"] = _entry_brief(ctx, memory.get(ctx, f"outcome-{task_id}"))
@@ -378,16 +466,27 @@ def _proposal_path(ctx: Ctx, task_id: Optional[str]) -> Path:
 
 
 def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] = None,
-            client=None) -> dict:
-    """Ask the curator model for maintenance actions and write them to a proposal file (never applies)."""
-    ev = build_evidence(ctx, task_id)
+            client=None, since=None, mode: Optional[str] = None) -> dict:
+    """Ask the curator model for maintenance actions and write them to a proposal file (never applies).
+
+    `since` (a --since value or an epoch cutoff) switches to window mode over finished tasks;
+    `mode` is the tier focus (light|deep). Without both, this is the single-task pass, unchanged.
+    """
+    cutoff = parse_since(since) if since is not None else None
+    focus = (mode or "light") if cutoff is not None else None
+    if focus is not None and focus not in MODES:
+        raise AKError(f"unknown --mode '{focus}'", f"use one of {', '.join(MODES)}",
+                      "agentkit memory curate --since 7d --mode light", code="AK-USAGE")
+    if cutoff is not None:
+        task_id = None  # window mode is authoritative; the CLI already refuses --task with --since
+    ev = build_evidence(ctx, task_id, since=cutoff, mode=focus)
     spec = None
     if client is None:
         spec = _resolve_spec(ctx, model_name)
         from .models import ChatClient
 
         client = ChatClient(spec)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+    messages = [{"role": "system", "content": system_prompt(focus)},
                 {"role": "user", "content": dumps(ev)}]
     text = ""
     model_err = None
@@ -419,6 +518,11 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
         "skill_suggestions": [_redact_obj(s) for s in norm["skill_suggestions"]],
         "notes": redact_text(norm["notes"]),
     }
+    if cutoff is not None:
+        doc["window"] = {"since": ev["window"]["since"], "mode": focus,
+                         "tasks": len(ev["window"]["tasks"])}
+        if ev["window"].get("truncated"):
+            doc["window"]["truncated"] = ev["window"]["truncated"]
     if parsed is None:
         doc["parse_error"] = "model output was not a JSON object"
         doc["raw"] = redact_text(text)[:2000]

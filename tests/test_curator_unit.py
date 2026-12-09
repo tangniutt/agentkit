@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the proposal-only memory curator (agentkit/curator.py)."""
 import json
+import re
 from pathlib import Path
 
+import pytest
+
 from agentkit import curator, memory
-from agentkit.core import Ctx
+from agentkit.core import AKError, Ctx
 
 
 def _ctx(tmp_path):
@@ -211,3 +214,144 @@ def test_call_uses_reasoning_budget_and_long_timeout(tmp_path):
     _, kwargs = stub.calls[0]
     assert kwargs["max_tokens"] == 16000
     assert kwargs["timeout"] == 480
+
+
+# ---------------------------------------------------------------- window mode (tiered curation)
+# The daily (light) and weekly (deep) passes review every task that finished inside a window instead of
+# one task; the per-task mode must stay exactly as it is.
+
+import time as _time  # noqa: E402
+
+
+def _fake_task(ctx, tid, ended, status="done", goal="do the thing"):
+    d = ctx.root / ".agentkit" / "tasks" / tid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "task.json").write_text(json.dumps({
+        "id": tid, "status": status, "ended": ended, "created": ended - 60,
+        "type": "code", "model": "cheap", "goal_summary_en": goal, "verdict": "pass",
+        "rounds": 2, "tokens": 1234,
+    }), encoding="utf-8")
+    return tid
+
+
+def _ok_payload():
+    return json.dumps({"actions": [{"op": "noop", "id": "watchdog-lessons", "reason": "fine"}]})
+
+
+def test_parse_since_durations_and_dates(monkeypatch):
+    now = _time.mktime(_time.strptime("2026-12-09T12:00:00", "%Y-%m-%dT%H:%M:%S"))
+    day = 86400.0
+    assert curator.parse_since("7d", now=now) == now - 7 * day
+    assert curator.parse_since("24h", now=now) == now - day
+    assert curator.parse_since("30m", now=now) == now - 1800
+    assert curator.parse_since("2w", now=now) == now - 14 * day
+    iso = _time.mktime(_time.strptime("2026-12-01", "%Y-%m-%d"))
+    assert curator.parse_since("2026-12-01", now=now) == iso
+    exact = _time.mktime(_time.strptime("2026-12-01T08:30:00", "%Y-%m-%dT%H:%M:%S"))
+    assert curator.parse_since("2026-12-01T08:30", now=now) == exact
+
+
+def test_parse_since_bad_value_errors_cleanly():
+    for bad in ("yesterday", "7x", "", "2026-13-45"):
+        with pytest.raises(AKError) as ei:
+            curator.parse_since(bad)
+        assert ei.value.code == "AK-USAGE"
+
+
+def test_window_evidence_selects_tasks_inside_and_carries_mode(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    now = _time.time()
+    inside1 = _fake_task(ctx, "t1a2b3c", now - 3600)
+    inside2 = _fake_task(ctx, "t2a2b3c", now - 2 * 86400)
+    outside = _fake_task(ctx, "t3a2b3c", now - 10 * 86400)
+    # paused work is resumable, not finished: it must not count even when its stamp is inside
+    _fake_task(ctx, "t4a2b3c", now - 3600, status="paused")
+    ev = curator.build_evidence(ctx, since=now - 7 * 86400, mode="deep")
+    assert ev["window"]["mode"] == "deep"
+    assert ev["window"]["since"] == _time.strftime("%Y-%m-%dT%H:%M:%S", _time.localtime(now - 7 * 86400))
+    assert [t["id"] for t in ev["window"]["tasks"]] == [inside1, inside2], "newest first, outside excluded"
+    assert outside not in {t["id"] for t in ev["window"]["tasks"]}
+    assert ev["window"]["tasks"][0]["verdict"] == "pass"  # _task_evidence shape
+    assert ev["entries"], "the full entry inventory stays"
+
+
+def test_window_task_list_is_capped(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    now = _time.time()
+    for i in range(curator.WINDOW_TASKS + 3):
+        _fake_task(ctx, f"t{i:06x}", now - i * 60)
+    ev = curator.build_evidence(ctx, since=now - 86400, mode="light")
+    assert len(ev["window"]["tasks"]) == curator.WINDOW_TASKS
+    assert ev["window"]["truncated"] == 3
+
+
+def test_propose_window_records_window_and_mode(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    now = _time.time()
+    _fake_task(ctx, "t1a2b3c", now - 3600)
+    stub = _StubClient(_ok_payload())
+    out = curator.propose(ctx, client=stub, since="7d", mode="deep")
+    assert out["parse_error"] is False and out["requires_apply"]
+    doc = json.loads(_proposal_files(ctx)[0].read_text(encoding="utf-8"))
+    assert doc["window"]["mode"] == "deep" and doc["window"]["tasks"] == 1
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", doc["window"]["since"]) and not doc["task"]
+    user = json.loads(next(m["content"] for m in stub.calls[0] if m["role"] == "user"))
+    assert user["window"]["mode"] == "deep" and user["window"]["tasks"][0]["id"] == "t1a2b3c"
+
+
+def _system_text(client):
+    return next(m["content"] for m in client.calls[0] if m["role"] == "system")
+
+
+def test_light_prompt_lacks_deep_only_guidance(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _StubClient(_ok_payload())
+    curator.propose(ctx, client=stub, since="24h", mode="light")
+    text = _system_text(stub)
+    assert "light" in text.lower() and "demote" not in text.lower()
+    assert "L0/L1" not in text
+
+
+def test_deep_prompt_has_deletion_guidance(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _StubClient(_ok_payload())
+    curator.propose(ctx, client=stub, since="7d", mode="deep")
+    text = _system_text(stub)
+    assert "demote" in text.lower() and "L0/L1" in text
+
+
+def test_task_mode_prompt_is_unchanged(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _StubClient(_ok_payload())
+    curator.propose(ctx, client=stub)
+    assert _system_text(stub) == curator.SYSTEM_PROMPT
+
+
+def test_task_and_since_together_is_a_cli_error(ak):
+    r = ak("memory", "curate", "--task", "t1a2b3c", "--since", "7d")
+    assert not r["ok"] and r["error"]["code"] == "AK-USAGE"
+
+
+def test_bad_mode_is_a_usage_error(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    with pytest.raises(AKError) as ei:
+        curator.propose(ctx, client=_StubClient(_ok_payload()), since="7d", mode="sideways")
+    assert ei.value.code == "AK-USAGE"
+
+
+def test_window_proposal_applies_like_a_task_proposal(tmp_path):
+    ctx = _ctx(tmp_path)
+    _seed(ctx)
+    stub = _StubClient(json.dumps({"actions": [
+        {"op": "delete", "id": "release-checklist", "reason": "superseded"}]}))
+    curator.propose(ctx, client=stub, since="7d", mode="light")
+    out = curator.apply_proposal(ctx, str(_proposal_files(ctx)[0]))
+    assert out["applied"] == 1
+    assert sorted(m["id"] for m in memory.load_all(ctx)) == ["watchdog-lessons"]
