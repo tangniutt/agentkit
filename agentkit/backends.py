@@ -353,6 +353,87 @@ def _inject_credential(env: dict, key_env: str, value: str) -> dict:
     return env
 
 
+def _stream_events(proc, transcript, consume, check_stop, *, completed=None, deadline=None,
+                   tick=0.25, grace=2.0):
+    """Read a worker's stdout line by line without ever blocking on EOF.
+
+    A plain ``for raw in proc.stdout`` blocks until every holder of the pipe's write
+    end closes it. When the direct child dies while a grandchild it spawned still
+    holds the inherited pipe open, no more data arrives, EOF never comes and the run
+    hangs forever (claude_code, task tdf5b28). This reader instead ticks on a
+    selector, so stop requests and child death are noticed even with no data:
+
+    - every tick (<= 1 s) runs ``check_stop()``; a non-empty answer is honoured by
+      returning ``Outcome("stopped", ...)`` exactly as the backends did per line;
+    - on ``proc.poll() is not None`` the remaining output is drained until EOF or
+      ``grace`` seconds pass, then the loop concludes. A completion event already
+      consumed returns through ``consume`` first, so the happy path is unchanged;
+    - a live child that is merely silent is left alone: detection is poll()-based
+      only, never an inactivity timeout;
+    - ``deadline`` (monotonic seconds) is evaluated per tick, not per line.
+
+    Returns ``(outcome, died_mid_stream)``: ``outcome`` is the first non-None
+    ``consume`` result or a stop/budget Outcome; otherwise None, and
+    ``died_mid_stream`` says the grace period ran out without ``completed()``
+    reporting a consumed completion event.
+    """
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        buffer = b""
+        drain_until = None
+        died_mid_stream = False
+        done = False
+        while not done:
+            stop = check_stop()
+            if stop:
+                return Outcome("stopped", f"stopped: {stop}", stopped=stop,
+                               code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET"), False
+            if deadline is not None and time.monotonic() >= deadline:
+                return Outcome("stopped", "budget exceeded", stopped="budget", code="AK-BUDGET"), False
+            if drain_until is None and proc.poll() is not None:
+                # Child exited: read what remains, but do not wait forever for an
+                # EOF that an inherited pipe may never deliver.
+                drain_until = time.monotonic() + grace
+            if drain_until is not None and time.monotonic() >= drain_until:
+                lines = [buffer] if buffer else []
+                buffer = b""
+                died_mid_stream = not (completed() if completed else False)
+                done = True
+            else:
+                wait = tick if drain_until is None else max(0.0, min(tick, drain_until - time.monotonic()))
+                if sel.select(wait):
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if chunk:
+                        buffer += chunk
+                        lines = buffer.split(b"\n")
+                        buffer = lines.pop()
+                    else:
+                        lines = [buffer] if buffer else []
+                        buffer = b""
+                        done = True
+                else:
+                    lines = []
+            for raw in lines:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                transcript.write(redact_text(line) + "\n")
+                transcript.flush()
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                outcome = consume(event)
+                if outcome:
+                    return outcome, False
+        return None, died_mid_stream
+    finally:
+        sel.close()
+
+
 def _failure(message: str) -> Outcome:
     text = message.lower()
     if re.search(r"\b(401|403)\b|unauthorized|invalid.*key|authentication|login expired|not authenticated", text):
@@ -608,25 +689,10 @@ class CodexBackend:
                     proc.stdin.close()
                 except (BrokenPipeError, OSError):
                     pass
-                for raw in proc.stdout:
-                    stop = self.check_stop()
-                    if stop:
-                        return Outcome("stopped", f"stopped: {stop}", stopped=stop,
-                                       code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET")
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line:
-                        continue
-                    transcript.write(redact_text(line) + "\n")
-                    transcript.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    outcome = self._consume(event)
-                    if outcome:
-                        return outcome
+                outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
+                                                          completed=lambda: self.completed)
+                if outcome:
+                    return outcome
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -636,6 +702,10 @@ class CodexBackend:
                 self._kill(proc)
         if self.error:
             return _failure(self.error)
+        if died_mid_stream:
+            tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
+            return Outcome("failed", f"codex process died mid-stream (exit {proc.returncode}): {tail}".strip()[:500],
+                           code="AK-WORKER-CRASH")
         if proc.returncode != 0:
             tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
             return Outcome("failed", f"codex exec exited {proc.returncode}: {tail}", code="AK-WORKER-CRASH")
@@ -1210,25 +1280,10 @@ class QoderBackend:
                     proc.stdin.close()
                 except (BrokenPipeError, OSError):
                     pass
-                for raw in proc.stdout:
-                    stop = self.check_stop()
-                    if stop:
-                        return Outcome("stopped", f"stopped: {stop}", stopped=stop,
-                                       code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET")
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line:
-                        continue
-                    transcript.write(redact_text(line) + "\n")
-                    transcript.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    outcome = self._consume(event)
-                    if outcome:
-                        return outcome
+                outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
+                                                          completed=lambda: self.completed)
+                if outcome:
+                    return outcome
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -1238,6 +1293,10 @@ class QoderBackend:
                 CodexBackend._kill(proc)
         if self.error:
             return Outcome("failed", self.error, code="AK-CONFIG")
+        if died_mid_stream and proc.returncode not in (41, 44, 52, 53, 130):
+            tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
+            return Outcome("failed", f"qoder process died mid-stream (exit {proc.returncode}): {tail}".strip()[:500],
+                           code="AK-WORKER-CRASH")
         if proc.returncode == 41:
             return Outcome("failed", "qodercli authentication failed", code="AK-MODEL-AUTH")
         if proc.returncode == 53:
@@ -1474,59 +1533,11 @@ class ClaudeCodeBackend:
             proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=err, env=env,
                                     start_new_session=os.name == "posix")
-            sel = selectors.DefaultSelector()
             try:
-                # Liveness-aware reader: never block on EOF (a grandchild may keep
-                # the pipe's write end open after the worker dies). Tick so stop
-                # requests and child death are noticed even when no data arrives.
-                sel.register(proc.stdout, selectors.EVENT_READ)
-                buffer = b""
-                drain_until = None
-                died_mid_stream = False
-                done = False
-                while not done:
-                    stop = self.check_stop()
-                    if stop:
-                        return Outcome("stopped", f"stopped: {stop}", stopped=stop,
-                                       code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET")
-                    if drain_until is None and proc.poll() is not None:
-                        # Child exited: read what remains, but do not wait forever
-                        # for EOF that an inherited pipe may never deliver.
-                        drain_until = time.monotonic() + 2.0
-                    if drain_until is not None and time.monotonic() >= drain_until:
-                        lines = [buffer] if buffer else []
-                        buffer = b""
-                        died_mid_stream = not self.completed
-                        done = True
-                    else:
-                        wait = 0.25 if drain_until is None else max(0.0, min(0.25, drain_until - time.monotonic()))
-                        if sel.select(wait):
-                            chunk = os.read(proc.stdout.fileno(), 65536)
-                            if chunk:
-                                buffer += chunk
-                                lines = buffer.split(b"\n")
-                                buffer = lines.pop()
-                            else:
-                                lines = [buffer] if buffer else []
-                                buffer = b""
-                                done = True
-                        else:
-                            lines = []
-                    for raw in lines:
-                        line = raw.decode("utf-8", "replace").strip()
-                        if not line:
-                            continue
-                        transcript.write(redact_text(line) + "\n")
-                        transcript.flush()
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(event, dict):
-                            continue
-                        outcome = self._consume(event)
-                        if outcome:
-                            return outcome
+                outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
+                                                          completed=lambda: self.completed)
+                if outcome:
+                    return outcome
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -1534,7 +1545,6 @@ class ClaudeCodeBackend:
                     return Outcome("paused", "claude did not exit after its event stream", code="AK-MODEL-TIMEOUT")
             finally:
                 CodexBackend._kill(proc)
-                sel.close()
         if self.error:
             return _failure(self.error)
         if died_mid_stream:
@@ -1863,26 +1873,12 @@ class CursorBackend:
             reader = threading.Thread(target=pump_stderr, daemon=True)
             reader.start()
             try:
-                for raw in proc.stdout:
-                    stop = self.check_stop()
-                    if stop:
-                        return Outcome("stopped", f"stopped: {stop}", stopped=stop,
-                                       code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET")
-                    if time.monotonic() >= deadline:
-                        return Outcome("stopped", "budget exceeded", stopped="budget", code="AK-BUDGET")
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line:
-                        continue
-                    transcript.write(redact_text(line) + "\n")
-                    transcript.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict):
-                        outcome = self._consume(event)
-                        if outcome:
-                            return outcome
+                # The wall-clock budget is evaluated per tick (inside the reader), not per line,
+                # so a silent worker cannot outlive it.
+                outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
+                                                          deadline=deadline)
+                if outcome:
+                    return outcome
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -1890,6 +1886,10 @@ class CursorBackend:
             finally:
                 CodexBackend._kill(proc)
                 reader.join(timeout=2)
+        if died_mid_stream and proc.returncode != 0:
+            tail = err_log.read_text(encoding="utf-8", errors="replace")[-500:]
+            return Outcome("failed", f"cursor process died mid-stream (exit {proc.returncode}): {tail}".strip()[:500],
+                           code="AK-WORKER-CRASH")
         if not self.initialized:
             return Outcome("failed", "cursor ended without a verified system/init policy snapshot", code="AK-CONFIG")
         if not self.completed:

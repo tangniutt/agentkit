@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qoder CLI stream-json adapter contract and process behavior."""
 import json
+import time
 import sys
 from pathlib import Path
 
@@ -244,3 +245,37 @@ def test_qoder_settings_disable_shell_network_subagents_and_secret_reads():
     assert "Read(~/.config/agentkit/**)" in settings["permissions"]["deny"]
     assert "Edit(~/.config/agentkit/**)" in settings["permissions"]["deny"]
     assert "Edit(~/.qoder/**)" in settings["permissions"]["deny"]
+
+
+def test_worker_death_mid_stream_fails_fast(tmp_path):
+    """A dead qoder worker whose grandchild holds stdout open must fail, not hang."""
+    work = tmp_path / "work"
+    task_dir = tmp_path / "task"
+    work.mkdir()
+    task_dir.mkdir()
+    (work / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    script = tmp_path / "dying_qoder.py"
+    script.write_text('''import json, os, subprocess, sys
+print(json.dumps({"type": "system", "subtype": "init", "uuid": "u1", "session_id": "ses_dead",
+    "qodercli_version": "1.1.98", "protocol_version": "2026-07-28", "apiKeySource": "user",
+    "cwd": os.getcwd(), "model": "fake", "permissionMode": "dont_ask",
+    "tools": ["Read", "Edit", "Write", "Grep", "Glob"], "slash_commands": [], "output_style": "default",
+    "skills": [], "plugins": [], "mcp_servers": []}))
+sys.stdout.flush()
+# A detached grandchild inherits stdout and keeps the pipe's write end open.
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"],
+                 stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)
+sys.stderr.write("qoder worker died abruptly\\n")
+sys.stderr.flush()
+sys.exit(1)
+''', encoding="utf-8")
+    cfg = {"workers": {"qoder": {"command": [sys.executable, str(script)], "model": "fake-model"}}}
+    task = {"id": "t123abc", "goal": "fix add", "checks": [], "allow": [], "model": "fake-model",
+            "budget": {"tokens": 0, "usd": 0, "minutes": 5}, "prior": {}}
+    backend = QoderBackend(cfg, task, work, task_dir)
+    started = time.monotonic()
+    outcome = backend.run("memory", None)
+    elapsed = time.monotonic() - started
+    assert elapsed < 20
+    assert outcome.status == "failed" and outcome.code == "AK-WORKER-CRASH"
+    assert "died mid-stream" in outcome.reason and "qoder worker died abruptly" in outcome.reason
