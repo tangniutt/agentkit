@@ -25,11 +25,15 @@ from .secretscan import scan as _secret_scan
 
 BODY_CHARS = 400
 # Reasoning models (DeepSeek-V4.1-Flash and peers) spend most of the output budget thinking before the
-# JSON answer starts; 2000 starves the answer and leaves content empty. 8000 lets thinking and answer
-# both fit. That generation also outlives the ChatClient default (120 s), so the curator passes its own
-# longer timeout instead of changing the default for every caller.
-MAX_TOKENS = 8000
-CURATE_TIMEOUT = 300.0
+# JSON answer starts; 2000 starved the answer entirely (content empty, finish_reason=length), and 8000
+# still starved it intermittently — reasoning length varies per run, and the installed-build check on
+# 2026-12-09 saw two consecutive 8000-token generations end with empty content. 16000 gives the thinking
+# plus the JSON answer real headroom (the provider accepts far more; the binding cap is time: at the
+# observed ~45 tok/s a full 16000-token generation takes ~6 min, inside the gateway's 600 s relay cap).
+# The ChatClient default (120 s) is far too short for that, so the curator passes its own timeout
+# instead of changing the default for every caller.
+MAX_TOKENS = 16000
+CURATE_TIMEOUT = 480.0
 SKILL_DESC_CHARS = 240
 SKILL_FIELD_CHARS = 400
 EVIDENCE = ("single", "verified")

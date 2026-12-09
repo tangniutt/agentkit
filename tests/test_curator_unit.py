@@ -209,5 +209,5 @@ def test_call_uses_reasoning_budget_and_long_timeout(tmp_path):
     stub = _ScriptedClient([_valid_payload()])
     curator.propose(ctx, client=stub)
     _, kwargs = stub.calls[0]
-    assert kwargs["max_tokens"] == 8000
-    assert kwargs["timeout"] == 300
+    assert kwargs["max_tokens"] == 16000
+    assert kwargs["timeout"] == 480
