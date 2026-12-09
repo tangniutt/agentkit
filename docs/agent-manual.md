@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + optional cheap worker with independent ver
 
 Global options: --budget N (default 2000), --human, --root DIR; anywhere.
 
-JSON form: `agentkit manual` (overview, ~1800 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
+JSON form: `agentkit manual` (overview, ~1800 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4979 tokens).
 
 ## Quick start (supervisor)
 
@@ -172,7 +172,7 @@ replace a unique snippet
 | `--no-syntax-check` | bool |  |  |
 
 - **Output `data`:** `checkpoint,files[{path,action,sha}],undo | dry_run,would_change`
-- **Errors:** `AK-PATH` (path missing, outside the repo, a directory, or protected), `AK-TOOL-EDIT-NOMATCH` (old text not found (0 matches)), `AK-TOOL-EDIT-MULTI` (old text matches more than once), `AK-TOOL-EDIT-SYNTAX` (the edit would introduce a syntax error), `AK-TOOL-EDIT-STALE` (file changed since it was last read), `AK-TOOL-EDIT-OP` (bad edit/patch operation (exists, not found, bad JSON, unknown op)), `AK-TOOL-WRITE` (writing files failed; everything was restored)
+- **Errors:** `AK-PATH` (path missing, outside the repo, a directory, or protected), `AK-TOOL-EDIT-NOMATCH` (old text not found (0 matches)), `AK-TOOL-EDIT-MULTI` (old text matches more than once), `AK-TOOL-EDIT-SYNTAX` (the edit would introduce a syntax error), `AK-TOOL-EDIT-STALE` (file changed since it was last read), `AK-TOOL-EDIT-OP` (bad edit/patch operation (exists, not found, bad JSON, unknown op))
 - **Side effects:** repo
 - **Example:** `agentkit edit calc.py --old 'a - b' --new 'a + b'`
 
@@ -426,7 +426,7 @@ propose memory+skill edits
 | `--from-git` | bool |  | cold start: propose entries mined from git history (no model) |
 | `--limit` | int | `500` | commits to read with --from-git |
 
-- **Output `data`:** `proposal,actions,invalid,by_op,observations,skill_suggestions`
+- **Output `data`:** `proposal,actions,invalid,by_op,observations,skill_suggestions,triage?`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)
 - **Side effects:** state
 - **Example:** `agentkit memory curate --task t123`

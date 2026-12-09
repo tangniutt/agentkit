@@ -125,6 +125,13 @@ style_after_chars = 4000  # auto: transcript size (beyond system + task) that tr
 chat = "auto"          # auto = the user's language; or a tag like "en", "zh"
 brief = "en"           # language of the final instruction and worker notes
 records = "en"         # language of model-written records (memory, decisions, pages, plans, proposals)
+
+[decision_model]       # C-24: optional local advisory model; unset = feature absent
+enabled = false        # true only after the eval gate; the original flow runs whenever it is off
+endpoint = ""          # OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 (empty = not configured)
+model = ""             # model id sent to the endpoint
+timeout_seconds = 2.0  # hard per-call timeout; a miss is a fallback, never a failure
+min_confidence = 0.7   # advice below this is discarded and the original flow runs
 """
 
 
@@ -231,10 +238,19 @@ _RULES = {
     "language": {"chat": ("language_tag", '"auto" or a language tag such as "en", "zh"'),
                  "brief": ("language_tag", 'a language tag such as "en" or "zh"'),
                  "records": ("language_tag", 'a language tag such as "en" or "zh"')},
+    # C-24: an optional advisory model. Every value may be absent; unset = the feature is off.
+    "decision_model": {"enabled": ("bool", "a boolean"),
+                       "endpoint": ("plain_string", "a string (an http(s) base URL, or empty)"),
+                       "model": ("plain_string", "a string (the endpoint's model id, or empty)"),
+                       "timeout_seconds": ("positive_number", "a positive number"),
+                       "min_confidence": ("confidence", "a number between 0 and 1")},
 }
 
 # C-23 defaults: no fixed conversation language, English final instructions and records.
 LANGUAGE_DEFAULTS = {"chat": "auto", "brief": "en", "records": "en"}
+
+# C-24 defaults: off, unconfigured, a 2 s call ceiling, and advice under 0.7 discarded.
+DECISION_DEFAULTS = {"enabled": False, "endpoint": "", "model": "", "timeout_seconds": 2.0, "min_confidence": 0.7}
 
 
 def _is_int(value) -> bool:
@@ -263,6 +279,10 @@ def _valid(kind: str, value) -> bool:
         return isinstance(value, str) and value in ("auto", "terse", "normal")
     if kind == "language_tag":
         return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
+    if kind == "plain_string":
+        return isinstance(value, str)
+    if kind == "confidence":
+        return (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1)
     return False
 
 
@@ -379,6 +399,31 @@ def language_directive(cfg: dict) -> str:
     return (f"Language: chat in the user's language (chat={lang['chat']}); final instruction and notes "
             f"in {brief} (brief={lang['brief']}); records in {records} (records={lang['records']}); "
             "never translate user text, code, errors, paths or quoted names.")
+
+
+def decision_settings(cfg: dict) -> dict:
+    """C-24 decision model in effect: enabled, endpoint, model, timeout_seconds, min_confidence.
+
+    Invalid or missing values fall back to the defaults so a seat never crashes; validation still
+    reports them through :func:`config_problems`. ``configured`` is the single gate the client uses:
+    an endpoint that is not an http(s) URL means "not configured", i.e. the feature is absent.
+    """
+    raw = (cfg or {}).get("decision_model")
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(DECISION_DEFAULTS)
+    if isinstance(raw.get("enabled"), bool):
+        out["enabled"] = raw["enabled"]
+    for key in ("endpoint", "model"):
+        if isinstance(raw.get(key), str):
+            out[key] = raw[key].strip()
+    timeout = raw.get("timeout_seconds")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+        out["timeout_seconds"] = float(timeout)
+    conf = raw.get("min_confidence")
+    if isinstance(conf, (int, float)) and not isinstance(conf, bool) and 0 <= conf <= 1:
+        out["min_confidence"] = float(conf)
+    out["configured"] = bool(out["endpoint"]) and out["endpoint"].startswith(("http://", "https://"))
+    return out
 
 
 def saved_credentials_allowed(cfg: dict) -> bool:

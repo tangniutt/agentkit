@@ -93,6 +93,10 @@ agentkit task create "fix the failing test in calc.py" --check "pytest -q" [--al
     # default acceptance requires the checks to fail on the base commit and pass after the fix (--allow-baseline-pass to override)
     # language (C-23): chat follows the user; records/briefs are English ([language] chat=auto, brief=en, records=en);
     # --goal-summary-en attaches an English summary and the goal text is still stored verbatim (never rewritten)
+    # decision model (C-24, off by default): [decision_model] enabled=true + endpoint=<local OpenAI-compatible URL>
+    # lets a small local model rank curator proposals, narrow pack candidates (RRF still decides) and add lint HINT
+    # lines; every timeout / error / low-confidence answer runs the original flow unchanged, and counts are in
+    # `agentkit logs RUN` as decision events (engaged|fallback + reason)
 agentkit task status [ID..]                # <100 tokens each: status, queue pos, rounds, tokens, usd, verdict, code
 agentkit task wait ID [ID..] --timeout 600 # one finished task: the report comes back inline (no extra call)
 agentkit task report ID                    # ≤300 tokens, same shape as verify; verdict pass|fail|invalid|needs_review

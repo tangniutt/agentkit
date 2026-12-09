@@ -77,6 +77,33 @@ def test_lint_names_each_missing_piece():
     assert tasks.dispatch_lint({"tasks": {"lint": "off"}}, _args(check=[]), "fix add") == []
 
 
+# ---------------------------------------------------------------- C-24 c: advisory hints
+
+def test_lint_off_never_opens_a_decision_call(tmp_path, monkeypatch):
+    """[tasks] lint=off returns before the seat, so a configured model is never called."""
+    from agentkit import decision
+
+    calls = []
+    monkeypatch.setattr(decision, "seat_call", lambda *a, **k: calls.append(a) or None)
+    ctx = Ctx(root=tmp_path, cwd=tmp_path)
+    ctx.config = {"tasks": {"lint": "off"},
+                  "decision_model": {"enabled": True, "endpoint": "http://127.0.0.1:9/v1"}}
+    assert tasks.dispatch_lint(ctx.config, _args(check=[]), "fix add", ctx) == []
+    assert calls == []
+
+
+def test_lint_without_ctx_is_the_pre_feature_path(tmp_path, monkeypatch):
+    from agentkit import decision
+
+    monkeypatch.setattr(decision, "seat_call", lambda *a, **k: (_ for _ in ()).throw(AssertionError("called")))
+    a = _args(check=[], allow=[], budget_tokens=None)
+    got = tasks.dispatch_lint({}, a, "fix add", None)
+    assert got == tasks.dispatch_lint({}, a, "fix add") == [
+        "LINT-CHECK: no --check; the verifier has nothing to run",
+        "LINT-BUDGET: no explicit --budget-tokens/--budget-usd/--budget-minutes (the default applies)",
+        "LINT-BOUNDARIES: no --allow paths and no boundaries in the goal"]
+
+
 def _project(repo, ak, fake, extra_cfg=""):
     (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a + b\n")
     (repo / "tests").mkdir()

@@ -343,7 +343,37 @@ def _validate_observations(raw, skill_names: set) -> tuple:
     return out, bad
 
 
-# ---------------------------------------------------------------- propose
+# ---------------------------------------------------------------- decision model seat (C-24 a)
+
+
+def _triage(ctx: Ctx, actions: list) -> tuple:
+    """Score proposals with the optional decision model; returns (reordered actions, advice meta).
+
+    Advisory only: the model sees every action, and an action it did not score keeps its place.
+    Any fallback (None) returns the list unchanged, in the same order. Never raises."""
+    from . import decision
+
+    if len(actions) < 2:
+        return actions, None
+    try:
+        advice = decision.seat_call(ctx, "curator_triage", decision.triage_prompt(actions))
+        scores = decision.seat_curator_scores(advice, len(actions))
+    except Exception:
+        return actions, None
+    if not scores:
+        return actions, None
+    # Rank highest score first; an action the model did not score keeps its original relative
+    # place after the scored ones (stable on index), so nothing is ever dropped or rewritten.
+    ranked = sorted(scores, key=lambda row: (-row[1], row[0]))
+    order, seen = [], set()
+    for index, _ in ranked:
+        if index not in seen:
+            order.append(index)
+            seen.add(index)
+    order += [i for i in range(len(actions)) if i not in seen]
+    out = [actions[i] for i in order]
+    return out, {"scores": {str(i): round(score, 3) for i, score in scores},
+                 "confidence": round(advice.confidence, 3)}
 
 
 def _resolve_spec(ctx: Ctx, model_name: Optional[str]):
@@ -370,7 +400,11 @@ def _proposal_path(ctx: Ctx, task_id: Optional[str]) -> Path:
 
 def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] = None,
             client=None) -> dict:
-    """Ask the curator model for maintenance actions and write them to a proposal file (never applies)."""
+    """Ask the curator model for maintenance actions and write them to a proposal file (never applies).
+
+    C-24 a: when ``[decision_model]`` is enabled and engages, the valid actions are ranked by its
+    scores (order + a ``triage`` block change, nothing else). Every fallback writes exactly today's
+    document in today's order."""
     ev = build_evidence(ctx, task_id)
     spec = None
     if client is None:
@@ -393,6 +427,9 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
     parsed = _parse_json(text)
     skill_names = {s["name"] for s in ev["skills"]}
     norm = _validate(ev["entries"], parsed, skill_names)
+    triage = None
+    if norm["actions"]:
+        norm["actions"], triage = _triage(ctx, norm["actions"])
     by_op = {op: sum(1 for a in norm["actions"] if a["op"] == op) for op in ("add", "update", "delete", "noop")}
     doc = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -404,6 +441,8 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
         "skill_suggestions": [_redact_obj(s) for s in norm["skill_suggestions"]],
         "notes": redact_text(norm["notes"]),
     }
+    if triage is not None:
+        doc["triage"] = triage
     if parsed is None:
         doc["parse_error"] = "model output was not a JSON object"
         doc["raw"] = redact_text(text)[:2000]
@@ -415,6 +454,8 @@ def propose(ctx: Ctx, task_id: Optional[str] = None, model_name: Optional[str] =
            "by_op": by_op, "observations": len(norm["observations"]),
            "skill_suggestions": len(norm["skill_suggestions"]),
            "parse_error": parsed is None, "requires_apply": True}
+    if triage is not None:
+        out["triage"] = "engaged"
     if model_err:
         out["model_error"] = redact_text(model_err)
     return out
