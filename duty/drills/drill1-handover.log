@@ -1,0 +1,6 @@
+[2026-12-09T09:50:28Z] START job=drill1 brief=drill1-worker.sh max_restarts=2 queue=0
+[2026-12-09T09:50:28Z] START job=drill1 launched brief=drill1-worker.sh pid=119458
+[2026-12-09T09:50:32Z] RESTART job=drill1 count=1/2 brief=drill1-worker.sh pid=119468
+[2026-12-09T09:50:33Z] COMPLETE job=drill1 tests ok (exit=0; evidence: drill1.test-evidence)
+[2026-12-09T09:50:33Z] SCREEN job=drill1 unavailable — preliminary screen skipped
+[2026-12-09T09:50:33Z] DONE job=drill1 queue empty; standing down
