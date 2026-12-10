@@ -639,26 +639,96 @@ def content_hash(goal, checks, allow, model, tier, budget, base, baseline_must_f
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def dispatch_mcp_grants(cfg: dict, names: list) -> list:
-    """Validate --mcp names against the project registry and build dispatch grants."""
+def parse_mcp_spec(name: str) -> tuple:
+    """``server`` / ``server:tool`` -> (server, tool-or-None). Tool names are case-sensitive."""
+    text = str(name or "").strip()
+    if ":" not in text:
+        return text, None
+    server, _, tool = text.partition(":")
+    return server.strip(), tool.strip() or None
+
+
+def dispatch_mcp_grants(cfg: dict, names: list, root=None) -> list:
+    """Validate --mcp names against the project registry and build dispatch grants.
+
+    ``server`` keeps the pre-C-26 meaning (the whole service, ``tools: ["*"]``).
+    ``server:tool`` is an exact per-tool grant; an unknown tool fails here, at create time,
+    against the tool catalog (refreshing a stale cache once before refusing)."""
     registry = mcp_servers(cfg)
     if not names:
         return []
-    unknown = [n for n in names if n not in registry]
-    if unknown:
-        raise AKError(
-            f"MCP server {unknown[0]!r} is not in the project registry",
-            "register it under [mcp_servers.<name>] in .agentkit/config.toml first "
-            "(command, args, env variable names only)",
-            "add [mcp_servers.NAME] to .agentkit/config.toml, then agentkit task create ... --mcp NAME",
-            code="AK-MCP-UNKNOWN",
-        )
+    servers, tools = [], {}
+    for raw in names:
+        server, tool = parse_mcp_spec(raw)
+        if not server:
+            raise AKError(f"bad --mcp value {raw!r}", "use NAME or NAME:TOOL",
+                          "agentkit task create ... --mcp server[:tool]", code="AK-USAGE")
+        if server not in registry:
+            raise AKError(
+                f"MCP server {server!r} is not in the project registry",
+                "register it under [mcp_servers.<name>] in .agentkit/config.toml first "
+                "(command, args, env variable names only)",
+                "add [mcp_servers.NAME] to .agentkit/config.toml, then agentkit task create ... --mcp NAME",
+                code="AK-MCP-UNKNOWN",
+            )
+        if tool is None:
+            servers.append(server)
+        else:
+            tools.setdefault(server, []).append(tool)
     grants, seen = [], set()
-    for name in names:
+    for name in servers:
         if name in seen:
             continue
         seen.add(name)
-        grants.append({"server": name, "tools": ["*"], "granted_by": "dispatch", "granted_at": time.time()})
+        grants.append({"server": name, "tools": ["*"], "source": "explicit",
+                       "granted_by": "dispatch", "granted_at": time.time()})
+    for name in sorted(tools):
+        if name in seen:
+            continue  # a whole-server grant already covers every tool
+        seen.add(name)
+        grants.append({"server": name, "tools": _validate_tools(cfg, name, tools[name], root), "source": "explicit",
+                       "granted_by": "dispatch", "granted_at": time.time()})
+    return grants
+
+
+def _validate_tools(cfg: dict, server: str, tools: list, root=None) -> list:
+    """Keep only tool names the catalog knows; an unknown one is refused, never guessed."""
+    from . import toolcat
+
+    try:
+        known = set(toolcat.tool_names(root if root is not None else Path.cwd(), cfg, server))
+    except AKError:
+        # The server cannot hand shake right now: keep the names and let mcp-filter refuse
+        # at call time (recorded as an event) instead of blocking dispatch on a flaky server.
+        return sorted(set(tools))
+    unknown = [tool for tool in tools if tool not in known]
+    if unknown:
+        raise AKError(f"tool {unknown[0]!r} is not served by MCP server {server!r}",
+                      "the catalog's tools/list does not contain that name (case-sensitive)",
+                      f"agentkit tools list --server {server}", code="AK-MCP-TOOL-UNKNOWN")
+    return sorted(set(tools))
+
+
+def dispatch_auto_grants(cfg: dict, allow: list | None, root) -> list:
+    """``--mcp-auto``: the manager declares a scope; the packer picks tools per task.
+
+    The grant records every allowed server with ``tools: ["*"]`` (whole service = the scope)
+    and ``source: "auto"``, so the packer may select any tool inside it, while the filter
+    still serves ONLY what the selection picked. ``allow`` narrows the registry."""
+    from . import toolcat
+
+    registry = mcp_servers(cfg)
+    names = [n for n in (allow or []) if n] or sorted(registry)
+    unknown = [n for n in names if n not in registry]
+    if unknown:
+        raise AKError(f"MCP server {unknown[0]!r} is not in the project registry",
+                      "--mcp-allow names servers from [mcp_servers]",
+                      "agentkit tools list", code="AK-MCP-UNKNOWN")
+    grants = []
+    for name in names:
+        toolcat.server_entry(root, cfg, name)  # prove it hands shakes now, not at call time
+        grants.append({"server": name, "tools": ["*"], "source": "auto",
+                       "granted_by": "dispatch", "granted_at": time.time()})
     return grants
 
 
@@ -671,14 +741,29 @@ def grant_tools(t: dict, server: str) -> list:
     return tools
 
 
+def grant_covers(t: dict, server: str, tool: str | None = None) -> bool:
+    """Tool-level coverage: a whole-server grant covers every tool; a per-tool grant is exact."""
+    granted = grant_tools(t, server)
+    if not granted:
+        return False
+    if "*" in granted:
+        return True
+    return tool is not None and tool in granted
+
+
 def mcp_denial(t: dict, enabled: list) -> str:
-    """Policy message when enabled MCP servers are not fully covered by grants, else ''."""
+    """Policy message when enabled MCP servers are not fully covered by grants, else ''.
+
+    ``enabled`` is a list of server names or ``server:tool`` pairs (C-26 WP1); a server entry
+    needs a whole-server grant, a tool entry needs that tool."""
     enabled = sorted({str(x) for x in enabled if str(x)})
-    uncovered = [name for name in enabled if not grant_tools(t, name)]
-    if not uncovered:
-        return ""
-    return (f"MCP server {uncovered[0]!r} is enabled without a task grant; "
-            "every enabled MCP server must be granted (task create --mcp NAME)")
+    for entry in enabled:
+        server, tool = parse_mcp_spec(entry)
+        if not grant_covers(t, server, tool):
+            what = f"MCP server {server!r}" if tool is None else f"MCP tool {server}:{tool}"
+            return (f"{what} is enabled without a task grant; "
+                    "every enabled MCP server/tool must be granted (task create --mcp server[:tool])")
+    return ""
 
 
 def task_type(goal: str) -> str:
@@ -1136,7 +1221,12 @@ def create(ctx: Ctx, a) -> dict:
     goal_original = goal_text
     goal_summary_en = _goal_summary(a)
     root = ctx.root
-    mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []))
+    mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []), root)
+    if getattr(a, "mcp_auto", False):
+        # C-26 WP1: the manager hands over the scope; the packer picks tools per task.
+        auto = dispatch_auto_grants(cfg, list(getattr(a, "mcp_allow", None) or []), root)
+        covered = {g["server"] for g in mcp_grants}
+        mcp_grants += [g for g in auto if g["server"] not in covered]
     for name in getattr(a, "script", None) or []:
         from .scripts import check_name
 

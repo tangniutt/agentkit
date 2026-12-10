@@ -198,21 +198,24 @@ def build_parser() -> argparse.ArgumentParser:
     ts = t.add_subparsers(dest="task_cmd", parser_class=_Parser)
     tc = ts.add_parser("create")
     tc.add_argument("goal", nargs="?", help="goal text")
-    tc.add_argument("--goal", dest="goal_opt", help="= goal")
+    tc.add_argument("--goal", dest="goal_opt", help="goal (same)")
     tc.add_argument("--goal-summary-en", dest="goal_summary_en", metavar="TEXT",
-                    help="English summary; goal stays verbatim")
-    tc.add_argument("--check", action="append", default=[], help="acceptance command")
-    tc.add_argument("--allow-baseline-pass", action="store_true", help="allow pass at base")
-    tc.add_argument("--allow", action="append", default=[], help="glob/dir it may change")
+                    help="English summary")
+    tc.add_argument("--check", action="append", default=[], help="check cmd")
+    tc.add_argument("--allow-baseline-pass", action="store_true", help="base may pass")
+    tc.add_argument("--allow", action="append", default=[], help="allowed paths")
     tc.add_argument("--attach", action="append", default=[], help="image")
-    tc.add_argument("--skill", action="append", default=[], help="bundled skill")
+    tc.add_argument("--skill", action="append", default=[], help="skill")
     tc.add_argument("--doc", action="append", default=[], help="project doc")
-    tc.add_argument("--mcp", action="append", default=[], metavar="NAME",
-                    help="grant [mcp_servers.NAME], repeatable")
+    tc.add_argument("--mcp", action="append", default=[], metavar="NAME[:TOOL]",
+                    help="grant [mcp_servers.NAME] or one NAME:TOOL, repeatable")
+    tc.add_argument("--mcp-auto", action="store_true", help="scope; packer picks tools")
+    tc.add_argument("--mcp-allow", action="append", default=[], metavar="NAME",
+                    help="with --mcp-auto: narrow scope, repeatable")
     tc.add_argument("--script", action="append", default=[], metavar="NAME",
-                    help="grant a verified stored script as a tool, repeatable")
-    tc.add_argument("--memory", action="append", default=[], help="memory id")
-    tc.add_argument("--memory-category", action="append", default=[], help="memory cat")
+                    help="grant a verified script tool, repeatable")
+    tc.add_argument("--memory", action="append", default=[], help="mem id")
+    tc.add_argument("--memory-category", action="append", default=[], help="mem category")
     tc.add_argument("--reviewer", help="reviewer != worker")
     tc.add_argument("--budget-tokens", type=int, help="stop after N tokens")
     tc.add_argument("--budget-usd", type=float, help="stop after N USD")
@@ -468,6 +471,21 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--task", required=True, help="task id whose script grants to serve")
     sm.add_argument("--root", help="repository root (default: cwd)")
 
+    tl = sub.add_parser("tools", help="MCP tool catalog + per-task selection: refresh | list | export")
+    tls = tl.add_subparsers(dest="tools_cmd", parser_class=_Parser)
+    tlr = tls.add_parser("refresh", help="handshake each server, rebuild the catalog cache")
+    tlr.add_argument("--server", help="one registry server (default: all)")
+    tll = tls.add_parser("list", help="cached servers / one server's tools")
+    tll.add_argument("--server", help="show this server's tools and signatures")
+    tle = tls.add_parser("export", help="write a task's tool selection as a mountable MCP config")
+    tle.add_argument("--task", required=True, help="task id with a tool-scoped MCP grant")
+    tle.add_argument("--out", help="output path (default: .agentkit/tasks/ID/tools-mcp.json)")
+
+    mf = sub.add_parser("mcp-filter", help=argparse.SUPPRESS)
+    mf.add_argument("--task", required=True, help="task id whose selection to enforce")
+    mf.add_argument("--server", required=True, help="registry server to wrap")
+    mf.add_argument("--root", help="repository root (default: cwd)")
+
     tr = sub.add_parser("_task-run", help=argparse.SUPPRESS)
     tr.add_argument("id")
     return p
@@ -488,6 +506,7 @@ def _handlers():
         "script": _script,
         "pack": _pack_cmd,
         "plan": _plan_cmd,
+        "tools": _tools_cmd,
     }
 
 
@@ -511,6 +530,12 @@ def _pack_cmd(ctx, a):
     from . import pack
 
     return pack.cmd_pack(ctx, a)
+
+
+def _tools_cmd(ctx, a):
+    from . import toolcat
+
+    return toolcat.cmd_tools(ctx, a)
 
 
 def _script(ctx, a):
@@ -830,6 +855,10 @@ def main(argv=None) -> int:
         from .script_shim import main as shim_main
 
         return shim_main([*rest[1:], *(["--root", root] if root else [])])
+    if rest[:1] == ["mcp-filter"]:
+        from .mcp_filter import main as filter_main
+
+        return filter_main([*rest[1:], *(["--root", root] if root else [])])
     previous = None
     if os.name == "posix" and threading.current_thread() is threading.main_thread() and rest[:1] != ["_task-run"]:
         from .run import RunInterrupted

@@ -90,6 +90,15 @@ ERRORS: dict = {
                               "grant it at dispatch: agentkit task create ... --script NAME"),
     "AK-SCRIPT-GRANT-MISMATCH": ("script content changed since it was granted to the task",
                                  "re-verify it (agentkit script verify NAME) and dispatch the task again"),
+    # C-26 WP1 tools zone + mcp-filter
+    "AK-TOOLCAT-HANDSHAKE": ("MCP server did not handshake or answer tools/list",
+                             "run the server by hand to see its error; agentkit tools refresh --server NAME"),
+    "AK-MCP-TOOL-UNKNOWN": ("tool name is not in the server's catalog tools/list",
+                            "agentkit tools list --server NAME (names are case-sensitive)"),
+    "AK-MCP-FILTER-DENIED": ("mcp-filter refused a tool the packer did not select for this task",
+                             "grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID"),
+    "AK-MCP-FILTER-CALL": ("the wrapped MCP server returned an error for a forwarded tool call",
+                           "read the MCP error; fix the tool arguments or the server"),
 }
 
 _RULES = [

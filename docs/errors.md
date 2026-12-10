@@ -70,6 +70,10 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-SCRIPT-FAILED` | script exited non-zero in production; it was suspended | agentkit script show NAME to review the failure |
 | `AK-SCRIPT-NOT-GRANTED` | script was not granted to this task | grant it at dispatch: agentkit task create ... --script NAME |
 | `AK-SCRIPT-GRANT-MISMATCH` | script content changed since it was granted to the task | re-verify it (agentkit script verify NAME) and dispatch the task again |
+| `AK-TOOLCAT-HANDSHAKE` | MCP server did not handshake or answer tools/list | run the server by hand to see its error; agentkit tools refresh --server NAME |
+| `AK-MCP-TOOL-UNKNOWN` | tool name is not in the server's catalog tools/list | agentkit tools list --server NAME (names are case-sensitive) |
+| `AK-MCP-FILTER-DENIED` | mcp-filter refused a tool the packer did not select for this task | grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID |
+| `AK-MCP-FILTER-CALL` | the wrapped MCP server returned an error for a forwarded tool call | read the MCP error; fix the tool arguments or the server |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

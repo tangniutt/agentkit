@@ -37,21 +37,21 @@ FX = {
 
 # what argparse cannot know: output keys, error codes, side effects, example
 SPEC: dict = {
-    "read": {"do": "file | file:A-B | file#Sym", "out": "path,lines[a,b],total_lines,sha,content('N|text')", "err": ["AK-PATH", "AK-READ-BINARY", "AK-READ-SECRET", "AK-READ-SPEC"],
+    "read": {"do": "file | file:A-B | file#Sym", "out": "path,lines[a,b],total_lines,sha,content", "err": ["AK-PATH", "AK-READ-BINARY", "AK-READ-SECRET", "AK-READ-SPEC"],
              "fx": ["ro"], "ex": "agentkit read src/app.py:40-80"},
     "search": {"do": "regex/keyword search", "out": "pattern,engine,total,offset,matches['path:line:text']", "err": ["AK-PATH", "AK-SEARCH-REGEX"],
                "fx": ["ro"], "ex": "agentkit search 'def add'"},
     "ls": {"do": "list dir", "out": "dir,total,offset,entries", "err": ["AK-PATH"], "fx": ["ro"], "ex": "agentkit ls src -r"},
     "glob": {"do": "find files by glob", "out": "pattern,total,offset,paths", "err": ["AK-PATH"], "fx": ["ro"], "ex": "agentkit glob '**/*.py'"},
-    "repo_map": {"out": "files,langs,engine,dirs,symbols{path:['def f:LINE']}", "err": ["AK-PATH"], "fx": ["ro"],
+    "repo_map": {"out": "files,langs,engine,dirs,symbols{path:[defs]}", "err": ["AK-PATH"], "fx": ["ro"],
                  "ex": "agentkit repo_map"},
-    "edit": {"out": "checkpoint,files[{path,action,sha}],undo | dry_run,would_change",
+    "edit": {"out": "checkpoint,files[{path,action,sha}],undo|dry_run",
              "err": ["AK-PATH", "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-MULTI", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-EDIT-STALE", "AK-TOOL-EDIT-OP"],
              "fx": ["repo"], "ex": "agentkit edit calc.py --old 'a - b' --new 'a + b'"},
-    "patch": {"do": "atomic multi-file ops", "out": "checkpoint,files[{path,action,sha}],undo",
+    "patch": {"do": "atomic multi-file ops", "out": "checkpoint,files[path,action,sha],undo",
               "err": ["AK-TOOL-EDIT-OP", "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-MULTI", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-WRITE"],
               "fx": ["repo"], "ex": "agentkit patch --file o.json"},
-    "create": {"out": "checkpoint,files[{path,action,sha}],undo", "err": ["AK-PATH", "AK-TOOL-EDIT-OP", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-WRITE"],
+    "create": {"out": "checkpoint,files[path,action,sha],undo", "err": ["AK-PATH", "AK-TOOL-EDIT-OP", "AK-TOOL-EDIT-SYNTAX", "AK-TOOL-WRITE"],
                "fx": ["repo"], "ex": "agentkit create notes.txt 'hello'"},
     "delete": {"out": "checkpoint,files[{path,action}],undo", "err": ["AK-PATH", "AK-TOOL-EDIT-OP"], "fx": ["repo"],
                "ex": "agentkit delete old.py"},
@@ -68,10 +68,10 @@ SPEC: dict = {
                             "ex": "agentkit checkpoint rollback cp-3"},
     "checkpoint create": {"do": "snapshot files now", "out": "id,files", "err": ["AK-CHECKPOINT", "AK-PATH"], "fx": ["state"],
                           "ex": "agentkit checkpoint create src/app.py --reason refactor"},
-    "verify": {"do": "checks in clean copy", "out": "verdict,checks,changed,suspicious,cost,receipt?,code?",
+    "verify": {"do": "checks in clean copy", "out": "verdict,checks,changed,suspicious,cost,receipt?",
                "err": ["AK-VERIFY-NOCHECK", "AK-VERIFY-INVALID", "AK-RUN-DENIED", "AK-GIT", "AK-DISK-FULL"],
                "fx": ["exec"], "ex": "agentkit verify --check 'pytest -q'"},
-    "memory add": {"do": "save a memory", "out": "id,category,pinned,anchors,masked?,merged_into?", "err": ["AK-MEMORY"], "fx": ["state"],
+    "memory add": {"do": "save a memory", "out": "id,category,pinned,anchors", "err": ["AK-MEMORY"], "fx": ["state"],
                    "ex": "agentkit memory add 'run tests' 'pytest -q' -c tools-models"},
     "memory list": {"do": "list memories", "out": "total,offset,memories['id: title [category]']", "err": ["AK-MEMORY"],
                     "fx": ["ro"], "ex": "agentkit memory list"},
@@ -84,13 +84,13 @@ SPEC: dict = {
     "memory brief": {"do": "AGENTS.md + pinned, ≤500 tok",
                      "out": "agents_md,core,index,total", "err": [], "fx": ["ro"], "ex": "agentkit memory brief"},
     "memory curate": {"do": "propose memory+skill edits",
-                      "out": "proposal,actions,by_op,obs,skills,window?",
+                      "out": "proposal,actions,by_op",
                       "err": ["AK-MEMORY", "AK-USAGE"],
                       "fx": ["state"], "ex": "agentkit memory curate --since 7d --mode deep"},
     "doctor": {"out": "healthy,direct_ready,dispatch_ready,checks", "err": [], "fx": ["ro"],
                "fx_online": True, "ex": "agentkit doctor"},
     "model add": {"do": "add model; env name",
-                  "out": "added,scope,limit,budget,vision,key_env_set,warning?", "err": ["AK-USAGE"], "fx": ["state"],
+                  "out": "added,scope,key_env_set", "err": ["AK-USAGE"], "fx": ["state"],
                   "ex": "agentkit model add x --preset n"},
     "model list": {"do": "models; no keys", "out": "models[{name,model,tier,key_env}],default",
                    "err": [], "fx": ["ro"], "ex": "agentkit model list"},
@@ -100,10 +100,10 @@ SPEC: dict = {
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
     "task create": {"do": "dispatch",
-                    "out": "id,status,deduped,reused?,budget,language,mcp_grants?,script_grants?,warnings?,lint?",
+                    "out": "id,status,deduped,budget,language,grants?,warnings?",
                     "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT",
-                            "AK-SCRIPT-NAME", "AK-SCRIPT-UNKNOWN", "AK-SCRIPT-UNVERIFIED"],
-                    "fx": ["tokens", "net", "exec", "state"],
+                            "AK-SCRIPT-NAME", "AK-SCRIPT-UNKNOWN"],
+                    "fx": ["tokens", "net", "exec"],
                     "ex": "agentkit task create x --check true --script s"},
     "task status": {"do": "<100 tokens; bare=recent", "out": "id,status,budget,verdict?,tok,s,code?,at?,log?", "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"],
                     "ex": "agentkit task status t1"},
@@ -113,10 +113,10 @@ SPEC: dict = {
     "task report": {"do": "verdict; details=rounds", "out": "status,verdict,checks,changed,cost,error?",
                     "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit task report t1"},
     "task resume": {"do": "resume; batch paused",
-                    "out": "id,status,resumes,handoff?,models? (next: task wait)",
+                    "out": "id,status,resumes,handoff?,models?",
                     "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit task resume t1"},
     "task handoff": {"do": "handoff; keep budgets",
-                     "out": "id,status,resumes,from_model,to_model,handoffs",
+                     "out": "id,status,resumes,from_model,to_model",
                      "err": ["AK-TASK-STATE", "AK-BUDGET"],
                      "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit task handoff t1 --model w2"},
     "task diff": {"do": "budgeted diff", "out": "task,offset,diff",
@@ -147,16 +147,24 @@ SPEC: dict = {
                  "fx": ["state"], "ex": "agentkit plan add p1a2b3c --goal x --check true"},
     "plan show": {"do": "list | slices | slice prompt", "out": "id,status,slices,measure?", "err": ["AK-PLAN"],
                   "fx": ["ro"], "ex": "agentkit plan show"},
-    "plan run": {"do": "gated slices; retry 2x, halt", "out": "plan,status,actions", "err": ["AK-PLAN"],
+    "plan run": {"do": "gated slices; retry 2x", "out": "plan,status,actions", "err": ["AK-PLAN"],
                  "fx": ["tokens", "exec", "state", "repo"], "ex": "agentkit plan run p1a2b3c --once"},
     "pack": {"do": "task context | code evidence", "out": "task,enabled,tokens,goal,brief,resume? | manifest",
              "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
+    "tools refresh": {"do": "cache tool catalog", "out": "servers,refreshed,failed",
+                      "err": ["AK-MCP-UNKNOWN", "AK-TOOLCAT-HANDSHAKE"], "fx": ["exec", "state"],
+                      "ex": "agentkit tools refresh --server N"},
+    "tools list": {"do": "cached tools + signatures", "out": "servers | server,tools",
+                   "err": ["AK-MCP-UNKNOWN"], "fx": ["ro"], "ex": "agentkit tools list --server NAME"},
+    "tools export": {"do": "task selection as MCP config", "out": "task,config,servers,saved_tokens,mount",
+                     "err": ["AK-TASK-UNKNOWN", "AK-MCP-FILTER-DENIED"], "fx": ["state"],
+                     "ex": "agentkit tools export --task t1"},
     "script list": {"do": "stored scripts", "out": "total,scripts", "err": [], "fx": ["ro"], "ex": "agentkit script list"},
     "script show": {"do": "metadata + track record", "out": "name,status,verified_at,runs,failures,fixtures",
                     "err": ["AK-SCRIPT-UNKNOWN"], "fx": ["ro"], "ex": "agentkit script show health"},
     "script verify": {"do": "run fixtures, no store", "out": "ok,problems,fixtures", "err": ["AK-SCRIPT-UNKNOWN"],
                       "fx": ["exec"], "ex": "agentkit script verify health"},
-    "script store": {"do": "verify, then register", "out": "name,status,stored,fixtures",
+    "script store": {"do": "verify, then register", "out": "name,status,stored",
                      "err": ["AK-SCRIPT-SECRET"], "fx": ["exec", "state"], "ex": "agentkit script store h --file h.py --purpose p"},
     "script edit": {"do": "replace source; voids verify", "out": "name,status", "err": ["AK-SCRIPT-SECRET"],
                     "fx": ["state"], "ex": "agentkit script edit h --file h.py"},
@@ -171,19 +179,19 @@ SPEC: dict = {
     "debug-bundle": {"do": "redacted bug-report archive", "out": "bundle,bytes,files,error_codes,note", "err": ["AK-LOGS-UNKNOWN"], "fx": ["state"],
                      "ex": "agentkit debug-bundle t1"},
     "feedback": {"do": "draft only; --improve adds evidence",
-                 "out": "posted(false),title,url,search_first,missing?,body", "err": ["AK-LOGS-UNKNOWN", "AK-USAGE"], "fx": ["ro"],
+                 "out": "posted(false),title,url,search_first", "err": ["AK-LOGS-UNKNOWN", "AK-USAGE"], "fx": ["ro"],
                  "ex": "agentkit feedback --improve x"},
     "uninstall": {"do": "remove all; dry run default", "out": "plan{repos,user_paths,package}|uninstalled",
                   "err": ["AK-TASK-STATE"], "fx": ["destructive"], "ex": "agentkit uninstall --this-repo"},
-    "release": {"do": "artifacts/signatures; never publishes",
-                "out": "version,manifest,artifacts,verified?,signed?,installed?",
+    "release": {"do": "build/sign; never publishes",
+                "out": "version,manifest,artifacts,verified?",
                 "err": ["AK-RELEASE", "AK-RELEASE-HASH"], "fx": ["state", "exec", "net"],
                 "ex": "agentkit release plan"},
     "manual": {"do": "this manual", "out": "overview | commands{path:detail}", "err": [], "fx": ["ro"], "ex": "agentkit manual task create"},
-    "goal create": {"do": "bounded Goal over one task", "out": "id,task_id,status,iterations",
+    "goal create": {"do": "bounded Goal", "out": "id,task_id,status",
                     "err": ["AK-USAGE", "AK-TASK-STATE"], "fx": ["tokens", "net", "exec", "state"],
                     "ex": "agentkit goal create x"},
-    "goal run": {"do": "run, verify, retry", "out": "id,status,verdict?,iterations,receipt?",
+    "goal run": {"do": "run, verify, retry", "out": "id,status,verdict?,iterations",
                  "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "net", "exec", "state"],
                  "ex": "agentkit goal run g1 --timeout 60"},
     "goal status": {"do": "Goal/task status", "out": "id,status,iteration",
@@ -197,7 +205,7 @@ SPEC: dict = {
                    "ex": "agentkit goal steer g1 'keep API'"},
     "goal cancel": {"do": "cancel Goal/task", "out": "status", "err": ["AK-TASK-UNKNOWN"], "fx": ["state"],
                     "ex": "agentkit goal cancel g1"},
-    "goal resume": {"do": "resume unfinished Goal/task", "out": "id,status,task_id",
+    "goal resume": {"do": "resume Goal/task", "out": "id,status,task_id",
                     "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "net", "exec", "state"],
                     "ex": "agentkit goal resume g1 --budget-tokens 400000"},
     "goal answer": {"do": "answer worker, continue", "out": "id,status,task_id,task_resumes",
@@ -227,30 +235,29 @@ SPEC: dict = {
 
 QUICK_START = [
     "agentkit doctor; agentkit memory brief; agentkit repo_map",
-    "agentkit model add NAME --base-url URL --model ID --key-env VAR; agentkit model test NAME",
+    "agentkit model add NAME --base-url URL --model ID --key-env VAR",
     "agentkit task create 'GOAL' --check 'pytest -q' --budget-tokens N",
     "agentkit task wait ID --timeout 600",
-    "pass -> review/merge; needs_review -> inspect diff; fail -> read checks/logs",
-    "paused/stopped -> task resume ID; cancel -> task cancel ID; done -> task clean ID",
+    "pass -> merge; needs_review -> diff; fail -> checks/logs",
+    "paused -> resume ID; cancel -> task cancel ID; done -> task clean ID",
 ]
 
 MODES = {
-    "direct": "you read/edit/run; every byte is your tokens. For small edits, hard reasoning, or failing workers.",
-    "delegate": "task create: a cheap worker spends its tokens in a worktree; you pay ~200-600, for a clear goal with a "
-                "test check (measured: worker 42k-70k vs supervisor 181-235 tokens/task).",
+    "direct": "you read/edit/run; your tokens. Small edits, hard reasoning, failing workers.",
+    "delegate": "task create: a cheap worker spends its worktree tokens; you pay ~200-600 (worker 42k-70k).",
     "hybrid": "hard part direct, rest delegated; trust the verifier, not the claim.",
 }
 
 SAFETY = [
-    "keys: store only env var NAME (--key-env); values redacted, never printed or passed as args",
+    "keys: store the env var NAME only (--key-env); values redacted, never printed",
     "feedback only drafts (posted:false); ask before filing; no secrets/private code",
-    "uninstall is a dry run unless --yes; show the plan first; never touches source or git history",
-    "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push/commit, sudo, rm -rf, curl|sh, .env/~/.ssh",
-    "scripts: --script grant; ungranted, unverified or edited -> refused",
-    "edit/create/delete/rename/patch are checkpointed (checkpoint rollback ID)",
-    "money: task create --budget-tokens/--budget-usd/--budget-minutes; usd needs --price-in/--price-out; ':free' ids cost 0",
+    "uninstall is a dry run unless --yes; never touches source or git history",
+    "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo, rm -rf, .env",
+    "scripts: --script grant; ungranted/unverified/edited -> refused",
+    "edit/create/delete/rename/patch are checkpointed",
+    "money: task create --budget-tokens/usd-minutes; usd needs --price-in/out",
     "output fits --budget N tokens (default 2000); truncated:true -> run next",
-    "language: chat follows the user; records English; --goal-summary-en adds one (goal verbatim)",
+    "language: chat follows the user; records English; --goal-summary-en adds one",
 ]
 
 RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", "AK-TASK-NOGIT", "AK-VERIFY-NOCHECK",
@@ -375,7 +382,12 @@ def compact_detail(path: str, entry) -> dict:
     d = detail(path, entry)
     d["do"] = short(d["do"], 48)
     d["out"] = short(d["out"], 52)
-    d["args"] = " ".join(compact_arg(x) for x in d["args"])  # one string: ~180 tokens cheaper than a list
+    args = [compact_arg(x) for x in d["args"]]
+    # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
+    # its 5000-token cap; the compact row names the count and the detail views list them all.
+    if len(args) > 20:
+        args = args[:14] + [f"+{len(args) - 14} flags (agentkit manual {path})"]
+    d["args"] = " ".join(args)  # one string: ~180 tokens cheaper than a list
     d["fx"] = ",".join(d["fx"])
     if not d["args"]:
         del d["args"]
@@ -386,7 +398,7 @@ def compact_detail(path: str, entry) -> dict:
     return d
 
 
-META_ARGS = ("--script",)  # high-arity commands drop it here; `--all` and `--format md` still list it
+META_ARGS = ("--script", "--mcp", "--mcp-auto", "--mcp-allow")  # high-arity grants: detail views list them
 
 
 def detail_json(path: str, entry) -> dict:
@@ -426,7 +438,7 @@ def overview(tree: Optional[dict] = None) -> dict:
     tree = tree or walk()
     return {
         "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are verified. "
-                 "Every command prints one JSON line {ok,data,error,truncated,next}.",
+                 "Each command prints one JSON line {ok,data,error,truncated,next}.",
         "globals": "--budget N (default 2000), --human, --root DIR",
         "quick_start": QUICK_START,
         "modes": MODES,
