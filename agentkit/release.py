@@ -32,7 +32,7 @@ _REQUIRED_MODULES = (
     "fsutil.py",
     "goals.py", "images.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "toolcat.py",
-    "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py", "resumepack.py",
+    "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py", "report.py", "resumepack.py",
     "run.py", "router.py", "sandbox.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "verify.py", "worker.py",
 )
 _REQUIRED_FILTERS = (

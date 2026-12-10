@@ -56,6 +56,16 @@ NATIVE_CLI_KEYWORDS = (
 )
 # A project may need one of those anyway: [pack] tools_native_keep = ["server:tool", ...]
 # (or "server:*" for a whole server) turns the exclusion off for exactly those entries.
+#
+# C-26 WP4 audit (2026-12-10): the must-inject path was audited with tests/test_must_inject.py
+# before anything was added. Verified in code and by test: (a) an anchor-hit or pinned decision and
+# the constraints/rejected pages always reach the brief even when decisions_tokens is exhausted;
+# (b) must items are never degraded L2->L0 and never dropped; (c) every kept row is marked
+# "must" and an item past the zone budget is flagged "over_budget". _fill reserves must items
+# BEFORE ranking any filler and then re-sorts survivors into source order, so selection priority is
+# the guarantee -- not render position. Only two things were genuinely missing and are added here:
+# the explicit must budget slot ([pack] must_tokens) and the manifest roll-up
+# (manifest["must_inject"]). Do not re-audit from zero; extend those tests instead.
 _MUST_HEAD = re.compile(r"(must|rules?|hard rules|constraints?|never|always|必须|约束|规则|硬规则|禁止)", re.I)
 _PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
 _TICK_RE = re.compile(r"`([^`\n]{1,120})`")
@@ -76,7 +86,14 @@ def settings(cfg: dict) -> dict:
     top_k = raw.get("tools_top_k")
     threshold = raw.get("tools_defer_threshold")
     keep = raw.get("tools_native_keep")
+    must_tokens = raw.get("must_tokens")
     return {"enabled": enabled is not False, "budget": budget,
+            # C-26 WP4: the explicit slot the contract predicted. It is not a cap (must items are
+            # never refused); it reserves room inside the zone budget so filler cannot take the
+            # share binding items are expected to need, and it is recorded in the manifest so a
+            # reader can see which budget the must items were measured against.
+            "must_tokens": (must_tokens if isinstance(must_tokens, int) and not isinstance(must_tokens, bool)
+                            and must_tokens >= 0 else None),
             "skill_sections": raw.get("skill_sections", True) is not False,
             "reminder_rounds": rr if isinstance(rr, list) and all(isinstance(x, int) for x in rr) else None,
             # C-26 WP1 tools zone: top_k and the defer threshold are counts/limits, never budgets
@@ -347,8 +364,14 @@ def goal_meta(t: dict) -> dict:
 # ---------------------------------------------------------------- budget fill
 
 
-def _fill(items: list, budget: int, manifest: dict) -> list:
-    """Keep must items whole; fill the rest by score, degrading L2 -> cheaper alts before dropping."""
+def _fill(items: list, budget: int, manifest: dict, reserve: int = 0) -> list:
+    """Keep must items whole; fill the rest by score, degrading L2 -> cheaper alts before dropping.
+
+    ``reserve`` (C-26 WP4, ``[pack] must_tokens``) is room held back for must items *before* any
+    filler is considered: filler may only use ``budget - reserve``. Must items still may not be
+    refused, so a reserve larger than the budget simply leaves filler nothing. The must rows keep
+    the same shape as before; whether they ended over the zone budget is reported per row
+    (``over_budget``) and rolled up by :func:`_must_rollup`."""
     kept, used = [], 0
     for it in [i for i in items if i.must]:
         kept.append(it)
@@ -357,12 +380,15 @@ def _fill(items: list, budget: int, manifest: dict) -> list:
         if used > budget:
             row["over_budget"] = True
         manifest["kept"].append(row)
+    # Filler may spend up to budget - reserve. Must items still may not be refused, so if they
+    # already went past that line, filler gets whatever is strictly left under the zone budget.
+    filler_ceiling = max(budget - max(0, reserve), min(used, budget))
     for it in sorted([i for i in items if not i.must], key=lambda i: -i.score):
         options = [(it.level, it.text)] + list(it.alt)
         placed = False
         for level, text in options:
             n = estimate(text)
-            if used + n <= budget:
+            if used + n <= filler_ceiling:
                 it.level, it.text = level, text
                 kept.append(it)
                 used += n
@@ -374,6 +400,33 @@ def _fill(items: list, budget: int, manifest: dict) -> list:
                                         "reason": "budget"})
     order = {id(i): n for n, i in enumerate(items)}
     return sorted(kept, key=lambda i: order[id(i)])
+
+
+def _must_rollup(manifest: dict, budget: dict, reserve) -> dict:
+    """C-26 WP4: one manifest-level answer to "did every hard constraint arrive?".
+
+    Built from the per-row ``must`` marks the audit proved are already written; it adds no new
+    routing, only a roll-up a reader (manager, duty officer, WP6) can trust without walking
+    ``kept``. ``over_budget`` is true when the must items alone cost more than their zone's
+    budget -- the same situation the per-row flag records, said once."""
+    rows = [k for k in manifest.get("kept") or [] if k.get("must")]
+    by_zone: dict = {}
+    for row in rows:
+        z = row.get("zone") or "?"
+        b = by_zone.setdefault(z, {"items": [], "tokens": 0, "budget": None, "over_budget": False})
+        b["items"].append(row.get("id"))
+        b["tokens"] += int(row.get("tokens") or 0)
+        if budget.get(z) is not None:
+            b["budget"] = budget[z]
+        if row.get("over_budget"):
+            b["over_budget"] = True
+    out = {"items": [r.get("id") for r in rows],
+           "tokens": sum(int(r.get("tokens") or 0) for r in rows),
+           "zones": by_zone,
+           "over_budget": any(r.get("over_budget") for r in rows)}
+    if reserve is not None:
+        out["reserve"] = reserve
+    return out
 
 
 # ---------------------------------------------------------------- tools (C-26 WP1)
@@ -764,7 +817,8 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
                                False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
         used_ids.add(m["id"])
-    zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest)
+    zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest,
+                               reserve=st["must_tokens"] or 0)
     zones["procedures"] = _fill(dedup(proc_items), budget["procedures"], manifest)
     zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
     rest = [m for m in mems if m["id"] not in used_ids]
@@ -837,6 +891,9 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     manifest["tokens"]["total"] = estimate(brief_txt) + estimate(resume_txt)
     legacy_brief, _ = legacy(root, cfg, {**t, "resumes": 0}, backend, wt, d)
     manifest["tokens"]["legacy_brief"] = estimate(legacy_brief)
+    # C-26 WP4: the manifest-level must-inject marking. Same rows the audit proved are already
+    # written per item; this only rolls them up so a reader sees it without walking `kept`.
+    manifest["must_inject"] = _must_rollup(manifest, budget, st["must_tokens"])
     reminder = _reminder(zones)
     if reminder:
         manifest["reminder_tokens"] = estimate(reminder)

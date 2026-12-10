@@ -1963,6 +1963,85 @@ def _write_evidence(root: Path, t: dict, wt: Path, changes: dict, checks: list, 
     return report, json.loads(retro_path.read_text(encoding="utf-8"))
 
 
+def transcript_commands(transcript: Path) -> list:
+    """C-26 WP4: the builtin worker's ``run`` calls and their exit codes, in order.
+
+    The transcript is the authoritative record (each ``run`` tool call is followed by its tool
+    result); this is *input* to :func:`agentkit.report.parse`, not a second report definition."""
+    out: list = []
+    if not transcript or not transcript.exists():
+        return out
+    pending: dict = {}
+    for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") == "run":
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        args = {}
+                    pending[tc.get("id")] = str((args or {}).get("command") or "")
+        elif msg.get("role") == "tool" and msg.get("tool_call_id") in pending:
+            cmd = pending.pop(msg["tool_call_id"])
+            try:
+                env = json.loads(msg.get("content") or "{}")
+            except ValueError:
+                env = {}
+            data = env.get("data") if isinstance(env, dict) else None
+            code = data.get("exit_code") if isinstance(data, dict) else None
+            if code is None and isinstance(env, dict) and env.get("error"):
+                code = None  # denied / failed to start: an explicit "no exit code", never a guess
+            out.append({"cmd": cmd, "exit": code if isinstance(code, int) else None})
+    return out
+
+
+def _handover(root: Path, t: dict, verdict: str, changes: dict, checks: list) -> dict:
+    """C-26 WP4: the seven-field completion report for this task, read from stored facts only.
+
+    One definition (``agentkit.report``); here we only gather. Nothing is established that the
+    task record does not already hold: the worker's text is parsed for dead_ends/open_questions/
+    next_step, and anything unparsed stays in ``raw`` for the reader."""
+    from . import report as R
+
+    d = tpath(root, t["id"])
+    claim = str(t.get("claim") or "")
+    cmds = transcript_commands(d / "transcript.jsonl")
+    parsed = R.parse(claim, transcript_commands=cmds)
+    changed = [rel if st == "M" else f"{st} {rel}" for rel, st in sorted(changes.items())]
+    status = t.get("worker_status") or t.get("status") or verdict
+    # The verifier's verdict is the outcome the manager acts on; the worker status is context.
+    out = R.structure(status=str(status), changed_files=changed or parsed["changed_files"],
+                      commands_run=parsed["commands_run"] or cmds, checks=checks,
+                      dead_ends=parsed["dead_ends"], open_questions=parsed["open_questions"],
+                      next_step=parsed["next_step"] or _default_next(verdict, t),
+                      raw=parsed.get("raw"), degraded=parsed.get("degraded"))
+    out["verdict"] = verdict
+    q = t.get("question")
+    if isinstance(q, dict) and q.get("question"):
+        out["open_questions"] = [f"worker asked: {q['question']}"] + out["open_questions"]
+    return out
+
+
+def _default_next(verdict: str, t: dict) -> str:
+    """A next step stated by the verifier's own outcome, not by the worker. Empty is a real answer."""
+    if verdict == "pass":
+        return ""
+    if t.get("stopped") == "budget":
+        return "resume with a larger budget (agentkit task resume ID --budget-*)"
+    if t.get("status") in ("paused", "interrupted", "stopped"):
+        return "resume the task in its worktree (agentkit task resume ID)"
+    if verdict == "invalid":
+        return "fix the acceptance check command, then create a new task"
+    return "inspect the failing checks (agentkit logs ID --errors)"
+
+
 def verify_task(root: Path, tid: str) -> dict:
     """Independent verification: copy the worker's diff onto a fresh worktree at the base commit
     and re-run the checks there. The worker's own claim is never consulted."""
@@ -2100,6 +2179,7 @@ def verify_task(root: Path, tid: str) -> dict:
                            "step": t.get("last_step", t.get("rounds", 0)), "log": f"agentkit logs {tid} --errors"}
         if t.get("resets_at"):
             report["error"]["resets_at"] = t["resets_at"]
+    report["handover"] = _handover(root, t, verdict, changes, checks)
     report, _retrospective = _write_evidence(root, t, wt, changes, checks, verdict, flags, report, artifacts)
     atomic_write(tpath(root, tid) / "report.json", json.dumps(redact(report), ensure_ascii=False, indent=1).encode("utf-8"))
     return report
@@ -2267,7 +2347,14 @@ def compact_status(root: Path, t: dict) -> dict:
 def compact_report(rep: dict) -> tuple:
     """≤300 tokens. C-06 trims what the host already knows: the check command and log id of a
     passing check (its index is its identity), the constant env, the task branch (always
-    agentkit/<id>) and the worker's claim when the verifier confirmed a pass."""
+    agentkit/<id>) and the worker's claim when the verifier confirmed a pass.
+
+    C-26 WP4: the seven-field completion report (``rep["handover"]``) is rendered here too.
+    Every one of the seven keys is kept; when room runs out each is *trimmed* (shorter lists,
+    clipped strings, then ``report.compact``'s second pass), never dropped. The raw text behind
+    it is left out of the short view entirely -- ``report.json`` and ``agentkit logs`` hold it."""
+    from . import report as R
+
     checks = []
     for c in rep.get("checks") or []:
         c = dict(c)
@@ -2295,9 +2382,19 @@ def compact_report(rep: dict) -> tuple:
         head["script_grants"] = rep["script_grants"]
     if rep.get("script_calls"):
         tail["script_calls"] = rep["script_calls"][-3:]
+    # C-26 WP4: the seven-field structure goes in a stable place before the budget is measured.
+    # Its size is subtracted from the room the legacy base gets; the seven keys are never evicted.
+    structure = rep.get("handover")
     room = REPORT_CHARS - 200 - len(dumps(head)) - len(dumps(tail))
-    comp, trunc = V._compact(base, room)
-    return {**head, **comp, **tail}, trunc
+    if structure is not None:
+        fixed = {**head, **tail}
+        structure = R.fits(structure, max(0, room - len(dumps(fixed))), size=lambda d: len(dumps(d)) + 1)
+        room -= len(dumps(structure)) + 1
+    comp, trunc = V._compact(base, max(80, room))
+    out = {**head, **comp, **tail}
+    if structure is not None:
+        out["handover"] = structure
+    return out, trunc
 
 
 def report_view(ctx: Ctx, tid: str) -> tuple:

@@ -61,7 +61,9 @@ TOOLS_SPEC = [
      {"symbol": "string", "prefix": "string", "k": "integer", "kind": "string", "lang": "string"}, ["symbol"]),
     ("plan", "Record your numbered plan before working. On long tasks call this FIRST; it is kept for resumes.",
      {"plan": "string"}, ["plan"]),
-    ("finish", "Call when you believe the goal is met. Your claim is NOT trusted: the checks are re-run independently.",
+    ("finish", "Call when you believe the goal is met. Your claim is NOT trusted: the checks are re-run "
+               "independently. Optional labelled lines are read into the completion report: "
+               "changed_files, commands_run ('cmd -> exit'), dead_ends, open_questions, next_step.",
      {"summary": "string"}, ["summary"]),
 ]
 TOOL_NAMES = {t[0] for t in TOOLS_SPEC}

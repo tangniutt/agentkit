@@ -104,6 +104,8 @@ def render(state: Optional[dict]) -> str:
     if not state:
         return ""
     lines = ["RESUME PACK (state when the last session ended):"]
+    if state.get("status"):
+        lines.append(f"- last outcome: {state['status']}")
     files = state.get("files_changed") or []
     lines.append("- files changed so far: " + (", ".join(files) if files else "(none)"))
     for k, label in (("done_steps", "done"), ("current_step", "current step"), ("next_step", "next step")):

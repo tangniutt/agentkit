@@ -110,7 +110,7 @@ SPEC: dict = {
     "task wait": {"do": "wait; inline done report",
                   "out": "done + report keys | done,tasks[status]", "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"],
                   "ex": "agentkit task wait t1"},
-    "task report": {"do": "verdict; details=rounds", "out": "status,verdict,checks,changed,cost,error?",
+    "task report": {"do": "verdict; details=rounds", "out": "status,verdict,checks,changed,cost,handover{7},error?",
                     "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit task report t1"},
     "task resume": {"do": "resume; batch paused",
                     "out": "id,status,resumes,handoff?,models?",

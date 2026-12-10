@@ -231,7 +231,9 @@ _RULES = {
              "tools_min_score": ("nonnegative_number", "a number >= 0"),
              "tools_defer_threshold": ("nonnegative_int", "an integer >= 0"),
              "tools_native_keep": ("str_list", "a list of strings"),
-             "tools_deferred": ("bool", "a boolean")},
+             "tools_deferred": ("bool", "a boolean"),
+             # C-26 WP4: room held for must-inject content inside the decisions zone budget.
+             "must_tokens": ("nonnegative_int", "an integer >= 0")},
     "compress": {"enabled": ("bool", "a boolean"),
                  "run_filters": ("bool", "a boolean"),
                  "dedup": ("bool", "a boolean"),

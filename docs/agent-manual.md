@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1733 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4966 tokens).
+JSON form: `agentkit manual` (overview, ~1733 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4969 tokens).
 
 ## Quick start (supervisor)
 
@@ -584,7 +584,7 @@ verdict; details=rounds
 | `ids` | str |  | zero or more |
 | `--details` | bool |  | include full per-round token and action details |
 
-- **Output `data`:** `status,verdict,checks,changed,cost,error?`
+- **Output `data`:** `status,verdict,checks,changed,cost,handover{7},error?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
 - **Example:** `agentkit task report t1`
