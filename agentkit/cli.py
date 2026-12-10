@@ -220,6 +220,8 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--budget-tokens", type=int, help="stop after N tokens")
     tc.add_argument("--budget-usd", type=float, help="stop after N USD")
     tc.add_argument("--budget-minutes", type=float, help="stop after N minutes")
+    tc.add_argument("--usage-token", metavar="NAME",
+                    help="gateway token name (never a key)")
     tc.add_argument("--tier", help="model tier")
     tc.add_argument("--model", help="model id")
     tc.add_argument("--backend", choices=("builtin", "codex", "opencode", "qoder", "cursor", "claude_code"), default="builtin", help="worker backend")

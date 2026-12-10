@@ -99,6 +99,7 @@ SPEC: dict = {
                    "fx": ["tokens", "net"], "ex": "agentkit model test cheap"},
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
+    # C-26 WP0: the gateway token NAME; the key never enters AgentKit.
     "task create": {"do": "dispatch",
                     "out": "id,status,deduped,budget,language,grants?,warnings?",
                     "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT",
@@ -265,7 +266,7 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
            "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-STALE", "AK-RUN-DENIED", "AK-INTERNAL"]
 
 COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/"
-               "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: "
+               "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker: "
                "repeats -> same_as_turn, old turns -> one-line summaries.")
 
 NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeat"

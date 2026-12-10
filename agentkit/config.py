@@ -128,6 +128,10 @@ records = "en"         # language of model-written records (memory, decisions, p
 
 [mcp_server]           # C-26 WP3 (0.3.0): manager-side schema budget
 profile = "full"       # full | core; core keeps ~10 common tools resident and lists the rest in one line each
+
+[usage]                # C-26 WP0: per-task usage read from the local gateway log (read-only)
+enabled = false        # true only when gateway_db points at the new-api SQLite file
+gateway_db = ""        # absolute path to the new-api database; never a key
 """
 
 
@@ -248,6 +252,9 @@ _RULES = {
                  "records": ("language_tag", 'a language tag such as "en" or "zh"')},
     # C-26 WP3: manager-side MCP server schema profile. "full" is the pre-0.3.0 behavior.
     "mcp_server": {"profile": ("mcp_profile", 'one of full|core')},
+    # C-26 WP0: per-task gateway accounting. Off by default; the DB is opened read-only, never created.
+    "usage": {"enabled": ("bool", "a boolean"),
+              "gateway_db": ("string", "a string (path to the new-api SQLite database)")},
 }
 
 # C-23 defaults: no fixed conversation language, English final instructions and records.
@@ -284,6 +291,8 @@ def _valid(kind: str, value) -> bool:
         return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
     if kind == "mcp_profile":
         return isinstance(value, str) and value in MCP_PROFILES
+    if kind == "string":
+        return isinstance(value, str)
     return False
 
 
@@ -412,6 +421,19 @@ def model_configured(cfg: dict) -> bool:
         return True
     m = cfg.get("model") or {}
     return bool(m.get("base_url") or m.get("name") or os.environ.get("AGENTKIT_MODEL"))
+
+
+# C-26 WP0: gateway usage accounting is opt-in; an invalid value falls back to disabled.
+USAGE_DEFAULTS = {"enabled": False, "gateway_db": ""}
+
+
+def usage_settings(cfg: dict) -> dict:
+    """[usage] in effect: presence + read-only path of the gateway log. Never reads the file."""
+    raw = (cfg or {}).get("usage")
+    raw = raw if isinstance(raw, dict) else {}
+    enabled, path = raw.get("enabled"), raw.get("gateway_db")
+    return {"enabled": enabled is True,
+            "gateway_db": path if isinstance(path, str) else USAGE_DEFAULTS["gateway_db"]}
 
 
 def repo_config_path(root: Path) -> Path:

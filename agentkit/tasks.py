@@ -1409,6 +1409,9 @@ def create(ctx: Ctx, a) -> dict:
             t["mcp_grants"] = mcp_grants
         if script_grants:
             t["script_grants"] = script_grants
+        # C-26 WP0: only the gateway token NAME; the key never enters AgentKit.
+        if str(getattr(a, "usage_token", "") or "").strip():
+            t["usage_token"] = str(a.usage_token).strip()
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -2042,6 +2045,77 @@ def _default_next(verdict: str, t: dict) -> str:
     return "inspect the failing checks (agentkit logs ID --errors)"
 
 
+def _gateway_models(cfg: dict, t: dict):
+    """Every model id this task's requests could have carried, current first; None if unknowable.
+
+    For the builtin backend the task record holds an AgentKit *alias*, while ``models.py`` sends
+    ``spec.model_id``; the gateway only knows the id. The alias itself is never queried (that could
+    match another model's rows), and when the alias no longer resolves there is no honest id to
+    use, so this returns None. External CLI backends send their own model id, which the record
+    holds verbatim.
+
+    A handoff changes ``model`` but the token is per task, so rows from an earlier segment are
+    still this task's (same token, same window). Enumerating the names the record itself
+    remembers keeps that window exact instead of silently under-counting."""
+    names = [t.get("model")]
+    for entry in t.get("model_history") or []:
+        if isinstance(entry, dict):
+            names.extend([entry.get("from"), entry.get("to")])
+    ordered: list = []
+    for name in names:
+        name = str(name or "").strip()
+        if name and name not in ordered:
+            ordered.append(name)
+    if (t.get("backend") or "builtin") != "builtin":
+        return ordered or None
+    resolved: list = []
+    try:
+        from . import models as M
+
+        for name in ordered:
+            model_id = M.pick(cfg, name).model_id
+            if model_id not in resolved:
+                resolved.append(model_id)
+    except Exception:  # the model was removed/reconfigured: the gateway id is unknowable now
+        return None
+    return resolved or None
+
+
+def _task_usage(cfg: dict, t: dict, usage_cfg: dict, *, end_epoch: float) -> dict:
+    """C-26 WP0: aggregate this task's gateway rows, or ``unmeasured`` with a factual reason.
+
+    Attribution is token name + model name + the task's window. Never raises into verify and never
+    estimates: a missing token, model or window is an explicit ``unmeasured``."""
+    from . import usage as U
+
+    token = str(t.get("usage_token") or "")
+    if not token:
+        return {"source": "unmeasured", "reason": "no --usage-token recorded for this task"}
+    start, end = U.task_window(t, end_epoch=end_epoch)
+    if start is None:
+        return {"source": "unmeasured", "reason": "task start time is unknown"}
+    models = _gateway_models(cfg, t)
+    if not models:
+        return {"source": "unmeasured", "reason": "the gateway model id for this task is unknown"}
+    try:
+        parts = [U.task_usage(usage_cfg.get("gateway_db") or "", token_name=token,
+                              model_name=model, start_epoch=start, end_epoch=end)
+                 for model in models]
+    except Exception as e:  # accounting must never break verification; say why instead
+        return {"source": "unmeasured", "reason": f"gateway aggregation failed ({type(e).__name__})"}
+    for part in parts:
+        if part.get("source") != "gateway":
+            return part  # one unreadable ledger is unmeasured, never partially guessed
+    first = dict(parts[0])
+    for part in parts[1:]:
+        for key in ("requests", "prompt_tokens", "completion_tokens", "cache_read_tokens",
+                    "cache_unknown_requests"):
+            first[key] += part.get(key, 0)
+    if len(parts) > 1:  # a handoff: say which ids were summed, never present one as the whole story
+        first["models"] = [part["model"] for part in parts]
+    return first
+
+
 def verify_task(root: Path, tid: str) -> dict:
     """Independent verification: copy the worker's diff onto a fresh worktree at the base commit
     and re-run the checks there. The worker's own claim is never consulted."""
@@ -2180,6 +2254,13 @@ def verify_task(root: Path, tid: str) -> dict:
         if t.get("resets_at"):
             report["error"]["resets_at"] = t["resets_at"]
     report["handover"] = _handover(root, t, verdict, changes, checks)
+    # C-26 WP0: read the gateway ledger for this task, or say honestly that it cannot be measured.
+    # Disabled [usage] adds no key at all (report.json stays byte-identical to pre-WP0).
+    from .config import usage_settings
+
+    usage_cfg = usage_settings(cfg)
+    if usage_cfg["enabled"]:
+        report["usage"] = _task_usage(cfg, t, usage_cfg, end_epoch=time.time())
     report, _retrospective = _write_evidence(root, t, wt, changes, checks, verdict, flags, report, artifacts)
     atomic_write(tpath(root, tid) / "report.json", json.dumps(redact(report), ensure_ascii=False, indent=1).encode("utf-8"))
     return report
@@ -2344,6 +2425,17 @@ def compact_status(root: Path, t: dict) -> dict:
     return s
 
 
+def _usage_line(usage: dict) -> dict:
+    """C-26 WP0: the compact form of ``report["usage"]`` — numbers only if they were measured."""
+    if usage.get("source") != "gateway":
+        return {"source": "unmeasured", "reason": str(usage.get("reason") or "not measured")[:120]}
+    return {"source": "gateway", "requests": int(usage.get("requests") or 0),
+            "prompt": int(usage.get("prompt_tokens") or 0),
+            "completion": int(usage.get("completion_tokens") or 0),
+            "cache_read": int(usage.get("cache_read_tokens") or 0),
+            "cache_unknown": int(usage.get("cache_unknown_requests") or 0)}
+
+
 def compact_report(rep: dict) -> tuple:
     """≤300 tokens. C-06 trims what the host already knows: the check command and log id of a
     passing check (its index is its identity), the constant env, the task branch (always
@@ -2382,6 +2474,9 @@ def compact_report(rep: dict) -> tuple:
         head["script_grants"] = rep["script_grants"]
     if rep.get("script_calls"):
         tail["script_calls"] = rep["script_calls"][-3:]
+    # C-26 WP0: one line of measured usage (or ``unmeasured``); absent when [usage] is off.
+    if isinstance(rep.get("usage"), dict):
+        tail["usage"] = _usage_line(rep["usage"])
     # C-26 WP4: the seven-field structure goes in a stable place before the budget is measured.
     # Its size is subtracted from the room the legacy base gets; the seven keys are never evicted.
     structure = rep.get("handover")

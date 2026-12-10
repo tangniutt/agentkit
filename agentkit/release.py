@@ -33,7 +33,7 @@ _REQUIRED_MODULES = (
     "goals.py", "images.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "toolcat.py",
     "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py", "report.py", "resumepack.py",
-    "run.py", "router.py", "sandbox.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "verify.py", "worker.py",
+    "run.py", "router.py", "sandbox.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "usage.py", "verify.py", "worker.py",
 )
 _REQUIRED_FILTERS = (
     "cargo-test.json", "eslint.json", "generic.json", "git-diff.json", "git-log.json", "git-status.json",

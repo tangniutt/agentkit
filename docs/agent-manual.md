@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1733 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4969 tokens).
+JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4967 tokens).
 
 ## Quick start (supervisor)
 
@@ -59,7 +59,7 @@ Every command can also fail with `AK-USAGE`, `AK-CONFIG`, `AK-INTERNAL`. Full re
 
 ## Output compression
 
-C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: repeats -> same_as_turn, old turns -> one-line summaries.
+C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker: repeats -> same_as_turn, old turns -> one-line summaries.
 
 ## Side-effect legend
 
@@ -539,6 +539,7 @@ dispatch
 | `--budget-tokens` | int |  | stop after N tokens |
 | `--budget-usd` | float |  | stop after N USD |
 | `--budget-minutes` | float |  | stop after N minutes |
+| `--usage-token` | str |  | gateway token name (never a key) |
 | `--tier` | str |  | model tier |
 | `--model` | str |  | model id |
 | `--backend` | str | `builtin` | worker backend |
