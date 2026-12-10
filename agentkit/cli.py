@@ -209,8 +209,10 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--doc", action="append", default=[], help="project doc")
     tc.add_argument("--mcp", action="append", default=[], metavar="NAME",
                     help="grant [mcp_servers.NAME], repeatable")
+    tc.add_argument("--script", action="append", default=[], metavar="NAME",
+                    help="grant a verified stored script as a tool, repeatable")
     tc.add_argument("--memory", action="append", default=[], help="memory id")
-    tc.add_argument("--memory-category", action="append", default=[], help="memory category")
+    tc.add_argument("--memory-category", action="append", default=[], help="memory cat")
     tc.add_argument("--reviewer", help="reviewer != worker")
     tc.add_argument("--budget-tokens", type=int, help="stop after N tokens")
     tc.add_argument("--budget-usd", type=float, help="stop after N USD")
@@ -462,6 +464,9 @@ def build_parser() -> argparse.ArgumentParser:
     sre.add_argument("name")
 
     sub.add_parser("mcp", help="run the MCP stdio server (JSON-RPC on stdin/stdout)")
+    sm = sub.add_parser("script-mcp", help=argparse.SUPPRESS)
+    sm.add_argument("--task", required=True, help="task id whose script grants to serve")
+    sm.add_argument("--root", help="repository root (default: cwd)")
 
     tr = sub.add_parser("_task-run", help=argparse.SUPPRESS)
     tr.add_argument("id")
@@ -821,6 +826,10 @@ def main(argv=None) -> int:
         from .mcp_server import main as mcp_main
 
         return mcp_main(["--root", root] if root else [])
+    if rest[:1] == ["script-mcp"]:
+        from .script_shim import main as shim_main
+
+        return shim_main([*rest[1:], *(["--root", root] if root else [])])
     previous = None
     if os.name == "posix" and threading.current_thread() is threading.main_thread() and rest[:1] != ["_task-run"]:
         from .run import RunInterrupted

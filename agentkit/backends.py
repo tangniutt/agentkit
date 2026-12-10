@@ -149,6 +149,22 @@ def claude_code_config(cfg: dict) -> dict:
     return ((cfg or {}).get("workers") or {}).get("claude_code") or {}
 
 
+def mcp_allow_tools(cfg: dict, task: dict) -> list[str]:
+    """MCP tools to allow for a task: each granted server, widened to the script server.
+
+    A task whose only MCP grant is the script shim allows ``mcp__agentkit_scripts`` (the
+    server-level allowlist cannot name a single tool), so a backend's allow-list still
+    works; the shim itself serves only the granted ``script__<name>`` tools."""
+    from .script_shim import SCRIPT_SERVER
+    from .scripts import granted_scripts
+
+    names = {str(g.get("server")) for g in (task.get("mcp_grants") or [])
+             if isinstance(g, dict) and g.get("server")}
+    if granted_scripts(task):
+        names.add(SCRIPT_SERVER)
+    return [f"mcp__{name}" for name in sorted(names)]
+
+
 def claude_code_available(cfg: dict) -> bool:
     try:
         command = _command(claude_code_config(cfg), "claude_code", "claude")
@@ -245,6 +261,7 @@ def backend_capabilities(name: str, cfg: Optional[dict] = None, transport: Optio
 
 
 def cursor_settings(mcp_servers: Optional[dict] = None) -> dict:
+    from .script_shim import SCRIPT_SERVER
     deny = ["Shell(*)", "WebFetch(*)", "Mcp(*:*)",
             "Read(.env*)", "Read(**/.env*)", "Read(**/.ssh/**)", "Read(**/.aws/**)",
             "Read(**/.cursor/**)", "Read(**/.qoder/**)",
@@ -252,9 +269,12 @@ def cursor_settings(mcp_servers: Optional[dict] = None) -> dict:
             "Write(**/.cursor/**)", "Write(**/.qoder/**)"]
     settings = {"permissions": {"allow": [], "deny": deny}}
     if mcp_servers:
-        # Grant-scoped: allow only the named servers, never "Mcp(*:*)".
+        # Grant-scoped: allow only the named servers, never "Mcp(*:*)" — when a server was
+        # narrowed to specific tools (the script shim), the catch-all must stay denied.
+        if SCRIPT_SERVER not in mcp_servers:
+            deny = [rule for rule in deny if rule != "Mcp(*:*)"]
         settings["permissions"]["allow"] = [f"Mcp({name}:*)" for name in sorted(mcp_servers)]
-        settings["permissions"]["deny"] = [rule for rule in deny if rule != "Mcp(*:*)"]
+        settings["permissions"]["deny"] = deny
         settings["mcpServers"] = mcp_servers
     return settings
 
@@ -457,13 +477,42 @@ def _mcp_granted(task: dict, server: str) -> bool:
 
 
 def mcp_denied_servers(task: dict, enabled) -> list[str]:
-    """Enabled MCP servers not covered by a task grant. Empty means the policy holds."""
-    return sorted({str(x) for x in enabled if str(x)} - {
-        str(g.get("server")) for g in (task.get("mcp_grants") or [])
-        if isinstance(g, dict) and g.get("server") and g.get("tools")})
+    """Enabled MCP servers not covered by a task grant. Empty means the policy holds.
+    The script shim (C-26 WP2) counts as granted exactly for tasks that have script grants."""
+    from .scripts import granted_scripts
+
+    from .script_shim import SCRIPT_SERVER
+
+    covered = {str(g.get("server")) for g in (task.get("mcp_grants") or [])
+               if isinstance(g, dict) and g.get("server") and g.get("tools")}
+    if granted_scripts(task):
+        covered.add(SCRIPT_SERVER)
+    return sorted({str(x) for x in enabled if str(x)} - covered)
 
 
-def worker_mcp_config(cfg: dict, task: dict) -> dict:
+def script_mcp_server(cfg: dict, task: dict, root=None) -> dict:
+    """The task-granted scripts as one MCP stdio server (C-26 WP2).
+
+    Served by `agentkit script-mcp --root ROOT --task ID`; it exposes ONLY this task's
+    granted scripts as `script__<name>` tools and refuses everything else. Empty when
+    the task has no script grants, so a grant-less config stays byte-identical."""
+    from .script_shim import SCRIPT_SERVER
+    from .scripts import granted_scripts
+
+    if not granted_scripts(task):
+        return {}
+    import sys
+
+    import agentkit
+
+    pkg_root = Path(agentkit.__file__).resolve().parent.parent
+    argv = [sys.executable, "-m", "agentkit", "script-mcp", "--task", str(task.get("id") or "")]
+    if root is not None:
+        argv += ["--root", str(Path(root).resolve())]
+    return {SCRIPT_SERVER: {"command": argv[0], "args": argv[1:], "env": {"PYTHONPATH": str(pkg_root)}}}
+
+
+def worker_mcp_config(cfg: dict, task: dict, root=None) -> dict:
     """MCP server entries for the worker config: ONLY task-granted registry servers, never raw
     credentials. A task with no grants yields {} so its generated config stays byte-identical."""
     from .config import mcp_server_spec, mcp_servers
@@ -483,15 +532,23 @@ def worker_mcp_config(cfg: dict, task: dict) -> dict:
         if env:
             entry["env"] = env
         out[name] = entry
+    out.update(script_mcp_server(cfg, task, root))
     return out
 
 
 def _mcp_tool_allowed(task: dict, tool: str) -> bool:
     """True when an MCP-shaped tool name (mcp__server__tool) is covered by a grant."""
+    from .script_shim import SCRIPT_SERVER
+
     lowered = str(tool).lower()
     if not (lowered.startswith("mcp__") or lowered.startswith("mcp_")):
         return False
     parts = str(tool).split("__")
+    if len(parts) >= 3 and parts[1] == SCRIPT_SERVER:
+        # mcp__agentkit_scripts__script__NAME: granted exactly when that script is
+        from .scripts import grant_for
+
+        return bool(grant_for(task, parts[3] if len(parts) > 3 else ""))
     if len(parts) >= 2 and _mcp_granted(task, parts[1]):
         return True
     return bool(task.get("mcp_grants"))
@@ -515,11 +572,13 @@ class CodexBackend:
         return backend_capabilities(self.name)
 
     def __init__(self, cfg: dict, task: dict, worktree: Path, task_dir: Path, *,
-                 credential_env: str = "", credential_value: str = "",
+                 root: Optional[Path] = None, credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None):
         self.cfg = codex_config(cfg)
+        self.root = root or worktree
+        self.mcp_servers = worker_mcp_config(cfg, task, self.root)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.task = task
@@ -733,11 +792,13 @@ class OpenCodeBackend:
         return backend_capabilities(self.name)
 
     def __init__(self, cfg: dict, task: dict, worktree: Path, task_dir: Path, *,
-                 credential_env: str = "", credential_value: str = "",
+                 root: Optional[Path] = None, credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None):
         self.cfg = opencode_config(cfg)
+        self.root = root or worktree
+        self.mcp_servers = worker_mcp_config(cfg, task, self.root)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.task = task
@@ -1050,13 +1111,13 @@ class QoderBackend:
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None):
         self.cfg = qoder_config(cfg)
-        self.mcp_servers = worker_mcp_config(cfg, task)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.task = task
         self.worktree = worktree
         self.task_dir = task_dir
         self.root = root or worktree
+        self.mcp_servers = worker_mcp_config(cfg, task, self.root)
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events
@@ -1243,7 +1304,7 @@ class QoderBackend:
         denied = "Bash,WebFetch,WebSearch,Agent,mcp__*"
         if self.mcp_servers:
             # Granted servers only: allow their tools, keep denying everything else (incl. raw Bash).
-            tools += "," + ",".join(f"mcp__{name}" for name in sorted(self.mcp_servers))
+            tools += "," + ",".join(mcp_allow_tools(cfg=self.cfg, task=self.task))
             denied = "Bash,WebFetch,WebSearch,Agent"
         args = [*command, "--print", "--output-format", "stream-json", "--input-format", "text",
                 "--cwd", str(self.worktree), "--config-dir", str(config_dir),
@@ -1326,12 +1387,13 @@ class ClaudeCodeBackend:
         return backend_capabilities(self.name)
 
     def __init__(self, cfg: dict, task: dict, worktree: Path, task_dir: Path, *,
-                 credential_env: str = "", credential_value: str = "",
+                 root: Optional[Path] = None, credential_env: str = "", credential_value: str = "",
                  on_progress: Callable[[dict], None] = lambda d: None,
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None):
         self.cfg = claude_code_config(cfg)
-        self.mcp_servers = worker_mcp_config(cfg, task)
+        self.root = root or worktree
+        self.mcp_servers = worker_mcp_config(cfg, task, self.root)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.task = task
@@ -1503,7 +1565,7 @@ class ClaudeCodeBackend:
         if self.allowed_tools:
             allowed = self.allowed_tools
             if self.mcp_servers:
-                allowed += "," + ",".join(f"mcp__{name}" for name in sorted(self.mcp_servers))
+                allowed += "," + ",".join(mcp_allow_tools(cfg=self.cfg, task=self.task))
             args += ["--allowedTools", allowed]
         if model:
             args += ["--model", model]
@@ -1571,7 +1633,8 @@ class CursorBackend:
                  check_stop: Callable[[], Optional[str]] = lambda: None,
                  events=None):
         self.cfg = cursor_config(cfg)
-        self.mcp_servers = worker_mcp_config(cfg, task)
+        self.root = root or worktree
+        self.mcp_servers = worker_mcp_config(cfg, task, self.root)
         self.credential_env = credential_env
         self.credential_value = credential_value
         self.transport = str(self.cfg.get("transport") or "cli")
@@ -1580,7 +1643,6 @@ class CursorBackend:
         self.task = task
         self.worktree = worktree
         self.task_dir = task_dir
-        self.root = root or worktree
         self.on_progress = on_progress
         self.check_stop = check_stop
         self.events = events

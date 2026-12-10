@@ -86,6 +86,10 @@ ERRORS: dict = {
     "AK-SCRIPT-UNVERIFIED": ("script changed or failed verification since it was stored", "agentkit script verify NAME, then re-store"),
     "AK-SCRIPT-SUSPENDED": ("script is suspended after a production failure", "review it; agentkit script verify NAME / resume"),
     "AK-SCRIPT-FAILED": ("script exited non-zero in production; it was suspended", "agentkit script show NAME to review the failure"),
+    "AK-SCRIPT-NOT-GRANTED": ("script was not granted to this task",
+                              "grant it at dispatch: agentkit task create ... --script NAME"),
+    "AK-SCRIPT-GRANT-MISMATCH": ("script content changed since it was granted to the task",
+                                 "re-verify it (agentkit script verify NAME) and dispatch the task again"),
 }
 
 _RULES = [

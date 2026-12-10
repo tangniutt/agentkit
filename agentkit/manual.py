@@ -22,7 +22,7 @@ from typing import Optional
 
 from .core import AKError, CHARS_PER_TOKEN, Result, dumps
 
-HIDDEN = {"_task-run"}
+HIDDEN = {"_task-run", "script-mcp"}
 
 # side-effect tags (legend in the manual)
 FX = {
@@ -100,10 +100,11 @@ SPEC: dict = {
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
     "task create": {"do": "dispatch",
-                    "out": "id,status,deduped,reused?,budget,language,mcp_grants?,warnings?,lint?",
-                    "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT"],
+                    "out": "id,status,deduped,reused?,budget,language,mcp_grants?,script_grants?,warnings?,lint?",
+                    "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT",
+                            "AK-SCRIPT-NAME", "AK-SCRIPT-UNKNOWN", "AK-SCRIPT-UNVERIFIED"],
                     "fx": ["tokens", "net", "exec", "state"],
-                    "ex": "agentkit task create x --check true --mcp b"},
+                    "ex": "agentkit task create x --check true --script s"},
     "task status": {"do": "<100 tokens; bare=recent", "out": "id,status,budget,verdict?,tok,s,code?,at?,log?", "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"],
                     "ex": "agentkit task status t1"},
     "task wait": {"do": "wait; inline done report",
@@ -180,10 +181,10 @@ SPEC: dict = {
                 "ex": "agentkit release plan"},
     "manual": {"do": "this manual", "out": "overview | commands{path:detail}", "err": [], "fx": ["ro"], "ex": "agentkit manual task create"},
     "goal create": {"do": "bounded Goal over one task", "out": "id,task_id,status,iterations",
-                    "err": ["AK-USAGE", "AK-MODEL-NONE", "AK-TASK-STATE"], "fx": ["tokens", "net", "exec", "state"],
+                    "err": ["AK-USAGE", "AK-TASK-STATE"], "fx": ["tokens", "net", "exec", "state"],
                     "ex": "agentkit goal create x"},
     "goal run": {"do": "run, verify, retry", "out": "id,status,verdict?,iterations,receipt?",
-                 "err": ["AK-TASK-STATE"], "fx": ["tokens", "net", "exec", "state"],
+                 "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "net", "exec", "state"],
                  "ex": "agentkit goal run g1 --timeout 60"},
     "goal status": {"do": "Goal/task status", "out": "id,status,iteration",
                     "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit goal status g1"},
@@ -220,7 +221,7 @@ SPEC: dict = {
     "code memory recall": {"do": "recall XERJ memory", "out": "backend,namespace,hits",
                            "err": ["AK-INTERNAL"], "fx": ["ro", "net"],
                            "ex": "agentkit code memory recall project 'test command'"},
-    "mcp": {"do": "run MCP stdio JSON-RPC server", "out": "tools/resources", "err": [], "fx": ["state", "net"],
+    "mcp": {"do": "run MCP stdio server", "out": "tools/resources", "err": [], "fx": ["state", "net"],
             "ex": "agentkit mcp"},
 }
 
@@ -234,18 +235,18 @@ QUICK_START = [
 ]
 
 MODES = {
-    "direct": "you read/edit/run; every byte costs YOUR (expensive) tokens. For small/precise edits, hard reasoning, "
-              "or when workers keep failing.",
-    "delegate": "task create: a cheap worker spends its tokens in a worktree; you pay ~200-600. For clear goals with a "
-                "test check. Measured: worker 42k-70k vs supervisor 181-235 tokens/task.",
+    "direct": "you read/edit/run; every byte is your tokens. For small edits, hard reasoning, or failing workers.",
+    "delegate": "task create: a cheap worker spends its tokens in a worktree; you pay ~200-600, for a clear goal with a "
+                "test check (measured: worker 42k-70k vs supervisor 181-235 tokens/task).",
     "hybrid": "hard part direct, rest delegated; trust the verifier, not the claim.",
 }
 
 SAFETY = [
-    "keys: store only env var NAME (--key-env); values redacted/never printed; never pass keys as args",
+    "keys: store only env var NAME (--key-env); values redacted, never printed or passed as args",
     "feedback only drafts (posted:false); ask before filing; no secrets/private code",
-    "uninstall is a dry run unless --yes; show the plan to your human first; never touches source or git history",
+    "uninstall is a dry run unless --yes; show the plan first; never touches source or git history",
     "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push/commit, sudo, rm -rf, curl|sh, .env/~/.ssh",
+    "scripts: --script grant; ungranted, unverified or edited -> refused",
     "edit/create/delete/rename/patch are checkpointed (checkpoint rollback ID)",
     "money: task create --budget-tokens/--budget-usd/--budget-minutes; usd needs --price-in/--price-out; ':free' ids cost 0",
     "output fits --budget N tokens (default 2000); truncated:true -> run next",
@@ -258,9 +259,9 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
 
 COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/"
                "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker context: "
-               "repeats -> same_as_turn, old turns -> one-line summaries. Tune [compress] in .agentkit/config.toml.")
+               "repeats -> same_as_turn, old turns -> one-line summaries.")
 
-NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeatable"
+NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeat"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
 
 
@@ -385,17 +386,23 @@ def compact_detail(path: str, entry) -> dict:
     return d
 
 
+META_ARGS = ("--script",)  # high-arity commands drop it here; `--all` and `--format md` still list it
+
+
 def detail_json(path: str, entry) -> dict:
     """Per-command view: full arg objects (type, default, help) since the caller asked for just this command.
 
-    An option that declares `metavar` already names its value shape there, so its help line is dropped
-    to keep the per-command view within budget (`agentkit manual --format md` still prints every help)."""
+    An option that declares `metavar` already names its value shape there, so its help line is dropped.
+    High-arity commands drop a metavar'd grant flag to stay within the per-command budget; it remains
+    visible in the compact (`--all`) view and in `--format md` (which prints every help line)."""
     p, help_, aliases = entry
     d = detail(path, entry)
     rows = [x for x in p._actions if not isinstance(x, (argparse._HelpAction, argparse._SubParsersAction))]
     for a, row in zip(rows, d["args"]):
         if getattr(a, "metavar", None):
             row.pop("help", None)
+    if len(d["args"]) > 20:
+        d["args"] = [row for a, row in zip(rows, d["args"]) if not a.option_strings or a.option_strings[0] not in META_ARGS]
     d["fx"] = ",".join(d["fx"])
     for k in ("args", "err"):
         if not d[k]:
@@ -418,9 +425,9 @@ def short(text: str, n: int = 64) -> str:
 def overview(tree: Optional[dict] = None) -> dict:
     tree = tree or walk()
     return {
-        "about": "AgentKit: token-frugal coding tools + optional cheap worker with independent verification. "
-                 "Every command prints ONE JSON line {ok,data,error{what,why,next,code,run},truncated,next}.",
-        "globals": "--budget N (default 2000), --human, --root DIR; anywhere",
+        "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are verified. "
+                 "Every command prints one JSON line {ok,data,error,truncated,next}.",
+        "globals": "--budget N (default 2000), --human, --root DIR",
         "quick_start": QUICK_START,
         "modes": MODES,
         "safety": SAFETY,

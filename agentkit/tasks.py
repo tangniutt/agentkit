@@ -394,6 +394,9 @@ def schedule(root: Path) -> None:
                         backend_paths = cursor_state_paths(cfg, root) if cursor_config(cfg).get("config_dir") else []
                     for path in state_dirs + [git_dir / "worktrees"] + backend_paths:
                         path.mkdir(parents=True, exist_ok=True)
+                    extra_ro, extra_writable = _script_sandbox_flags(cfg, t, root / t["worktree"])
+                    for path in extra_ro:
+                        path.mkdir(parents=True, exist_ok=True)
                     sandbox_environment(env, d, t.get("backend", "builtin"), backend_paths, host_home, host_xdg)
                     net_dir = None
                     if domains is not None:
@@ -403,9 +406,9 @@ def schedule(root: Path) -> None:
                         ready_file = net_dir / "ready"
                         env["AGENTKIT_NET_PROXY_SOCKET"] = str(socket_path)
                     command = S.wrap(command, root / t["worktree"], d, root / ".agentkit" / "logs",
-                                     network=network, ro_paths=ro_paths, masked_paths=masked_paths,
+                                     network=network, ro_paths=ro_paths + extra_ro, masked_paths=masked_paths,
                                      writable_paths=[lock_path, git_dir / "worktrees", *state_dirs, *backend_paths,
-                                                     *([net_dir] if net_dir else [])])
+                                                     *extra_writable, *([net_dir] if net_dir else [])])
                     sandboxed = True
                     if domains is not None:
                         proxy_args = [sys.executable, "-I", "-B", "-u", "-m", "agentkit.netproxy", "host", "--socket", str(socket_path),
@@ -686,6 +689,24 @@ def task_type(goal: str) -> str:
         if any(w in g for w in words):
             return typ
     return "other"
+
+
+def _script_sandbox_flags(cfg: dict, task: dict, worktree: Path) -> tuple:
+    """Sandbox extras so the script shim can read this task's record from inside the worker.
+
+    A granted script that is ungranted, unverified or edited after the grant is refused at
+    call time; that needs .agentkit/scripts and .agentkit/tasks/<id>/task.json to be
+    visible, writable only for the script track record (C-26 WP2)."""
+    from .scripts import granted_scripts
+
+    if not granted_scripts(task):
+        return [], []
+    root = Path(worktree).parent.parent.parent  # <root>/.agentkit/worktrees/<id> -> <root>
+    if not re.match(r"^t[0-9a-f]{6,12}$", str(task.get("id") or "")):
+        return [], []  # not a dispatched task record: nothing to expose
+    scripts = root / ".agentkit" / "scripts"
+    record = root / ".agentkit" / "tasks" / str(task.get("id"))
+    return [scripts, record], [scripts]
 
 
 def _check_backend_config_dir(path: Path, root: Path, backend: str, allowed: bool) -> None:
@@ -1116,6 +1137,13 @@ def create(ctx: Ctx, a) -> dict:
     goal_summary_en = _goal_summary(a)
     root = ctx.root
     mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []))
+    for name in getattr(a, "script", None) or []:
+        from .scripts import check_name
+
+        check_name(name)
+    from .scripts import dispatch_script_grants
+
+    script_grants = dispatch_script_grants(cfg, root, list(getattr(a, "script", None) or []))
     if not ctx.is_git or not shutil.which("git"):
         raise AKError("not a git repository", "dispatch mode isolates each worker in a git worktree (M-14)",
                       "git init && git add -A && git commit -m init   (direct-mode tools work without git)")
@@ -1289,6 +1317,8 @@ def create(ctx: Ctx, a) -> dict:
             t["memory_pack"] = memory_pack
         if mcp_grants:
             t["mcp_grants"] = mcp_grants
+        if script_grants:
+            t["script_grants"] = script_grants
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -1317,7 +1347,9 @@ def create(ctx: Ctx, a) -> dict:
         out["backend"] = backend
     if mcp_grants:
         out["mcp_grants"] = [grant["server"] for grant in mcp_grants]
-    elif a.model is None and len(M.all_models(cfg)) > 1:
+    if script_grants:
+        out["script_grants"] = [grant["script"] for grant in script_grants]
+    if not mcp_grants and not script_grants and a.model is None and len(M.all_models(cfg)) > 1:
         out["model"] = spec.name
     if warnings:
         out["warnings"] = warnings
@@ -1518,7 +1550,7 @@ def run_task(root: Path, tid: str) -> None:
         cls = (CodexBackend if backend == "codex" else OpenCodeBackend if backend == "opencode"
                else QoderBackend if backend == "qoder" else
                ClaudeCodeBackend if backend == "claude_code" else CursorBackend)
-        backend_options = {"root": root} if backend in ("qoder", "cursor") else {}
+        backend_options = {"root": root}
         if credential_value:
             backend_options.update(credential_env=credential_env, credential_value=credential_value)
         worker = cls(cfg, t, wt, d, **backend_options, on_progress=progress, check_stop=lambda: state["stop"],
@@ -1959,6 +1991,14 @@ def verify_task(root: Path, tid: str) -> dict:
         report["memory_pin_suggested"] = t["memory_pin_suggested"]
     if t.get("mcp_grants"):
         report["mcp_grants"] = t["mcp_grants"]
+    if t.get("script_grants"):
+        report["script_grants"] = [g["script"] for g in t["script_grants"] if isinstance(g, dict)]
+        from .events import read_events
+
+        calls = [e for e in read_events(root, tid) if e.get("event") == "script_call"]
+        if calls:  # evidence the granted scripts ran, and how they exited
+            report["script_calls"] = [{k: e.get(k) for k in ("name", "ok", "exit", "error_code")
+                                       if e.get(k) is not None} for e in calls[-5:]]
     if t.get("mcp_applications"):
         report["mcp_applications"] = t["mcp_applications"]
     if t.get("question"):
@@ -2109,6 +2149,8 @@ def compact_status(root: Path, t: dict) -> dict:
         s["question"] = t["question"]["question"][:120]
     if t.get("mcp_grants"):
         s["mcp_grants"] = [str(g.get("server")) for g in t["mcp_grants"] if isinstance(g, dict)]
+    if t.get("script_grants"):
+        s["script_grants"] = [str(g.get("script")) for g in t["script_grants"] if isinstance(g, dict)]
     if t.get("mcp_applications"):
         s["mcp_applications"] = [{"server": a.get("server"), "outcome": a.get("outcome")}
                                  for a in t["mcp_applications"][-3:] if isinstance(a, dict)]
@@ -2159,6 +2201,10 @@ def compact_report(rep: dict) -> tuple:
         tail["question"] = rep["question"]
     if rep.get("mcp_applications"):
         tail["mcp_applications"] = rep["mcp_applications"][-3:]
+    if rep.get("script_grants"):
+        head["script_grants"] = rep["script_grants"]
+    if rep.get("script_calls"):
+        tail["script_calls"] = rep["script_calls"][-3:]
     room = REPORT_CHARS - 200 - len(dumps(head)) - len(dumps(tail))
     comp, trunc = V._compact(base, room)
     return {**head, **comp, **tail}, trunc
