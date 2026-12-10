@@ -48,12 +48,17 @@ OUTPUT_SCHEMA = {
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str] | None = None,
-          annotations: dict | None = None) -> dict:
+          annotations: dict | None = None, output_schema: dict | None = OUTPUT_SCHEMA) -> dict:
     schema = {"type": "object", "properties": properties, "additionalProperties": False}
     if required:
         schema["required"] = required
-    return {"name": name, "description": description, "inputSchema": schema,
-            "outputSchema": OUTPUT_SCHEMA, "annotations": annotations or {}}
+    # Key order matches the pre-0.3.0 _tool exactly (outputSchema before annotations):
+    # full mode must serialize byte-identically to the pre-change tree.
+    tool = {"name": name, "description": description, "inputSchema": schema}
+    if output_schema is not None:
+        tool["outputSchema"] = output_schema
+    tool["annotations"] = annotations or {}
+    return tool
 
 
 def _type_matches(value: Any, expected: str) -> bool:
@@ -292,6 +297,146 @@ TOOLS = [
     _tool("agentkit_code_index", "Index a folder with XERJ.",
           {"path": {"type": "string"}, "prefix": {"type": "string"}}, [], {"readOnlyHint": False}),
 ]
+
+# ---------------------------------------------------------------------------------------------
+# C-26 WP3: manager-side schema profiles (config `[mcp_server] profile = "full" | "core"`).
+#
+# "full" (default, and the pre-0.3.0 behavior) exposes TOOLS unchanged.
+# "core" keeps the resident set below at full input schema and turns every other tool into a
+# one-line directory entry; agentkit_tool_search finds a tool by keyword and agentkit_call reaches
+# it through exactly the direct-call validation and dispatch path.
+#
+# Resident selection. Local data is thin: the only call-frequency signal in this tree and its
+# sibling checkouts is `.agentkit/logs/events*.jsonl`, which records CLI commands (the MCP tools
+# map one-to-one onto them) but never MCP tools/call events. Across 10 event logs (340 records,
+# 2026-11-24 .. 2026-12-10) the ranked steps are: read 120 errors, manual 108 commands,
+# memory 53, run 30, edit 24, model 2. That is enough to confirm read/manual/memory/run/edit but
+# not to rank the task and code-intelligence families, so the rest is reasoned judgement: the
+# manager's daily loop is read -> edit -> run -> search/glob, plus dispatch (task_create) and
+# independent verification (task_status, task_report). verify, logs, doctor, wait, accept/reject,
+# the whole Goal and code-intelligence families stay in the directory and are one search away.
+CORE_RESIDENT = (
+    "agentkit_read",
+    "agentkit_edit",
+    "agentkit_run",
+    "agentkit_search",
+    "agentkit_glob",
+    "agentkit_manual",       # highest measured command count; how a manager learns the CLI contract
+    "agentkit_memory_search",  # third-highest measured command count
+    "agentkit_task_create",
+    "agentkit_task_status",
+    "agentkit_task_report",
+)
+# Fresh tools that exist only in the core profile; full mode is byte-identical to 0.2.15.
+CORE_ONLY = ("agentkit_tool_search", "agentkit_call")
+TOOL_SEARCH_MAX_K = 50
+TOOL_SEARCH_DEFAULT_K = 10
+_DIRECTORY_DESCRIPTION_CHARS = 64
+
+
+def _one_line(text: str, limit: int = _DIRECTORY_DESCRIPTION_CHARS) -> str:
+    """First sentence of a tool description, cut at `limit` characters."""
+    sentence = str(text).split(". ")[0].rstrip(".")
+    return sentence if len(sentence) <= limit else sentence[: limit - 1].rstrip() + "…"
+
+
+_TYPE_SHORT = {"string": "str", "integer": "int", "number": "num", "boolean": "bool",
+               "array": "arr", "object": "obj"}
+
+
+def _type_name(prop: dict) -> str:
+    expected = prop.get("type")
+    if isinstance(expected, list):
+        return "|".join(_TYPE_SHORT.get(str(item), str(item)) for item in expected)
+    return _TYPE_SHORT.get(str(expected), str(expected) if expected else "any")
+
+
+def _signature(tool: dict, limit: int = 120) -> str:
+    """Compact call signature: name(required:type, optional?). Not a schema."""
+    schema = tool["inputSchema"]
+    properties = schema.get("properties") or {}
+    required = list(schema.get("required") or [])
+    parts = []
+    for key in required + [k for k in properties if k not in required]:
+        prop = properties.get(key) or {}
+        parts.append(f"{key}:{_type_name(prop)}" if key in required else f"{key}?")
+    out = f"{tool['name']}({', '.join(parts)})"
+    return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
+
+
+def _resident_entry(tool: dict) -> dict:
+    """Resident core entry: full input schema, no outputSchema (see _tools_result)."""
+    return {"name": tool["name"], "description": tool["description"],
+            "inputSchema": tool["inputSchema"], "annotations": tool["annotations"]}
+
+
+def _directory_entry(tool: dict) -> dict:
+    """One-line directory entry: name, short description, legal empty schema, no validation detail."""
+    return {"name": tool["name"], "description": _one_line(tool["description"]),
+            "inputSchema": {"type": "object"}}
+
+
+def _tool_search_definition() -> dict:
+    return _tool("agentkit_tool_search",
+                 "Search all AgentKit tools by keyword; returns name, one-line description and compact "
+                 "signature. Call a hit with agentkit_call.",
+                 {"query": {"type": "string"},
+                  "k": {"type": "integer", "minimum": 1, "maximum": TOOL_SEARCH_MAX_K}},
+                 ["query"], {"readOnlyHint": True}, output_schema=None)
+
+
+def _agentkit_call_definition() -> dict:
+    return _tool("agentkit_call",
+                 "Call any AgentKit tool by name; argument validation, permission checks and results are "
+                 "identical to a direct call.",
+                 {"name": {"type": "string"}, "arguments": {"type": "object"}},
+                 ["name"], {}, output_schema=None)
+
+
+def _core_tool_entries() -> list:
+    resident = set(CORE_RESIDENT)
+    entries = [_resident_entry(tool) for tool in TOOLS if tool["name"] in resident]
+    entries += [_directory_entry(tool) for tool in TOOLS if tool["name"] not in resident]
+    entries += [_tool_search_definition(), _agentkit_call_definition()]
+    # Core entries omit outputSchema: it was byte-identical on all 39 pre-0.3.0 tools and MCP makes
+    # it optional. Results still carry the same ok/data/error/truncated/next structuredContent.
+    return entries
+
+
+def tools_for(profile: str) -> list:
+    """The tools/list payload for a profile. Unknown profiles were rejected before this point."""
+    return _core_tool_entries() if profile == "core" else TOOLS
+
+
+def _search_corpus(tool: dict) -> str:
+    # Split identifiers so "task diff" matches agentkit_task_diff; property names are searchable too.
+    name = tool["name"].replace("_", " ")
+    props = " ".join(str(key).replace("_", " ") for key in (tool["inputSchema"].get("properties") or {}))
+    return f"{name} {tool['description']} {props}"
+
+
+def _search_hit(tool: dict, score: float, resident: bool) -> dict:
+    return {"name": tool["name"], "description": _one_line(tool["description"], 120),
+            "signature": _signature(tool), "resident": resident, "score": round(score, 3)}
+
+
+def tool_search(query: str, k: int = TOOL_SEARCH_DEFAULT_K) -> dict:
+    """Keyword (BM25) search over all 39 tools; compact hits only, never full schemas."""
+    from .pack import bm25_scores
+
+    query = str(query or "").strip()
+    k = max(1, min(int(k or TOOL_SEARCH_DEFAULT_K), TOOL_SEARCH_MAX_K))
+    if not query:
+        return {"query": query, "total": 0, "matches": [],
+                "hint": "pass a keyword such as 'task diff' or 'credential'"}
+    scores = bm25_scores(query, [_search_corpus(tool) for tool in TOOLS])
+    ranked = sorted(((score, index) for index, score in enumerate(scores) if score > 0),
+                    key=lambda item: (-item[0], TOOLS[item[1]]["name"]))
+    resident = set(CORE_RESIDENT)
+    matches = [_search_hit(TOOLS[index], score, TOOLS[index]["name"] in resident)
+               for score, index in ranked[:k]]
+    return {"query": query, "total": len(ranked), "matches": matches,
+            "hint": "call with agentkit_call(name=<match.name>, arguments={...})"}
 
 
 def _argv(name: str, a: dict) -> list:
@@ -642,7 +787,17 @@ def _next_tool(next_str: str | None, root: Path | None = None) -> dict | None:
 
 def _call_tool(root: Path, name: str, arguments: dict, on_run_start=None) -> dict:
     from .cli import run_cli
+    from .core import envelope
 
+    if arguments is None:
+        arguments = {}
+    if name == "agentkit_tool_search":
+        # tool_search does not go through CLI dispatch (same as agentkit_route below).
+        env = envelope(True, tool_search(arguments.get("query", ""),
+                                         arguments.get("k", TOOL_SEARCH_DEFAULT_K)),
+                       next="agentkit_call")
+        return {"resultType": "complete", "content": [{"type": "text", "text": dumps(env)}],
+                "structuredContent": env, "isError": False}
     if name not in {t["name"] for t in TOOLS}:
         raise KeyError(name)
     if name == "agentkit_route":
@@ -845,6 +1000,98 @@ def _watch(root: Path, state: dict, write) -> None:
         previous = current
 
 
+def _profile(root: Path) -> str:
+    """`[mcp_server] profile`; "full" when unset, refused (AK-CONFIG) when invalid.
+
+    `agentkit mcp` validates the config before serving, so this normally sees validated values;
+    the explicit check keeps that guarantee when the server runs directly (agentkit-mcp). An
+    unreadable config keeps pre-0.3.0 behavior (full): read-only calls still work and mutating
+    calls fail closed through the CLI, governed by the existing config fail-closed tests."""
+    from .config import MCP_PROFILES, load_config
+
+    cfg = load_config(root)
+    if cfg.get("_error"):
+        return "full"
+    table = cfg.get("mcp_server")
+    if table is not None and not isinstance(table, dict):
+        raise AKError(f"profile: [mcp_server] must be a table, got {table!r}",
+                      "invalid value(s) in .agentkit/config.toml", "agentkit doctor", code="AK-CONFIG")
+    value = table.get("profile", "full") if isinstance(table, dict) else "full"
+    if value not in MCP_PROFILES:
+        raise AKError(f"profile: [mcp_server] profile must be one of full|core, got {value!r}",
+                      "invalid value(s) in .agentkit/config.toml", "agentkit doctor", code="AK-CONFIG")
+    return value
+
+
+def _tool_entries(root: Path) -> list:
+    """Full = the 39 entries unchanged; core = resident + directory lines + search/call."""
+    return tools_for(_profile(root))
+
+
+def _profile_error(exc: AKError) -> dict:
+    return {"code": "AK-CONFIG", "what": exc.what, "why": exc.why, "next": exc.next}
+
+
+def _tools_result(entries: list) -> dict:
+    # Core entries carry no per-tool outputSchema: it was byte-identical on all 39 full-mode tools
+    # (~104 tokens each) and MCP makes outputSchema optional. Results still carry structuredContent
+    # with the same ok/data/error/truncated/next envelope.
+    return {"resultType": "complete", "tools": entries}
+
+
+def _core_only_tool(name: str) -> dict | None:
+    """The two core-profile entry points. Only add them to the dispatch map in core mode."""
+    if name == "agentkit_tool_search":
+        return _tool_search_definition()
+    if name == "agentkit_call":
+        return _agentkit_call_definition()
+    return None
+
+
+def _callable_tools(profile: str) -> dict:
+    """Name -> definition map used by tools/call. Full mode is exactly the pre-0.3.0 TOOLS set."""
+    tools = {tool["name"]: tool for tool in TOOLS}
+    if profile == "core":
+        tools.update({name: _core_only_tool(name) for name in CORE_ONLY})
+    return tools
+
+
+def _dispatch(root: Path, name: str, arguments: dict, on_run_start=None, profile: str | None = None) -> dict:
+    """The ONE tools/call path: normalization + schema checks + dispatch. Direct calls,
+    agentkit_call, and agentkit_call's target all run through here, so validation, permissions and
+    errors cannot diverge. Returns {"result": mcp_result} or {"error": (code, message, data?)}."""
+    profile = _profile(root) if profile is None else profile
+    tool = _callable_tools(profile).get(name)
+    if tool is None:
+        return {"error": (-32602, f"Unknown tool: {name}")}
+    normalized, issues = _normalize_tool_arguments(name, arguments)
+    issues += _schema_issues(tool["inputSchema"], normalized)
+    if issues:
+        return {"error": (-32602, f"Invalid arguments for {name}", {"tool": name, "issues": issues})}
+    if name == "agentkit_call":
+        return _call_indirect(root, normalized, on_run_start=on_run_start, profile=profile)
+    try:
+        return {"result": _call_tool(root, name, normalized, on_run_start=on_run_start)}
+    except Exception as e:
+        return {"error": (-32603, f"Tool dispatch failed: {type(e).__name__}: {e}")}
+
+
+def _call_indirect(root: Path, arguments: dict, on_run_start=None, profile: str | None = None) -> dict:
+    """agentkit_call: unwrap name+arguments, then hand off to the same _dispatch as a direct call.
+    Failures surface as the same JSON-RPC error a direct call would produce."""
+    name = arguments.get("name")
+    if name in CORE_ONLY:
+        # The two entry points are not call targets: nesting agentkit_call would recurse without
+        # bound, and agentkit_tool_search is unnecessary one step deep.
+        return {"error": (-32602, f"Unknown tool: {name}")}
+    inner = arguments.get("arguments")
+    if inner is None:
+        inner = {}
+    if not isinstance(inner, dict):
+        return {"error": (-32602, f"Invalid arguments for {name}: expected an object")}
+    return _dispatch(root, name, inner, on_run_start=on_run_start, profile=profile)
+
+
 def handle(root: Path, msg: dict, state: dict | None = None, on_run_start=None) -> dict | None:
     state = state or _state()
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
@@ -892,27 +1139,32 @@ def handle(root: Path, msg: dict, state: dict | None = None, on_run_start=None) 
     if method == "ping":
         return _result(req_id, {}, version)
     if method == "tools/list":
-        return _result(req_id, {"resultType": "complete", "tools": TOOLS}, version)
+        try:
+            entries = _tool_entries(root)
+        except AKError as e:
+            return _error(req_id, -32602, e.what, _profile_error(e))
+        return _result(req_id, _tools_result(entries), version)
     if method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str):
             return _error(req_id, -32602, "Invalid params: tool name is required")
-        tool = next((item for item in TOOLS if item["name"] == name), None)
-        if tool is None:
+        try:
+            profile = _profile(root)
+        except AKError as e:
+            return _error(req_id, -32602, e.what, _profile_error(e))
+        if name not in _callable_tools(profile):
             return _error(req_id, -32602, f"Unknown tool: {name}")
         arguments = params.get("arguments", {})
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
             return _error(req_id, -32602, f"Invalid arguments for {name}: expected an object")
-        normalized, issues = _normalize_tool_arguments(name, arguments)
-        issues += _schema_issues(tool["inputSchema"], normalized)
-        if issues:
-            return _error(req_id, -32602, f"Invalid arguments for {name}", {"tool": name, "issues": issues})
-        try:
-            return _result(req_id, _call_tool(root, name, normalized, on_run_start=on_run_start), version)
-        except Exception as e:
-            return _error(req_id, -32603, f"Tool dispatch failed: {type(e).__name__}: {e}")
+        # One dispatch path: direct calls and agentkit_call both go through _dispatch.
+        outcome = _dispatch(root, name, arguments, on_run_start=on_run_start, profile=profile)
+        if "error" in outcome:
+            code, message, *rest = outcome["error"]
+            return _error(req_id, code, message, rest[0] if rest else None)
+        return _result(req_id, outcome["result"], version)
     if method == "resources/list":
         try:
             items = _resources(root)

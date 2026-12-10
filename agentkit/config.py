@@ -125,6 +125,9 @@ style_after_chars = 4000  # auto: transcript size (beyond system + task) that tr
 chat = "auto"          # auto = the user's language; or a tag like "en", "zh"
 brief = "en"           # language of the final instruction and worker notes
 records = "en"         # language of model-written records (memory, decisions, pages, plans, proposals)
+
+[mcp_server]           # C-26 WP3 (0.3.0): manager-side schema budget
+profile = "full"       # full | core; core keeps ~10 common tools resident and lists the rest in one line each
 """
 
 
@@ -134,6 +137,10 @@ MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MCP_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # C-23: "auto" (follow the user) or a short BCP-47-style tag ("en", "zh", "pt-BR").
 _LANG_TAG_RE = re.compile(r"^(auto|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$")
+
+# C-26 WP3: manager-side MCP schema profiles. "full" exposes all 39 tools with full schemas (the
+# pre-0.3.0 behavior); "core" keeps a resident set and defers the rest to agentkit_tool_search.
+MCP_PROFILES = ("full", "core")
 
 
 def mcp_servers(cfg: dict) -> dict:
@@ -231,6 +238,8 @@ _RULES = {
     "language": {"chat": ("language_tag", '"auto" or a language tag such as "en", "zh"'),
                  "brief": ("language_tag", 'a language tag such as "en" or "zh"'),
                  "records": ("language_tag", 'a language tag such as "en" or "zh"')},
+    # C-26 WP3: manager-side MCP server schema profile. "full" is the pre-0.3.0 behavior.
+    "mcp_server": {"profile": ("mcp_profile", 'one of full|core')},
 }
 
 # C-23 defaults: no fixed conversation language, English final instructions and records.
@@ -263,6 +272,8 @@ def _valid(kind: str, value) -> bool:
         return isinstance(value, str) and value in ("auto", "terse", "normal")
     if kind == "language_tag":
         return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
+    if kind == "mcp_profile":
+        return isinstance(value, str) and value in MCP_PROFILES
     return False
 
 
