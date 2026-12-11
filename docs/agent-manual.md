@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1694 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4831 tokens).
+JSON form: `agentkit manual` (overview, ~1706 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4845 tokens).
 
 ## Quick start (supervisor)
 
@@ -1100,9 +1100,23 @@ group.json -> gated dispatch
 | `--allow-overlap` | bool |  | keep concurrent write subtasks with overlapping paths parallel (default: serialized) |
 
 - **Output `data`:** `id,status,subtasks,serialized,warnings`
-- **Errors:** `AK-GROUP-SCHEMA` (group.json is missing, unreadable or has a malformed field), `AK-GROUP-SIZE` (a group declares more subtasks than budget.max_tasks allows (max 8)), `AK-GROUP-DUPLICATE` (two subtasks share an id), `AK-GROUP-PARENT` (a subtask depends on an id that is not in the group), `AK-GROUP-CYCLE` (the 'after' edges form a cycle (including a subtask depending on itself)), `AK-GROUP-FANIN` (a subtask declares more than one parent; 0.3.0 allows single-parent dependencies), `AK-GROUP-BUDGET` (group budget is invalid (max_parallel/token_budget) or smaller than the group), `AK-GROUP-PATHS` (a write subtask declares no paths, or paths overlap and were auto-serialized), `AK-GROUP-STATE` (group state.json is missing, partial or corrupt; scheduling cannot resume)
+- **Errors:** `AK-GROUP-SCHEMA` (group.json is missing, unreadable or has a malformed field), `AK-GROUP-SIZE` (a group declares more subtasks than budget.max_tasks allows (max 8)), `AK-GROUP-DUPLICATE` (two subtasks share an id), `AK-GROUP-PARENT` (a subtask depends on an id that is not in the group), `AK-GROUP-CYCLE` (the 'after' edges form a cycle (including a subtask depending on itself)), `AK-GROUP-FANIN` (a subtask declares more than one parent; 0.3.0 allows single-parent dependencies), `AK-GROUP-BUDGET` (group budget is invalid (max_parallel/token_budget) or smaller than the group), `AK-GROUP-PATHS` (a write subtask declares no paths, or paths overlap and were auto-serialized), `AK-GROUP-STATE` (group state.json is missing, partial or corrupt; scheduling cannot resume), `AK-GROUP-PRESET` (a preset subtask's parent, paths or posture does not fit its role), `AK-GROUP-REVIEW` (a review subtask is not attached to one write branch, or a branch has two reviews)
 - **Side effects:** tokens, net, exec, state
 - **Example:** `agentkit group create --file g.json`
+
+### `agentkit group check`
+
+dry-run: validate + fit
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `--file` | str |  | required; group definition JSON |
+| `--allow-overlap` | bool |  | report the schedule as authored (no paths-overlap serialisation) |
+
+- **Output `data`:** `valid,subtasks,serialized,fit,warnings`
+- **Errors:** `AK-GROUP-SCHEMA` (group.json is missing, unreadable or has a malformed field), `AK-GROUP-SIZE` (a group declares more subtasks than budget.max_tasks allows (max 8)), `AK-GROUP-DUPLICATE` (two subtasks share an id), `AK-GROUP-PARENT` (a subtask depends on an id that is not in the group), `AK-GROUP-CYCLE` (the 'after' edges form a cycle (including a subtask depending on itself)), `AK-GROUP-FANIN` (a subtask declares more than one parent; 0.3.0 allows single-parent dependencies), `AK-GROUP-BUDGET` (group budget is invalid (max_parallel/token_budget) or smaller than the group), `AK-GROUP-PRESET` (a preset subtask's parent, paths or posture does not fit its role), `AK-GROUP-REVIEW` (a review subtask is not attached to one write branch, or a branch has two reviews)
+- **Side effects:** ro
+- **Example:** `agentkit group check --file g.json`
 
 ### `agentkit group list`
 

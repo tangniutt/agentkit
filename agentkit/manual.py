@@ -156,8 +156,13 @@ SPEC: dict = {
     "group create": {"do": "group.json -> gated dispatch", "out": "id,status,subtasks,serialized,warnings",
                     "err": ["AK-GROUP-SCHEMA", "AK-GROUP-SIZE", "AK-GROUP-DUPLICATE", "AK-GROUP-PARENT",
                             "AK-GROUP-CYCLE", "AK-GROUP-FANIN", "AK-GROUP-BUDGET", "AK-GROUP-PATHS",
-                            "AK-GROUP-STATE"],
+                            "AK-GROUP-STATE", "AK-GROUP-PRESET", "AK-GROUP-REVIEW"],
                     "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit group create --file g.json"},
+    "group check": {"do": "dry-run: validate + fit", "out": "valid,subtasks,serialized,fit,warnings",
+                    "err": ["AK-GROUP-SCHEMA", "AK-GROUP-SIZE", "AK-GROUP-DUPLICATE", "AK-GROUP-PARENT",
+                            "AK-GROUP-CYCLE", "AK-GROUP-FANIN", "AK-GROUP-BUDGET", "AK-GROUP-PRESET",
+                            "AK-GROUP-REVIEW"],
+                    "fx": ["ro"], "ex": "agentkit group check --file g.json"},
     "group status": {"do": "summary from disk; <=1500 tok", "out": "id,status,counts,subtasks[{id,kind,status,...}]",
                      "err": ["AK-GROUP", "AK-GROUP-STATE"], "fx": ["ro"], "ex": "agentkit group status g1a2b3c"},
     "group wait": {"do": "block, drive scheduler", "out": "id,done,status,summary | timed_out,next",
@@ -394,7 +399,9 @@ def detail(path: str, entry) -> dict:
 def compact_detail(path: str, entry) -> dict:
     d = detail(path, entry)
     d["do"] = short(d["do"], 40)
-    d["out"] = short(d["out"], 38)
+    # Slice 4 added `group check` to the index; clipping output keys from 38 to 34 chars pays for
+    # it inside the hard 5000-token cap (the full key list stays in `agentkit manual <cmd>`).
+    d["out"] = short(d["out"], 34)
     args = [compact_arg(x) for x in d["args"]]
     # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
     # its 5000-token cap; the compact row names the count and the detail views list them all.

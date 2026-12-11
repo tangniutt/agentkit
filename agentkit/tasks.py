@@ -2042,6 +2042,10 @@ def _handover(root: Path, t: dict, verdict: str, changes: dict, checks: list) ->
                       next_step=parsed["next_step"] or _default_next(verdict, t),
                       raw=parsed.get("raw"), degraded=parsed.get("degraded"))
     out["verdict"] = verdict
+    # C-26 WP6 slice 4: an explore/review preset's structured deliverable travels INSIDE this
+    # report object (siblings of the seven fields), never as an eighth field: it is read by the
+    # group, not by the report's consumers.
+    out.update(R.parse_transport(claim))
     q = t.get("question")
     if isinstance(q, dict) and q.get("question"):
         out["open_questions"] = [f"worker asked: {q['question']}"] + out["open_questions"]

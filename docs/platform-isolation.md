@@ -42,6 +42,33 @@ Scheduling rules, and what they mean on a host like this one:
 - **Reconnect**: `group status` reads only files on disk and stays under 1500 tokens for eight
   subtasks; `group wait` drives the scheduler and can be killed and rerun at any point.
 
-Racing, readonly-helper presets, evidence packs, handover-into-resume and the duty officer's
-group watch are slices 3-5; a readonly subtask today is detected as a scope violation
-(`readonly_violation`) when it changes files, not blocked at the process level.
+## Readonly presets and evidence (C-26 WP6 slice 4)
+
+`kind` also accepts `explore` and `review`, both in the readonly allocation family (they draw
+the readonly memory/CPU numbers and never a write slot). A preset is data: a role goal template
+(when the subtask declares no goal of its own), a read/search posture, an output shape and the
+same scheduling/verification/acceptance machinery as write subtasks.
+
+- **Honest enforcement.** 0.3.0 does not pin a helper's worktree at the process level, so the
+  subtask record says `readonly.enforced: false` and names the installed sandbox mode. The real
+  backstop is the post-hoc diff refusal: a `readonly`, `explore` or `review` subtask that
+  changes files is recorded as `readonly_violation` and not accepted.
+- **Review** subtasks must follow exactly one write subtask (`AK-GROUP-REVIEW`) and at most one
+  review is allowed per branch. The review receives its parent's diff as pre-screen input and its
+  findings are advisory: they are recorded on the group record and never accept or reject anything.
+- **Evidence packs** (`agentkit.evidence`): `{source, findings[{file, line, claim}],
+  stamp{git_head_sha, paths_mtime_hash}, tokens}`. `is_stale(pack, root)` expires a pack when a
+  cited file changes; `needs_explore(subtask, evidence)` is the deterministic trigger (no
+  evidence and paths empty or more than `[groups] explore_path_limit` -> explore first; 1-3 pinned
+  files skip it; fresh evidence skips; stale evidence explores again).
+- **Routing**: a fresh pack from an ACCEPTED, declared `explore` parent rides the slice-3 seam
+  into the child's budgeted resume zone (cap `[groups] evidence_tokens`, truncation recorded in
+  the pack's dropped items, never a must-inject zone). Stale packs are refused and recorded.
+  Auto-insertion of explore subtasks at dispatch is slice 5.
+- `agentkit group check --file group.json` validates and reports a definition without creating
+  state or dispatching (<=1500 tokens): the normalised subtasks, auto-serialised edges with
+  reasons, the explore trigger's WOULD-BE insertions, joint envelope fit and the budget shape.
+  A readonly preset row also names its output shape: an `explore` writes an evidence pack, a
+  `review` an advisory pre-screen verdict (never an acceptance).
+
+Racing, supplier spreading, auto-inserted explores and the duty officer's group watch are slice 5.

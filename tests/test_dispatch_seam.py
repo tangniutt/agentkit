@@ -48,7 +48,7 @@ def test_the_two_shapes_carry_exactly_the_brief_fields():
     for key in ("task_id", "subtask_id", "attempt", "role", "declared_paths", "upstream",
                 "evidence_packs", "hard_token_cap", "pinned_channel", "supplier_alias"):
         assert key in c, key
-    assert c["evidence_packs"] == []                 # exists, empty until slices 4/5
+    assert c["evidence_packs"] == []                 # empty unless the caller routes fresh packs (slice 4)
     p = D.prepare_dispatch(c)
     for key in ("text", "reference", "input_tokens_estimate", "estimate_method", "selected_channel",
                 "dropped_items", "handovers"):

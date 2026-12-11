@@ -409,12 +409,16 @@ def build_parser() -> argparse.ArgumentParser:
     mn.add_argument("--all", action="store_true", help="every command in full (≈5k tokens; may need --budget)")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
 
-    gp = sub.add_parser("group", help="task groups: create|status|wait|list (dependency-gated parallel dispatch)")
+    gp = sub.add_parser("group", help="task groups: create|check|status|wait|list (dependency-gated parallel dispatch)")
     gps = gp.add_subparsers(dest="group_cmd", parser_class=_Parser)
     gpc = gps.add_parser("create", help="create a group from group.json and dispatch what is ready")
     gpc.add_argument("--file", required=True, metavar="FILE", help="group definition JSON")
     gpc.add_argument("--allow-overlap", action="store_true",
                      help="keep concurrent write subtasks with overlapping paths parallel (default: serialized)")
+    gpch = gps.add_parser("check", help="validate + dry-run a group.json; creates/dispatches nothing (<=1500 tokens)")
+    gpch.add_argument("--file", required=True, metavar="FILE", help="group definition JSON")
+    gpch.add_argument("--allow-overlap", action="store_true",
+                      help="report the schedule as authored (no paths-overlap serialisation)")
     gps.add_parser("list", help="groups under $AGENTKIT_HOME/groups")
     gpsr = gps.add_parser("status", help="reconnectable summary from disk (<=1500 tokens)")
     gpsr.add_argument("id")
@@ -737,7 +741,7 @@ def _config_command_is_read_only(args) -> bool:
     if args.cmd == "task":
         return (args.task_cmd or "status") in {"status", "report", "wait"}
     if args.cmd == "group":
-        return (args.group_cmd or "list") in {"status", "list"}
+        return (args.group_cmd or "list") in {"status", "list", "check"}
     if args.cmd == "plan":
         return args.plan_cmd == "export-group"
     return False

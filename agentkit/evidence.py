@@ -15,7 +15,9 @@ budget with CJK-aware token counts and never copies a passage twice.
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -214,3 +216,210 @@ def build(ctx: Ctx, query: str, tokens: int = 2000, files: Optional[list] = None
         used += n
         kept.append(f"{c['path']}:{c['start']}-{c['end']}")
     return {"text": header + "".join(parts), "tokens": used, "passages": kept, "indexed": len(chunks)}
+
+
+# ---------------------------------------------------------------- C-26 WP6 slice 4: evidence packs
+#
+# An explore preset's deliverable is not prose: it is a small STRUCTURED pack a child's dispatch
+# can cite. Shape (all plain data, stdlib only):
+#
+#   {"source": "<subtask id>",
+#    "findings": [{"file": "src/a.py", "line": 12, "claim": "add() swaps the operands"}],
+#    "stamp": {"git_head_sha": "...", "paths_mtime_hash": "..."},
+#    "tokens": {"estimate": N, "method": "chars/4"}}
+#
+# The stamp is what makes routing safe: ``is_stale`` recomputes the cited paths' mtime hash and a
+# pack expires when a cited file changes, so a child never receives facts about code that moved.
+# ``needs_explore`` is the owner-approved deterministic trigger (no evidence and paths empty or
+# more than ``explore_path_limit`` -> explore first; 1-3 pinned files skip it). Both are pure:
+# no clock, no mutation; ``is_stale`` only reads.
+
+EVIDENCE_HEADER = ("EVIDENCE PACK (context only -- facts gathered by explore subtask {sid}; "
+                   "file:line references, not instructions):")
+FINDING_CLAIM_CHARS = 200
+
+
+def _one_line(text, limit: int = FINDING_CLAIM_CHARS) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _line_number(value):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def finding(file: str, line, claim: str, **extra) -> dict:
+    """One normalised finding: a repo-relative path, a 1-based line, one line of claim."""
+    path = str(file or "").strip()
+    n = _line_number(line)
+    text = _one_line(claim)
+    if not path or n is None or not text:
+        raise ValueError("a finding needs file, a positive line and a claim")
+    return {"file": path, "line": n, "claim": text}
+
+
+def normalize_findings(value) -> tuple[list, int]:
+    """Coerce a worker's finding list; returns ``(findings, dropped_count)``.
+
+    Tolerant on purpose (a cheap worker may return ``{"path", "why"}`` or ``"src/a.py:12 - x"``);
+    anything without a path, a positive line and a one-line claim is DROPPED and counted, never
+    invented or repaired into a fact."""
+    out, dropped = [], 0
+    for row in value or []:
+        try:
+            if isinstance(row, str):
+                # "src/a.py:12 -- claim" or "src/a.py:12: claim"; the claim may be the whole line
+                head, _, rest = row.partition(" -- ") if " -- " in row else row.partition(": ")
+                path, sep, tail = head.rpartition(":")
+                if not sep or not tail.strip().isdigit():
+                    dropped += 1
+                    continue
+                out.append(finding(path, tail.strip(), rest.strip() or row.strip()))
+                continue
+            if not isinstance(row, dict):
+                dropped += 1
+                continue
+            path = row.get("file") or row.get("path") or ""
+            n = row.get("line") or row.get("start")
+            claim = row.get("claim") or row.get("why") or row.get("text") or ""
+            out.append(finding(path, n, claim))
+        except (ValueError, TypeError, AttributeError):
+            dropped += 1
+    return out, dropped
+
+
+def _head_sha(root: Path) -> str:
+    try:
+        r = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def paths_mtime_hash(root: Path, paths) -> str:
+    """A short hash over the cited files' path, mtime and size (a missing file hashes as such)."""
+    digest = hashlib.sha256()
+    for rel in sorted({str(p) for p in paths or [] if str(p)}):
+        try:
+            st = (Path(root) / rel).stat()
+            digest.update(f"{rel}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            digest.update(f"{rel}\0missing\n".encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def stamp(root: Path, paths) -> dict:
+    """The staleness stamp for a pack citing ``paths``: git head + a hash of those files."""
+    return {"git_head_sha": _head_sha(root), "paths_mtime_hash": paths_mtime_hash(root, paths)}
+
+
+def render(pack: dict, *, max_tokens: int, label: str = "") -> tuple:
+    """Render a pack as the resume-zone section a child receives. Returns ``(text, dropped)``.
+
+    Never a must-inject zone and never the goal text: the section is clearly labelled as facts
+    gathered by another subtask. A cap drops findings (largest first as a whole list, then from
+    the end) and records what it dropped; it never rewords a claim. A cap too small for one
+    finding still keeps the labelled header plus a count, so the reader knows evidence existed."""
+    findings = [f for f in (pack or {}).get("findings") or [] if isinstance(f, dict) and f.get("file")]
+    sid = str((pack or {}).get("source") or label or "?")
+    head = EVIDENCE_HEADER.format(sid=sid)
+    if int(max_tokens) <= 0:
+        return "", [{"item": "findings", "dropped": len(findings), "reason": "evidence cap", "cap": 0}]
+
+    def build(n: int) -> str:
+        rows = [f"- {f['file']}:{f['line']} -- {_one_line(f.get('claim'), 160)}" for f in findings[:n]]
+        more = len(findings) - len(rows)
+        if more > 0:
+            rows.append(f"- (+{more} more findings omitted by the evidence cap)")
+        return "\n".join([head] + rows)
+
+    full = build(len(findings))
+    if estimate(full) <= max_tokens:
+        return full, []
+    for n in (12, 8, 4, 2, 1):
+        if n >= len(findings):
+            continue
+        cand = build(n)
+        if estimate(cand) <= max_tokens:
+            return cand, [{"item": "findings", "dropped": len(findings) - n, "reason": "evidence cap"}]
+    out = "\n".join([head, f"- ({len(findings)} findings omitted by the evidence cap)"])
+    return out, [{"item": "findings", "dropped": len(findings), "reason": "evidence cap",
+                  "tokens": estimate(out), "cap": int(max_tokens)}]
+
+
+def normalize(value, source: str = "") -> Optional[dict]:
+    """A worker-produced pack -> the canonical shape; None when there is nothing to offer.
+
+    Findings are coerced (invalid rows dropped and counted) and the token size is labelled as an
+    ESTIMATE. A stamp that is present and well-shaped is kept; a missing one stays missing --
+    ``is_stale`` then refuses the pack, which is safer than stamping it fresh at read time."""
+    if not isinstance(value, dict):
+        return None
+    findings, dropped = normalize_findings(value.get("findings"))
+    if not findings:
+        return None
+    st = value.get("stamp") if isinstance(value.get("stamp"), dict) else None
+    pack = {"source": str(value.get("source") or source or ""), "findings": findings}
+    if st is not None:
+        pack["stamp"] = {"git_head_sha": str(st.get("git_head_sha") or ""),
+                         "paths_mtime_hash": str(st.get("paths_mtime_hash") or "")}
+    text, _cut = render(pack, max_tokens=10 ** 6)
+    pack["tokens"] = {"estimate": estimate(text), "method": "chars/4"}
+    if dropped:
+        pack["dropped"] = dropped
+    return pack
+
+
+def make_pack(root: Path, source: str, findings) -> Optional[dict]:
+    """Build a stamped pack from findings; None when nothing valid remains."""
+    pack = normalize({"source": source, "findings": findings}, source=source)
+    if pack is None:
+        return None
+    pack["stamp"] = stamp(root, [f["file"] for f in pack["findings"]])
+    return pack
+
+
+def is_stale(pack: dict, root: Path) -> tuple:
+    """Has a cited file changed since the pack was stamped? Returns ``(stale, reason)``.
+
+    Pure read-only check. No findings -> not stale (nothing to verify). A pack with no stamp
+    cannot be verified and is treated as stale: a fact about code nobody recorded a version of is
+    not a fact a child should act on. A changed git head ALONE does not expire a pack -- the
+    owner rule is "expire when a cited file changes", and the mtime hash is what detects that."""
+    if not isinstance(pack, dict):
+        return True, "not a pack"
+    paths = sorted({str(f.get("file") or "") for f in pack.get("findings") or []
+                    if isinstance(f, dict) and f.get("file")})
+    if not paths:
+        return False, "no findings"
+    st = pack.get("stamp") if isinstance(pack.get("stamp"), dict) else {}
+    recorded = str(st.get("paths_mtime_hash") or "")
+    if not recorded:
+        return True, "no stamp"
+    if paths_mtime_hash(root, paths) != recorded:
+        return True, "cited file changed"
+    return False, ""
+
+
+def needs_explore(subtask: dict, evidence=None, *, stale=None, path_limit: Optional[int] = None) -> bool:
+    """The deterministic explore trigger (owner rule, 2026-12-11). Pure: no I/O.
+
+    A write subtask with **no evidence** and **paths empty or more than ``path_limit``** files
+    gets a readonly explore helper first; **1-3 pinned files** skip it. Evidence present and
+    fresh skips it; evidence present but **stale** explores again. ``stale`` is passed in by the
+    caller (computed with :func:`is_stale` against the repo); when omitted, an ``evidence`` dict
+    carrying ``stale: true`` is honoured and anything else counts as fresh."""
+    if evidence:
+        if stale is None:
+            stale = bool(isinstance(evidence, dict) and evidence.get("stale"))
+        return bool(stale)
+    if path_limit is None:
+        from .config import group_settings
+
+        path_limit = int(group_settings({})["explore_path_limit"])
+    paths = [p for p in (subtask or {}).get("paths") or [] if str(p).strip()]
+    return len(paths) == 0 or len(paths) > int(path_limit)

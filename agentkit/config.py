@@ -248,7 +248,10 @@ _RULES = {
                "readonly_pids": ("positive_int", "a positive integer"),
                "max_parallel": ("positive_int", "an integer >= 1"),
                # C-26 WP6 slice 3: cap of the parent-handover section in a child's resume zone.
-               "handover_tokens": ("nonnegative_int", "an integer >= 0")},
+               "handover_tokens": ("nonnegative_int", "an integer >= 0"),
+               # C-26 WP6 slice 4: routed evidence-pack cap and the explore trigger's path limit.
+               "evidence_tokens": ("nonnegative_int", "an integer >= 0"),
+               "explore_path_limit": ("nonnegative_int", "an integer >= 0")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
                 for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
@@ -464,6 +467,10 @@ def usage_settings(cfg: dict) -> dict:
 # at the concurrency limit. Pure defaults; nothing is enforced until group core lands.
 GROUP_DEFAULTS = {
     "handover_tokens": 900,
+    # C-26 WP6 slice 4: cap of a routed evidence pack in a child's resume zone, and the
+    # owner-approved explore trigger ("no evidence, paths empty or more than this many").
+    "evidence_tokens": 600,
+    "explore_path_limit": 3,
     "reserve_mib": 1843,
     "write_worker_mib": 2048,
     "write_worker_cpus": 1.5,

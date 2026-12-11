@@ -59,7 +59,35 @@ from .core import AKError, Ctx, Result, atomic_write, file_lock
 from .redact import redact
 
 MAX_SUBTASKS = 8
-KINDS = ("write", "readonly")
+# Slice 4: four presets. A preset is DATA, not a new engine -- the role changes the allowed
+# posture, the output shape and the allocation family (write or readonly); dispatch, scheduling,
+# verification and acceptance machinery stay exactly the ones write subtasks already use.
+PRESETS = {
+    "write": {
+        "role": "write", "family": "write", "output": "diff + seven-field handover",
+        "posture": [], "goal_hint": "",
+    },
+    "readonly": {
+        "role": "readonly", "family": "readonly", "output": "report (no diff)",
+        "posture": ["read", "search", "ls", "glob", "repo_map"],
+        "goal_hint": "Investigate as asked and report facts with path:line. Change nothing.",
+    },
+    "explore": {
+        "role": "explore", "family": "readonly", "output": "evidence pack",
+        "posture": ["read", "search", "ls", "glob", "repo_map"],
+        "goal_hint": "Locate the code and record verifiable facts only -- each finding is a path:line "
+                     "plus one-line claim. Change nothing.",
+    },
+    "review": {
+        "role": "review", "family": "readonly", "output": "pre-screen verdict + findings (never acceptance)",
+        "posture": ["read", "search", "ls", "glob"],
+        "goal_hint": "Pre-screen the parent branch's diff against the acceptance checks and report findings "
+                     "as path:line. This is advisory: it never accepts or rejects; the independent verifier and "
+                     "the manager decide. Change nothing.",
+    },
+}
+KINDS = tuple(PRESETS)
+READONLY_KINDS = frozenset(k for k, p in PRESETS.items() if p["family"] == "readonly")
 _ID_RE = re.compile(r"^g[0-9a-f]{6,12}$")
 _SUB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TERMINAL_SUB = {"accepted", "failed", "blocked", "cancelled"}
@@ -222,7 +250,13 @@ def validate(spec: dict, settings: Optional[dict] = None) -> tuple[dict, list]:
             raise _fail("AK-GROUP-SCHEMA", f"subtask '{sid}': kind must be one of {', '.join(KINDS)}")
         goal = _sub_str(raw, "goal", "AK-GROUP-SCHEMA")
         brief_ref = _sub_str(raw, "brief_ref", "AK-GROUP-SCHEMA")
-        if bool(goal) == bool(brief_ref):
+        # A write subtask must say what to do. A readonly-family PRESET may omit both: its role
+        # template becomes the goal (slice 4), which is the point of a preset -- but supplying
+        # both is still contradictory and refused.
+        if bool(goal) and bool(brief_ref):
+            raise _fail("AK-GROUP-SCHEMA",
+                        f"subtask '{sid}' declares both 'goal' and 'brief_ref'; use exactly one")
+        if kind not in READONLY_KINDS and bool(goal) == bool(brief_ref):
             raise _fail("AK-GROUP-SCHEMA",
                         f"subtask '{sid}' needs exactly one of 'goal' or 'brief_ref'")
         after = _sub_list(raw, "after", "AK-GROUP-SCHEMA")
@@ -235,8 +269,15 @@ def validate(spec: dict, settings: Optional[dict] = None) -> tuple[dict, list]:
         if kind == "write" and not paths:
             warnings.append({"code": "AK-GROUP-PATHS", "subtask": sid,
                              "why": "a write subtask declares no paths: overlap detection cannot protect siblings"})
+        if kind in READONLY_KINDS and kind != "readonly" and not after:
+            warnings.append({"code": "AK-GROUP-PRESET", "subtask": sid,
+                             "why": f"a {kind} helper with no parent scans the whole repository; "
+                                    "declare 'after' to scope it (or leave it and expect a broad survey)"})
         subtasks[sid] = {
             "id": sid, "title": _sub_str(raw, "title", "AK-GROUP-SCHEMA") or sid, "kind": kind,
+            "role": PRESETS[kind]["role"], "family": PRESETS[kind]["family"],
+            "output": _sub_str(raw, "output", "AK-GROUP-SCHEMA") or PRESETS[kind]["output"],
+            "posture": _sub_list(raw, "posture", "AK-GROUP-SCHEMA") or list(PRESETS[kind]["posture"]),
             "after": after, "paths": paths, "checks": checks, "goal": goal, "brief_ref": brief_ref,
             "model": _sub_str(raw, "model", "AK-GROUP-SCHEMA"),
             "supplier_alias": _sub_str(raw, "supplier_alias", "AK-GROUP-SCHEMA"),
@@ -248,6 +289,19 @@ def validate(spec: dict, settings: Optional[dict] = None) -> tuple[dict, list]:
             if parent not in subtasks:
                 raise _fail("AK-GROUP-PARENT", f"subtask '{sid}' depends on unknown subtask '{parent}'",
                             "declare it in 'subtasks' or fix the id")
+        if sub["role"] == "review":
+            parent = sub["after"][0] if sub["after"] else None
+            if parent is None:
+                raise _fail("AK-GROUP-REVIEW", f"review subtask '{sid}' has no parent",
+                            "a review pre-screens one write subtask's branch: declare 'after'")
+            if subtasks[parent]["family"] != "write":
+                raise _fail("AK-GROUP-REVIEW",
+                            f"review subtask '{sid}' follows '{parent}' (kind {subtasks[parent]['role']}); "
+                            "a review's parent must be a write subtask",
+                            "point 'after' at the write subtask whose branch this review pre-screens")
+    for sid in _review_per_branch(subtasks):
+        raise _fail("AK-GROUP-REVIEW", f"subtask '{sid}' is a second review on the same branch",
+                    "at most one review per branch (same parent chain) in 0.3.0; merge the two reviews into one")
     order = _topo(subtasks)
     budget = _check_budget(spec.get("budget"), len(subtasks), settings)
     return {"title": title.strip(), "budget": budget,
@@ -256,6 +310,26 @@ def validate(spec: dict, settings: Optional[dict] = None) -> tuple[dict, list]:
 
 def _parents(subtasks: dict) -> dict:
     return {sid: list(sub["after"]) for sid, sub in subtasks.items()}
+
+
+def _review_per_branch(subtasks: dict) -> list:
+    """Sids of reviews beyond the first on the same branch. A branch is one write subtask's
+    worktree, so two reviews whose ``after`` names the same write subtask are two reviews of one
+    branch. Deterministic: definition (topological) order decides which one is the first."""
+    seen, dupes = set(), []
+    for sid, sub in subtasks.items():
+        if sub.get("role") != "review" or not sub.get("after"):
+            continue
+        key = sub["after"][0]
+        if key in seen:
+            dupes.append(sid)
+        seen.add(key)
+    return dupes
+
+
+def _family(sub: dict) -> str:
+    """The allocation family of a subtask: ``write`` or ``readonly`` (all helper presets)."""
+    return PRESETS.get(sub.get("kind") or "", PRESETS["write"])["family"]
 
 
 def _topo(subtasks: dict) -> list:
@@ -511,10 +585,12 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
 
     status = {sid: _status_of(records.get(sid), blocked=False) for sid in order}
     # A subtask that already ended without a task (a dispatch that failed, a readonly violation)
-    # must not be retried: its own stored terminal status outranks the absence of a task record.
+    # must not be retried: its own stored terminal status outranks what the task record alone
+    # implies. That includes "awaiting_accept" -- a refused readonly helper's record can still
+    # read pass-and-unaccepted, and without this it would be re-offered every round (slice 4).
     for sid in order:
         stored = subs[sid].get("status")
-        if stored in TERMINAL_SUB and status[sid] in ("pending", "dispatching"):
+        if stored in TERMINAL_SUB and status[sid] in ("pending", "dispatching", "awaiting_accept"):
             status[sid] = stored
     blocked = set()
     for sid in order:  # descendants of a failed / rejected / cancelled subtask are blocked
@@ -524,7 +600,7 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
         status[sid] = "blocked"
 
     running = [sid for sid in order if status[sid] == "running"]
-    running_w = sum(1 for sid in running if subs[sid]["kind"] == "write")
+    running_w = sum(1 for sid in running if _family(subs[sid]) == "write")
     running_r = len(running) - running_w
     free_total = max(0, cap - len(running))
     # FIFO dispatch against both caps: the group cap and the shared memory/CPU budget. Only the
@@ -550,7 +626,7 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
         if not all(status.get(a) == "accepted" for a in subs[sid]["after"]):
             pending.append(sid)
             continue
-        kind = subs[sid]["kind"]
+        kind = _family(subs[sid])
         if spent or free_total <= 0 or not _fits(shared, kind, s):
             continue
         _take(shared, kind, s)
@@ -572,9 +648,9 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
     # The reported slots describe the state AFTER this round's dispatches: ask the same joint
     # question once more with everything that is (or is about to be) running.
     running_after_w = sum(1 for sid in order if status[sid] in ("running", "dispatching")
-                          and subs[sid]["kind"] == "write")
+                          and _family(subs[sid]) == "write")
     running_after_r = sum(1 for sid in order if status[sid] in ("running", "dispatching")
-                          and subs[sid]["kind"] == "readonly")
+                          and _family(subs[sid]) == "readonly")
     slots = _free_slots(envelope, s, running_after_w, running_after_r, cap)
     detail = {}
     for sid in order:
@@ -632,31 +708,136 @@ def _parent_report(root: Path, records: dict, parent: Optional[str]) -> Optional
         return None
 
 
-def _parent_handover(root: Path, records: dict, parent: Optional[str], gdir: Path) -> Optional[dict]:
+def _parent_handover(root: Path, records: dict, parent: Optional[str], gdir: Path, *,
+                     with_diff: bool = False) -> Optional[dict]:
     """The parent's seven-field handover, read from disk (never re-derived here).
 
     The verifier writes it under ``report.json["handover"]`` (``tasks.verify_task``). The group's
     own ``gdir/handovers/<sid>.json`` copy is preferred when present: it is the exact report the
     group accepted, even if the task directory was cleaned afterwards. A parent whose report
-    lacks one (e.g. accepted from survey text only) contributes nothing rather than an invention."""
+    lacks one (e.g. accepted from survey text only) contributes nothing rather than an invention.
+
+    Slice 4: a ``review`` preset's parent is a write subtask, and the review branch has a diff the
+    pre-screen must see. With ``with_diff`` (review children only) that diff -- the parent's
+    ``diff/<sid>.diff`` copy, else the tree diff of the parent's worktree -- is appended as an
+    extra field; the renderer prints it verbatim and capped, never inventing one. A write child
+    gets the slice-3 handover unchanged."""
     from . import dispatch as D
 
     if not parent:
         return None
     h = D.read_handover(gdir / "handovers" / f"{parent}.json")
-    if h:
-        return h
-    rep = _parent_report(root, records, parent)
-    if not isinstance(rep, dict):
+    if not h:
+        rep = _parent_report(root, records, parent)
+        h = rep.get("handover") if isinstance(rep, dict) else None
+        h = h if isinstance(h, dict) and D.read_handover({"handover": h}) else None
+    if h is None:
         return None
-    h = rep.get("handover")
-    return h if isinstance(h, dict) and D.read_handover({"handover": h}) else None
+    if not with_diff:
+        return h
+    diff = _parent_diff(root, records, parent, gdir)
+    return {**h, "diff": diff} if diff else h
+
+
+DIFF_CHARS = 40000
+
+
+def _parent_diff(root: Path, records: dict, parent: str, gdir: Path) -> str:
+    """The parent write branch's diff for a review pre-screen, or "" when none is available.
+
+    The group copy (``diff/<sid>.diff``, written when that subtask was ACCEPTED) is preferred, so
+    the review still sees the exact diff after a task directory or worktree was cleaned;
+    otherwise the parent's worktree is diffed at its base. Nothing is invented: no copy and no
+    readable worktree yields "" and the review says so."""
+    from . import tasks
+
+    p = gdir / "diff" / f"{parent}.diff"
+    try:
+        return p.read_text(encoding="utf-8")[:DIFF_CHARS]
+    except (OSError, UnicodeDecodeError):
+        pass
+    tid = (records.get(parent) or {}).get("id")
+    if not tid:
+        return ""
+    try:
+        t = tasks.load(root, tid)
+    except AKError:
+        return ""
+    return _worktree_diff(root / str(t.get("worktree") or ""), str(t.get("base") or ""))
+
+
+def _worktree_diff(wt: Path, base: str) -> str:
+    import subprocess
+
+    if not base or not wt.is_dir():
+        return ""
+    try:
+        r = subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", base, "--"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (r.stdout or "")[:DIFF_CHARS] if r.returncode == 0 else ""
+
+
+def _store_diff(state: dict, sid: str, root: Path, gdir: Path) -> None:
+    """Keep an accepted write subtask's diff for a later review pre-screen (once, if non-empty)."""
+    from . import tasks
+
+    sub = state["subtasks"][sid]
+    if sub.get("kind") != "write" or sub.get("diff_file") or not sub.get("task_id"):
+        return
+    try:
+        t = tasks.load(root, sub["task_id"])
+    except AKError:
+        return
+    diff = _worktree_diff(root / str(t.get("worktree") or ""), str(t.get("base") or ""))
+    if not diff:
+        return
+    d = gdir / "diff"
+    d.mkdir(parents=True, exist_ok=True)
+    atomic_write(d / f"{sid}.diff", diff.encode("utf-8"))
+    sub["diff_file"] = f"diff/{sid}.diff"
 
 
 def _goal_for(sub: dict, root: Path) -> str:
-    """The subtask goal, and nothing else. The parent's report is CONTEXT (slice 3): it rides the
-    resume zone through :mod:`agentkit.dispatch`, so the goal stays the goal and is not extended."""
-    return sub.get("goal") or (f"Follow the brief in {sub['brief_ref']}." if sub.get("brief_ref") else "")
+    """The subtask goal: its own goal (or brief reference), then -- for a preset with neither --
+    the role template. The parent's report is CONTEXT (slice 3): it rides the resume zone through
+    :mod:`agentkit.dispatch`, so the goal stays the goal and is never extended by it."""
+    if sub.get("goal"):
+        return sub["goal"]
+    if sub.get("brief_ref"):
+        return f"Follow the brief in {sub['brief_ref']}."
+    return PRESETS.get(sub.get("kind") or "", PRESETS["write"])["goal_hint"]
+
+
+def _evidence_pack(sub: dict, sid: str, root: Path, gdir: Path) -> Optional[dict]:
+    """This subtask's own evidence pack, if it wrote one (explore preset output, slice 4).
+
+    The explore worker's deliverable is its report; the group copies it into
+    ``gdir/handovers/<sid>.json`` when the subtask ends. A report carrying ``evidence_pack`` is
+    normalised by :mod:`agentkit.evidence`; only a non-empty one is offered to a child, so an
+    explore that found nothing changes nothing downstream. The report path is checked first
+    because a task directory can be cleaned; the group's accepted copy is the fallback."""
+    from . import evidence as E
+    from . import tasks
+
+    raw = None
+    tid = sub.get("task_id")
+    if tid:
+        try:
+            raw = json.loads((tasks.tpath(root, tid) / "report.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+    if not isinstance(raw, dict):
+        try:
+            raw = json.loads((gdir / "handovers" / f"{sid}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if isinstance(raw, dict) and isinstance(raw.get("handover"), dict):
+        raw = raw["handover"]
+    cand = raw.get("evidence_pack") if isinstance(raw, dict) else None
+    pack = E.normalize(cand, source=sid) if isinstance(cand, dict) else None
+    return pack if pack and pack.get("findings") else None
 
 
 def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dict:
@@ -665,7 +846,14 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
     Slice 3: the parent's accepted handover (when there is one) is prepared by the dispatch seam
     and carried on the task record as ``dispatch_context`` -- the pack's budgeted resume zone,
     never the goal text and never a must-inject zone. The estimate is stored beside it (labelled
-    ``chars/4``) so WP0's later measurement can be reconciled, never backfilled."""
+    ``chars/4``) so WP0's later measurement can be reconciled, never backfilled.
+
+    Slice 4: evidence routing. A fresh pack from an EXPLORE preset's accepted task (the chain is
+    analyse -> explore -> child) is also handed to the seam, which renders it into the same
+    budgeted resume zone -- fresh only; a stale pack is refused and recorded. Declared explore
+    subtasks only: auto-insertion is slice 5. A readonly preset gets no allow list, and its
+    record states honestly that the posture is instruction-only in 0.3.0 (``enforced: false``)
+    while the real backstop is the post-hoc diff refusal at accept."""
     from . import dispatch as D
     from . import tasks
     from .cli import build_parser
@@ -676,16 +864,17 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
         raise AKError(f"not a git repository: {ctx.root}", "group state is under the manager home, but "
                       "subtasks are real tasks with worktrees in the repository",
                       "run agentkit group create from the repository root (--root DIR)", code="AK-TASK-NOGIT")
+    settings = group_settings(ctx.config)
     sub = state["subtasks"][sid]
     parent = sub["after"][0] if sub["after"] else None
-    handover = _parent_handover(ctx.root, records, parent, gdir)
+    handover = _parent_handover(ctx.root, records, parent, gdir, with_diff=sub.get("role") == "review")
     goal = _goal_for(sub, ctx.root)
     argv = ["task", "create", goal, "--fresh"]
     if sub.get("brief_ref"):
         argv += ["--doc", sub["brief_ref"]]
     for c in sub.get("checks") or []:
         argv += ["--check", c]
-    if sub.get("kind") == "write":
+    if _family(sub) == "write":
         for p in sub.get("paths") or []:
             argv += ["--allow", p]
     if sub.get("model"):
@@ -693,13 +882,15 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
     if sub.get("supplier_alias"):
         argv += ["--model", sub["supplier_alias"]]
     args = build_parser().parse_args(argv)
-    dctx = D.context(subtask_id=sid, attempt=int(sub.get("attempts") or 0) + 1, role=sub.get("kind") or "write",
+    packs, stale = _routed_evidence(state, sid, ctx.root, gdir, settings)
+    dctx = D.context(subtask_id=sid, attempt=int(sub.get("attempts") or 0) + 1, role=sub.get("role") or "write",
                      declared_paths=sub.get("paths") or [],
                      upstream_handovers=[(parent, handover)] if handover else [],
+                     evidence_packs=packs,
                      pinned_channel=sub.get("model") or "", supplier_alias=sub.get("supplier_alias") or "",
-                     hard_token_cap=int(group_settings(ctx.config)["handover_tokens"]),
+                     hard_token_cap=int(settings["handover_tokens"]),
                      required=("commands_run", "checks") if handover else ())
-    pack = D.prepare_dispatch(dctx)
+    pack = D.prepare_dispatch(dctx, evidence_cap=int(settings["evidence_tokens"]))
     applied = {}
     if pack["text"]:
         applied = {"dispatch_context": pack["text"],
@@ -707,12 +898,61 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
     out = tasks.create(ctx, args, **applied)
     sub["task_id"] = out["id"]
     sub["attempts"] = int(sub.get("attempts") or 0) + 1
-    if pack["handovers"] or pack["dropped_items"]:
+    if pack.get("evidence") or stale:
+        sub["evidence"] = {"routed": [e["source"] for e in pack.get("evidence") or []],
+                           "stale": [s["source"] for s in stale],
+                           "tokens": sum(int(e.get("tokens") or 0) for e in pack.get("evidence") or []),
+                           "cap": int(settings["evidence_tokens"])}
+    if pack["handovers"] or pack["dropped_items"] or pack.get("evidence"):
         sub["dispatch"] = {**D.estimate_record(pack, task_id=out["id"]), "dropped": pack["dropped_items"][:8]}
+    if _family(sub) == "readonly":
+        # HONEST record, same rule as the isolation tiers: 0.3.0 does not pin a helper's worktree,
+        # so the posture is instruction-only and ``enforced`` is False whatever the host tier is.
+        # The configured sandbox mode is named (no probe on this path; doctor probes), and the
+        # backstop that IS real is the post-hoc diff refusal at accept.
+        from . import sandbox
+        sub["readonly"] = {"enforced": False, "posture": list(sub.get("posture") or []),
+                           "sandbox_mode": sandbox.mode(ctx.config),
+                           "backstop": "a diff is refused at accept (readonly_violation)",
+                           "note": "posture is instruction-only in 0.3.0; not pinned at the process level"}
     _event(gdir, "dispatched", subtask=sid, task=out["id"], attempt=sub["attempts"],
            handover=parent if handover else None,
-           context_tokens=pack["input_tokens_estimate"] if pack["text"] else None)
+           context_tokens=pack["input_tokens_estimate"] if pack["text"] else None,
+           evidence=[e["source"] for e in pack.get("evidence") or []] or None)
     return out
+
+
+def _routed_evidence(state: dict, sid: str, root: Path, gdir: Path, settings: dict) -> tuple:
+    """Evidence packs a subtask may receive: fresh only, from its EXPLORE ancestor chain.
+
+    Declared routing only (slice 4). The pack's source must be an ACCEPTED explore subtask on this
+    subtask's single-parent chain (grandparent included), and the pack must still be fresh under
+    :func:`evidence.is_stale`; a stale pack is returned separately so the caller records why it was
+    not routed. Returns ``(packs_for_seam, stale_records)``."""
+    from . import evidence as E
+
+    chain, cur = [], state["subtasks"][sid].get("after") or []
+    subs = state["subtasks"]
+    while cur:
+        p = cur[0]
+        if p not in subs:
+            break
+        chain.append(p)
+        cur = subs[p].get("after") or []
+    packs, stale = [], []
+    for pid in chain:
+        p = subs[pid]
+        if p.get("role") != "explore" or p.get("status") != "accepted":
+            continue
+        pack = _evidence_pack(p, pid, root, gdir)
+        if not pack:
+            continue
+        is_stale, _why = E.is_stale(pack, root)
+        if is_stale:
+            stale.append({"source": pid, "reason": "stale"})
+            continue
+        packs.append(pack)
+    return packs, stale
 
 
 def _store_handover(state: dict, sid: str, root: Path, gdir: Path) -> Optional[dict]:
@@ -819,6 +1059,10 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                     continue
                 state["subtasks"][sid]["status"] = "accepted"
                 state["subtasks"][sid]["ended"] = _now()
+                if state["subtasks"][sid].get("kind") == "write":
+                    # a review may pre-screen this branch later, possibly after the worktree is
+                    # cleaned: keep the exact accepted diff on the group record.
+                    _store_diff(state, sid, ctx.root, gdir)
                 save_state(gdir, state)
                 applied.append({"action": "accepted", "subtask": sid, "task": action["task"]})
         # This round's outcomes are recorded from the round-start decision; the fresh decision
@@ -841,6 +1085,23 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                     sub["handover"] = {"file": f"handovers/{sub_id}.json", "status": h.get("status"),
                                        "next_step": str(h.get("next_step") or "")[:200],
                                        "changed_files": list(h.get("changed_files") or [])[:20]}
+                    if sub.get("role") == "review" and isinstance(h.get("findings"), list):
+                        # slice 4: a pre-screen verdict is ADVISORY only; it never accepts anything.
+                        # The findings list is kept on the group record so a manager can read it.
+                        sub["prescreen"] = {"verdict": str(h.get("verdict") or h.get("status") or "")[:40],
+                                            "findings": [str(x)[:200] for x in h["findings"][:20]],
+                                            "advisory": True}
+                    if sub.get("role") == "explore":
+                        pack = _evidence_pack(sub, sub_id, ctx.root, gdir)
+                        if pack:
+                            sub["evidence_pack"] = {"file": f"handovers/{sub_id}.json",
+                                                    "findings": len(pack["findings"]),
+                                                    "stamp": pack.get("stamp")}
+            if sub.get("status") == "accepted" and _family(sub) == "readonly" and sub.get("readonly"):
+                # slice 4: the post-hoc backstop the preset relies on. Record, once, whether the
+                # accepted readonly task actually kept its worktree clean.
+                if "violation" not in sub["readonly"]:
+                    sub["readonly"]["violation"] = enforce_readonly(ctx.root, sub["task_id"]) if sub.get("task_id") else None
         final = _settled(state, next_actions(state, task_records(state, ctx.root),
                                              envelope_for(ctx.config), settings))
         state["status"] = final["status"]
@@ -851,13 +1112,20 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                 "decision": final}
 
 
-def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[Path] = None) -> dict:
-    """Validate, auto-serialize overlapping paths, persist the definition and state, dispatch once."""
-    settings = group_settings(ctx.config)
+def _schedule(spec: dict, settings: dict, allow_overlap: bool) -> tuple:
+    """Validate + auto-serialize: exactly what ``create`` lands on disk. Returns
+    ``(definition, subtasks, edges, warnings)`` and raises the same named errors ``create`` would."""
     definition, warnings = validate(spec, settings)
     subtasks, edges = auto_serialize(definition["subtasks"], allow_overlap=allow_overlap)
     warnings = list(warnings) + [{"code": "AK-GROUP-PATHS", "subtask": e["before"], "paths": e["paths"],
                                   "why": f"paths overlap {e['after']}; serialized to run after it"} for e in edges]
+    return definition, subtasks, edges, warnings
+
+
+def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[Path] = None) -> dict:
+    """Validate, auto-serialize overlapping paths, persist the definition and state, dispatch once."""
+    settings = group_settings(ctx.config)
+    definition, subtasks, edges, warnings = _schedule(spec, settings, allow_overlap)
     gid = _new_gid(base)
     gdir = group_dir(gid, base)
     gdir.mkdir(parents=True, exist_ok=True)
@@ -876,6 +1144,103 @@ def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[
     return {"id": gid, "status": result["status"], "subtasks": len(state["subtasks"]),
             "auto_serialized": edges, "warnings": warnings, "actions": result["actions"],
             "next": f"agentkit group wait {gid} --timeout 600" if not result["terminal"] else None}
+
+
+CHECK_CHARS = 1500 * 4  # `group check` reports within the same <=1500 token budget as status
+
+
+def _simulate(subtasks: dict, envelope: dict, settings: dict) -> tuple:
+    """Dry-run the joint allocation over the CURRENT schedule: what dispatches now, what queues.
+
+    The same pure allocator ``next_actions`` uses (``_joint_budget``/``_fits``/``_take``), run in
+    topological order with no task records -- so it is a projection, not a prediction. Returns
+    ``(now, queued)``: subtask ids that would start in the first round, and the rest in order."""
+    room = _joint_budget(envelope, settings, 0, 0)
+    cap = max(1, int(envelope.get("limits", {}).get("max_parallel", settings["max_parallel"])))
+    now, queued = [], []
+    free = cap
+    for sid, sub in subtasks.items():
+        fam = _family(sub)
+        if free > 0 and _fits(room, fam, settings):
+            _take(room, fam, settings)
+            now.append(sid)
+            free -= 1
+        else:
+            queued.append(sid)
+    return now, queued
+
+
+def _check_explores(subtasks: dict, settings: dict, evidence: Optional[dict] = None) -> list:
+    """What the owner-approved trigger WOULD add at dispatch (reported, never inserted this slice).
+
+    Pure: for every write subtask, :func:`evidence.needs_explore` with no evidence present. The
+    explore subtask itself belongs to slice 5; here the report names the candidates and why, so a
+    reviewer can pre-add a declared explore by hand if they want it."""
+    from . import evidence as E
+
+    out = []
+    evidence = evidence or {}
+    for sid, sub in subtasks.items():
+        if _family(sub) != "write":
+            continue
+        ev = evidence.get(sid)
+        if E.needs_explore(sub, ev, path_limit=int(settings["explore_path_limit"])):
+            paths = [p for p in sub.get("paths") or [] if str(p).strip()]
+            if ev:
+                out.append({"subtask": sid, "why": "the evidence pack is stale"})
+                continue
+            why = "no paths declared" if not paths else f"{len(paths)} paths (limit {int(settings['explore_path_limit'])})"
+            out.append({"subtask": sid, "why": f"no evidence and {why}"})
+    return out
+
+
+def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
+    """Validate and REPORT a definition without creating state or dispatching anything.
+
+    Same validator, same auto-serialisation and the same named errors as ``create`` (the test
+    corpus proves parity), but no group directory, no task and no event is written: the output is
+    a projection on this host -- normalised subtasks, the schedule edits and why, envelope fit
+    under the joint allocator, the explore trigger's WOULD-BE insertions (slice 5 inserts them)
+    and the budget shape as configured. Read-only by construction (cache-only isolation probe)."""
+    from . import isolation
+
+    settings = group_settings(ctx.config)
+    definition, subtasks, edges, warnings = _schedule(spec, settings, allow_overlap)
+    envelope = isolation.envelope(isolation.host_mem_mib(), isolation.host_cpus(), ctx.config.get("groups"))
+    now, queued = _simulate(subtasks, envelope, settings)
+    rows = []
+    for sid, sub in subtasks.items():
+        row = {"id": sid, "kind": sub["kind"], "after": list(sub["after"])}
+        if sub.get("paths"):
+            row["paths"] = list(sub["paths"])[:8]
+        if _family(sub) == "readonly":
+            row["out"] = sub["output"][:40]     # what this helper must deliver (a write row is implicit)
+        rows.append(row)
+    budget = dict(definition["budget"])
+    budget["envelope"] = {"max_parallel": envelope.get("limits", {}).get("max_parallel"),
+                          "available_mib": envelope.get("available_mib"),
+                          "write": envelope.get("write"), "readonly": envelope.get("readonly")}
+    budget["weights"] = {k: settings[k] for k in ("write_worker_mib", "write_worker_cpus",
+                                                  "readonly_mib", "readonly_cpus", "reserve_mib")}
+    out = {"valid": True, "title": definition["title"], "subtasks": rows,
+           "serialized": [{"after": e["after"], "before": e["before"], "reason": e["reason"],
+                           "paths": e["paths"]} for e in edges],
+           "warnings": warnings,
+           "fit": {"now": now, "queued": queued,
+                   "why": ("readonly workers are allocated before write workers out of one joint budget; "
+                           "the rest wait for a free slot") if queued else "everything fits at once"},
+           "explore_would_insert": _check_explores(subtasks, settings),
+           "budget": budget}
+    if env_fit_missing(envelope):
+        out["warnings"] = list(out["warnings"]) + [{
+            "code": "AK-GROUP-ENVELOPE", "why": "this host reports no post-reserve capacity; "
+            "workers would not be capped"}]
+    return out
+
+
+def env_fit_missing(envelope: dict) -> bool:
+    """True when neither pool fits one worker: the envelope is a declared limit, not a guarantee."""
+    return not (int(envelope.get("write") or 0) + int(envelope.get("readonly") or 0))
 
 
 def status(gid: str, *, base: Optional[Path] = None, budget_tokens: int = 1500) -> dict:
@@ -907,6 +1272,14 @@ def _status_view(state: dict, gid: str) -> dict:
             row["verdict"] = sub["verdict"]
         if sub.get("status") in ("failed", "blocked") and sub.get("reason"):
             row["why"] = str(sub["reason"])[:120]
+        if sub.get("status") in ("failed", "blocked") and _family(sub) == "readonly":
+            # slice 4: a readonly preset that ended badly because it wrote says so in one word
+            why = str(sub.get("reason") or "")
+            if why.startswith("readonly_violation"):
+                row["rule"] = "readonly_violation"
+        if sub.get("prescreen"):
+            row["prescreen"] = {"verdict": sub["prescreen"].get("verdict"),
+                                "findings": len(sub["prescreen"].get("findings") or [])}
         h = sub.get("handover") or {}
         if h.get("changed_files"):
             row["files"] = list(h["changed_files"])[:6]
@@ -986,21 +1359,27 @@ def wait(ctx: Ctx, gid: str, timeout: float = 300, poll: float = 0.5, *, base: O
 
 
 def readonly_flag(sub: dict) -> bool:
-    """A readonly helper must not change files (scope check; presets arrive with slice 3)."""
-    return sub.get("kind") == "readonly"
+    """True for every readonly-family preset: ``readonly``, ``explore`` and ``review`` (slice 4)."""
+    return _family(sub) == "readonly"
 
 
 def enforce_readonly(root: Path, tid: str) -> Optional[str]:
     """For a readonly subtask: a worker that changed the worktree is a scope violation.
 
-    The readonly pin (no writable worktree) arrives with slice 3's presets. Until then the
-    group does not pretend: it runs the task in an ordinary worktree and refuses to accept a
-    diff -- the report says ``readonly_violation`` rather than silently keeping writes."""
+    Slice 4: the presets (``explore`` / ``review``, like ``readonly``) have a read/search posture,
+    but a *blocking* pin (a read-only mount or a container read-only bind) exists only on an
+    enforced isolation tier -- ``docker`` on a host that runs it, else none. On the policy tier the
+    group does not pretend: the task runs in an ordinary worktree and this post-hoc diff refusal
+    is the backstop, reported as ``readonly_violation`` rather than silently keeping writes. The
+    subtask record carries ``readonly.enforced`` so a reader knows which of the two applied."""
     from . import tasks
 
     t = tasks.load(root, tid)
-    wt = root / t.get("worktree", "")
-    if not wt.is_dir():
+    # Defensive on purpose: this is the accept-path backstop, and a task record missing its
+    # worktree/base must not raise out of a scheduler round (a diff that cannot be measured is
+    # not evidence of a write). Normal records always carry both.
+    wt = root / t.get("worktree", "") if t.get("worktree") else None
+    if wt is None or not t.get("base") or not wt.is_dir():
         return None
     from . import verify as V  # the same change set the independent verifier re-runs
 
@@ -1025,5 +1404,9 @@ def cmd_group(ctx: Ctx, a) -> Result:
     if sub == "wait":
         out = wait(ctx, a.id, timeout=float(getattr(a, "timeout", 300) or 300))
         return Result(out, budget_chars=STATUS_CHARS)
-    raise AKError(f"unknown group subcommand {sub}", "create|status|wait|list", "agentkit manual group",
+    if sub == "check":
+        spec = load_definition(a.file)
+        return Result(check(ctx, spec, allow_overlap=bool(getattr(a, "allow_overlap", False))),
+                      budget_chars=CHECK_CHARS)
+    raise AKError(f"unknown group subcommand {sub}", "create|status|wait|list|check", "agentkit manual group",
                   code="AK-USAGE")

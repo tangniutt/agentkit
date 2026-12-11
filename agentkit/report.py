@@ -58,6 +58,10 @@ from typing import Optional
 FIELDS = ("status", "changed_files", "commands_run", "checks", "dead_ends", "open_questions",
           "next_step")
 OPTIONAL = ("dead_ends", "open_questions", "next_step")
+# Slice 4 (C-26 WP6) transport keys: a preset's structured deliverable rides INSIDE the seven-field
+# report rather than as an eighth field of it. ``normalize`` drops unknown keys, so the group reads
+# them from the raw report; these helpers name the two shapes once.
+TRANSPORT = ("evidence_pack", "findings")
 # Producer-known statuses. An unknown-but-present string is kept, not coerced.
 STATUSES = ("done", "pass", "fail", "needs_review", "invalid", "stopped", "paused", "failed",
             "interrupted", "cancelled", "submitted", "unknown")
@@ -357,6 +361,32 @@ def fits(value: dict, room: int, size=len) -> dict:
         if size(cand) <= room:
             return cand
     return compact(value, items=0, item_chars=0, cmd_chars=0)
+
+
+def parse_transport(text: str) -> dict:
+    """Read the transport payloads a producer embedded in its free text (a fenced ```json block).
+
+    Same JSON reader ``parse`` uses; only :data:`TRANSPORT` keys are returned. A producer that
+    typed none yields ``{}`` -- nothing is inferred from prose."""
+    data = _from_json(str(text or ""))
+    return transport(data if isinstance(data, dict) else {})
+
+
+def transport(value: dict) -> dict:
+    """The preset deliverables a producer may attach beside the seven fields (never inside).
+
+    ``evidence_pack`` (an explore preset's structured facts) and ``findings`` (a review preset's
+    advisory list) are not fields of the completion report: they are payloads carried in the same
+    JSON object. This returns only the ones present and well-enough shaped to route; a malformed
+    payload is dropped rather than repaired (the caller records the loss)."""
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    if isinstance(value.get("evidence_pack"), dict):
+        out["evidence_pack"] = value["evidence_pack"]
+    if isinstance(value.get("findings"), list):
+        out["findings"] = [str(x)[:400] for x in value["findings"] if str(x).strip()]
+    return out
 
 
 def handover(value: dict) -> dict:

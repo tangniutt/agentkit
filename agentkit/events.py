@@ -118,6 +118,11 @@ ERRORS: dict = {
                        "declare paths per subtask so concurrent writes cannot collide"),
     "AK-GROUP-STATE": ("group state.json is missing, partial or corrupt; scheduling cannot resume",
                        "inspect the file path in why, restore it, or create the group again"),
+    # C-26 WP6 slice 4: readonly presets and evidence routing
+    "AK-GROUP-PRESET": ("a preset subtask's parent, paths or posture does not fit its role",
+                        "see agentkit manual group create; a review follows a write subtask"),
+    "AK-GROUP-REVIEW": ("a review subtask is not attached to one write branch, or a branch has two reviews",
+                        "point 'after' at exactly one write subtask; 0.3.0 allows one review per branch"),
 }
 
 _RULES = [
