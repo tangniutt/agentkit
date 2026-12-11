@@ -164,6 +164,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     dr = sub.add_parser("doctor", help="self check with fix hints")
     dr.add_argument("--online", action="store_true", help="also call each configured model once")
+    dr.add_argument("--no-probe", action="store_true",
+                    help="skip live isolation probes (reports not_probed; faster)")
     mo = sub.add_parser("model", help="worker models: add|list|test|remove (keys only by env var name)")
     mos = mo.add_subparsers(dest="model_cmd", parser_class=_Parser)
     moa = mos.add_parser("add")

@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4967 tokens).
+JSON form: `agentkit manual` (overview, ~1731 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4975 tokens).
 
 ## Quick start (supervisor)
 
@@ -436,16 +436,17 @@ propose memory+skill edits
 
 ### `agentkit doctor`
 
-self check with fix hints
+checks + isolation tier + envelope
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `--online` | bool |  | also call each configured model once |
+| `--no-probe` | bool |  | skip live isolation probes (reports not_probed; faster) |
 
 - **Output `data`:** `healthy,direct_ready,dispatch_ready,checks`
 - **Errors:** only the common ones
 - **Side effects:** ro, tokens if --online
-- **Example:** `agentkit doctor`
+- **Example:** `agentkit doctor --no-probe`
 
 ### `agentkit model add`
 

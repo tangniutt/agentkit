@@ -96,6 +96,16 @@ allow_unsandboxed = false  # test-only escape hatch; keep false in production
 mode = "auto"          # auto | required: fail closed without bubblewrap; policy: explicit no process jail; off: test-only
 network = true         # false = no network; ["api.openai.com"] = domain allowlist via isolated proxy
 
+[groups]               # C-26 WP6: resource envelope for parallel group workers (not enforced yet)
+reserve_mib = 1843     # memory kept for OS + local gateway + duty officer (~1.8 GiB)
+write_worker_mib = 2048
+write_worker_cpus = 1.5
+write_worker_pids = 256
+readonly_mib = 768
+readonly_cpus = 0.5
+readonly_pids = 128
+max_parallel = 2
+
 [codeintel]
 backend = "auto"        # auto | builtin | xerj
 xerj_path = ""          # optional absolute path; otherwise PATH
@@ -226,6 +236,16 @@ _RULES = {
     "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
+    # C-26 WP6: resource envelope for parallel group workers. Validation only; enforcement
+    # lands with group core, so a config without [groups] keeps behaving exactly as before.
+    "groups": {"reserve_mib": ("nonnegative_int", "an integer >= 0"),
+               "write_worker_mib": ("positive_int", "a positive integer"),
+               "write_worker_cpus": ("positive_number", "a positive number"),
+               "write_worker_pids": ("positive_int", "a positive integer"),
+               "readonly_mib": ("positive_int", "a positive integer"),
+               "readonly_cpus": ("positive_number", "a positive number"),
+               "readonly_pids": ("positive_int", "a positive integer"),
+               "max_parallel": ("positive_int", "an integer >= 1")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
                 for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
@@ -434,6 +454,36 @@ def usage_settings(cfg: dict) -> dict:
     enabled, path = raw.get("enabled"), raw.get("gateway_db")
     return {"enabled": enabled is True,
             "gateway_db": path if isinstance(path, str) else USAGE_DEFAULTS["gateway_db"]}
+
+
+# C-26 WP6: parallel-group resource envelope. Version 0.3.0 defaults: about 1.8 GiB
+# reserved for OS + local gateway + duty officer, then one write and one readonly worker
+# at the concurrency limit. Pure defaults; nothing is enforced until group core lands.
+GROUP_DEFAULTS = {
+    "reserve_mib": 1843,
+    "write_worker_mib": 2048,
+    "write_worker_cpus": 1.5,
+    "write_worker_pids": 256,
+    "readonly_mib": 768,
+    "readonly_cpus": 0.5,
+    "readonly_pids": 128,
+    "max_parallel": 2,
+}
+
+
+def group_settings(cfg: dict) -> dict:
+    """[groups] in effect: defaults, overridden by valid values. Invalid values keep the default
+    (validation still reports them through config_problems) so diagnostics never crash."""
+    raw = (cfg or {}).get("groups")
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(GROUP_DEFAULTS)
+    for key, default in GROUP_DEFAULTS.items():
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value > 0 or (key == "reserve_mib" and value == 0):
+            out[key] = value
+    return out
 
 
 def repo_config_path(root: Path) -> Path:

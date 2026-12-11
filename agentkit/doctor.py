@@ -22,6 +22,19 @@ def _check(name, ok, value, fix=None):
     return d
 
 
+def _isolation_value(report: dict) -> str:
+    tiers = ",".join(f"{t['tier']}={'ok' if t['available'] else t['status']}" for t in report["tiers"])
+    sel = report["selected"] or "none"
+    return f"mode={report['mode']}, selected={sel}, enforced={str(report['enforced']).lower()}; {tiers}"
+
+
+def _envelope_value(env: dict) -> str:
+    host = f"{env['host_mib']} MiB/{env['host_cpus']} cpus" if env["host_mib"] or env["host_cpus"] else "host unknown"
+    head = f"host {host}, reserve {env['reserve_mib']} MiB; write={env['write']}, readonly={env['readonly']}"
+    zero = [r for r, n in ((env["write_reason"], env["write"]), (env["readonly_reason"], env["readonly"])) if not n]
+    return head + (f"; {zero[0]}" if zero else "")
+
+
 def cmd_doctor(ctx: Ctx, a) -> Result:
     checks = []
     checks.append(_check("version", True, f"agentkit {__version__}, python {sys.version.split()[0]}"))
@@ -76,6 +89,24 @@ def cmd_doctor(ctx: Ctx, a) -> Result:
                          "install bubblewrap, use [sandbox] mode=policy for explicit no-jail execution, or mode=off for tests"))
     checks.append(_check("sandbox_network_policy", network_ok, network_label,
                          "use true, false, or an array of bare hostnames/IP addresses"))
+    # C-26 WP6: real isolation probes (never trust `which`) and the group resource envelope.
+    from . import isolation
+
+    probe = not getattr(a, "no_probe", False)
+    report = isolation.isolation_report(ctx.config, probe=probe)
+    for tier in report["tiers"]:
+        checks.append(_check(f"isolation:{tier['tier']}", tier["available"],
+                             isolation.tier_line(tier),
+                             "install bubblewrap or Docker; mode=policy is an explicit no-jail tier"))
+    checks.append(_check("isolation", report["error"] is None,
+                         _isolation_value(report), report["error"] or
+                         "install bubblewrap or Docker for an enforced tier; mode=policy is no-jail"))
+    host_mib = isolation.host_mem_mib()
+    host_cpus = isolation.host_cpus()
+    env = isolation.envelope(host_mib, host_cpus, ctx.config.get("groups"))
+    checks.append(_check("resources", env["write"] > 0 or env["readonly"] > 0, _envelope_value(env),
+                         "raise [groups] max_parallel or run on a larger host; workers still start, "
+                         "they are just not capped"))
     from . import codeintel
     from .backends import (claude_code_available, claude_code_config, codex_available, codex_config,
                            cursor_available, cursor_config, opencode_available, opencode_config, qoder_available,

@@ -30,7 +30,7 @@ _REQUIRED_MODULES = (
     "__init__.py", "__main__.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py",
     "config.py", "context.py", "core.py", "credentials.py", "curator.py", "diag.py", "doctor.py", "edit.py", "events.py", "evidence.py",
     "fsutil.py",
-    "goals.py", "images.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
+    "goals.py", "images.py", "isolation.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "toolcat.py",
     "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py", "report.py", "resumepack.py",
     "run.py", "router.py", "sandbox.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "usage.py", "verify.py", "worker.py",
