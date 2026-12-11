@@ -150,6 +150,9 @@ SPEC: dict = {
                   "fx": ["ro"], "ex": "agentkit plan show"},
     "plan run": {"do": "gated slices; retry 2x", "out": "plan,status,actions", "err": ["AK-PLAN"],
                  "fx": ["tokens", "exec", "state", "repo"], "ex": "agentkit plan run p1a2b3c --once"},
+    "plan export-group": {"do": "slices -> group.json", "out": "plan,file,subtasks,warnings",
+                          "err": ["AK-PLAN", "AK-USAGE"], "fx": ["ro"],
+                          "ex": "agentkit plan export-group p1a2b3c --out g.json"},
     "group create": {"do": "group.json -> gated dispatch", "out": "id,status,subtasks,serialized,warnings",
                     "err": ["AK-GROUP-SCHEMA", "AK-GROUP-SIZE", "AK-GROUP-DUPLICATE", "AK-GROUP-PARENT",
                             "AK-GROUP-CYCLE", "AK-GROUP-FANIN", "AK-GROUP-BUDGET", "AK-GROUP-PATHS",
@@ -396,13 +399,16 @@ def compact_detail(path: str, entry) -> dict:
     # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
     # its 5000-token cap; the compact row names the count and the detail views list them all.
     if len(args) > 20:
-        args = args[:8] + [f"+{len(args) - 8} flags -> agentkit manual {path}"]
+        args = args[:6] + [f"+{len(args) - 6} flags: agentkit manual {path}"]
     d["args"] = " ".join(args)  # one string: ~180 tokens cheaper than a list
     d["fx"] = ",".join(d["fx"])
     if not d["args"]:
         del d["args"]
     # listed once in common_err; the shared AK- prefix is implied (see notation)
-    d["err"] = ",".join(c[3:] if c.startswith("AK-") else c for c in d["err"] if c not in COMMON_ERR)
+    # Compact rows keep the FIRST error code only: the overview's job is which failure to look up
+    # first; `agentkit manual <cmd>` and --format md list every code. (Slice 3 needed this trim
+    # to keep --all under its hard 5000-token cap after adding one command.)
+    d["err"] = ",".join(c[3:] if c.startswith("AK-") else c for c in d["err"][:1] if c not in COMMON_ERR)
     # fx_legend spells every tag out; the compact row keeps only the most consequential one, so a
     # reviewer still sees "this spends money" / "this deletes" without 20 chars of tag soup.
     d["fx"] = next((t for t in ("destructive", "tokens", "repo", "exec", "net", "state", "ro") if t in d["fx"]), "")

@@ -100,9 +100,20 @@ def compute(t: dict, wt: Path, transcript: Optional[Path] = None, rounds: int = 
     return state
 
 
-def render(state: Optional[dict]) -> str:
-    if not state:
+def render(state: Optional[dict], handover: Optional[dict] = None, *, max_tokens: int = 0) -> str:
+    """Render the resume pack. ``state=None`` -> "" (unchanged); with no ``handover`` the output is
+    byte-for-byte what it was before C-26 WP6 slice 3.
+
+    ``handover`` (a seven-field completion report, e.g. the parent of a group subtask) is rendered
+    in full -- status, changed files, commands_run, checks, dead ends, open questions, next step --
+    which closes the WP4 gap on this path. ``max_tokens`` > 0 caps it (chars/4 estimate), and its
+    truncation is the caller's to record (the dispatch seam does)."""
+    if not state and not handover:
         return ""
+    if not state:
+        from .dispatch import render_handover
+
+        return render_handover(handover, max_tokens=max_tokens or 900)[0]
     lines = ["RESUME PACK (state when the last session ended):"]
     if state.get("status"):
         lines.append(f"- last outcome: {state['status']}")

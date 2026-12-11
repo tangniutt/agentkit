@@ -439,6 +439,9 @@ def build_parser() -> argparse.ArgumentParser:
     plsh = pls.add_parser("show", help="bare: list plans; ID: slices; --slice N: assembled prompt + tokens")
     plsh.add_argument("id", nargs="?")
     plsh.add_argument("--slice", type=int)
+    ple = pls.add_parser("export-group", help="write a group.json from a plan's slices (export only: creates/runs nothing)")
+    ple.add_argument("id")
+    ple.add_argument("--out", metavar="FILE", help="write the group definition here (default: print it)")
     plr = pls.add_parser("run", help="dispatch/accept/retry slices in order until done or halted")
     plr.add_argument("id")
     plr.add_argument("--once", action="store_true", help="advance by one transition and return")
@@ -735,6 +738,8 @@ def _config_command_is_read_only(args) -> bool:
         return (args.task_cmd or "status") in {"status", "report", "wait"}
     if args.cmd == "group":
         return (args.group_cmd or "list") in {"status", "list"}
+    if args.cmd == "plan":
+        return args.plan_cmd == "export-group"
     return False
 
 

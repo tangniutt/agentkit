@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1682 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4979 tokens).
+JSON form: `agentkit manual` (overview, ~1694 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4831 tokens).
 
 ## Quick start (supervisor)
 
@@ -1187,6 +1187,20 @@ list | slices | slice prompt
 - **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state)
 - **Side effects:** ro
 - **Example:** `agentkit plan show`
+
+### `agentkit plan export-group`
+
+slices -> group.json
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `id` | str |  |  |
+| `--out` | str |  | write the group definition here (default: print it) |
+
+- **Output `data`:** `plan,file,subtasks,warnings`
+- **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state), `AK-USAGE` (bad command line arguments)
+- **Side effects:** ro
+- **Example:** `agentkit plan export-group p1a2b3c --out g.json`
 
 ### `agentkit plan run`
 

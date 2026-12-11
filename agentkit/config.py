@@ -105,6 +105,7 @@ readonly_mib = 768
 readonly_cpus = 0.5
 readonly_pids = 128
 max_parallel = 2
+handover_tokens = 900  # cap of the parent report a group child gets in its resume zone (0 = header only)
 
 [codeintel]
 backend = "auto"        # auto | builtin | xerj
@@ -245,7 +246,9 @@ _RULES = {
                "readonly_mib": ("positive_int", "a positive integer"),
                "readonly_cpus": ("positive_number", "a positive number"),
                "readonly_pids": ("positive_int", "a positive integer"),
-               "max_parallel": ("positive_int", "an integer >= 1")},
+               "max_parallel": ("positive_int", "an integer >= 1"),
+               # C-26 WP6 slice 3: cap of the parent-handover section in a child's resume zone.
+               "handover_tokens": ("nonnegative_int", "an integer >= 0")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
                 for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
@@ -460,6 +463,7 @@ def usage_settings(cfg: dict) -> dict:
 # reserved for OS + local gateway + duty officer, then one write and one readonly worker
 # at the concurrency limit. Pure defaults; nothing is enforced until group core lands.
 GROUP_DEFAULTS = {
+    "handover_tokens": 900,
     "reserve_mib": 1843,
     "write_worker_mib": 2048,
     "write_worker_cpus": 1.5,
@@ -481,7 +485,7 @@ def group_settings(cfg: dict) -> dict:
         value = raw.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        if value > 0 or (key == "reserve_mib" and value == 0):
+        if value > 0 or (key in ("reserve_mib", "handover_tokens") and value == 0):
             out[key] = value
     return out
 

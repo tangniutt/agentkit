@@ -1195,8 +1195,18 @@ def dispatch_lint(cfg: dict, a, goal_text: str) -> list:
     return out
 
 
-def create(ctx: Ctx, a) -> dict:
+def create(ctx: Ctx, a, **extra) -> dict:
+    """Create one task. ``extra`` lets the dispatch seam hand context (slice 3) to the record
+    without a second task engine: ``dispatch_context`` text and/or its labelled estimate. Keys
+    are whitelisted here so a typo cannot silently land in task.json."""
     from . import images as I, models as M
+
+    allowed = {"dispatch_context", "dispatch_estimate"}
+    unknown = sorted(set(extra) - allowed)
+    if unknown:
+        raise AKError(f"unknown create field(s): {', '.join(unknown)}", f"allowed: {', '.join(sorted(allowed))}",
+                      "agentkit task create --help", code="AK-USAGE")
+    extra = {k: v for k, v in extra.items() if v not in (None, "")}
 
     cfg = ctx.config
     backend = getattr(a, "backend", "builtin") or "builtin"
@@ -1412,6 +1422,12 @@ def create(ctx: Ctx, a) -> dict:
         # C-26 WP0: only the gateway token NAME; the key never enters AgentKit.
         if str(getattr(a, "usage_token", "") or "").strip():
             t["usage_token"] = str(a.usage_token).strip()
+        # C-26 WP6 slice 3: the dispatch seam's prepared context rides the record (the pack reads
+        # it into the budgeted resume zone); the estimate is stored labelled, never as a measurement.
+        if extra.get("dispatch_context"):
+            t["dispatch_context"] = str(extra["dispatch_context"])[:20000]
+        if isinstance(extra.get("dispatch_estimate"), dict):
+            t["dispatch_estimate"] = dict(extra["dispatch_estimate"])
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -2261,6 +2277,12 @@ def verify_task(root: Path, tid: str) -> dict:
     usage_cfg = usage_settings(cfg)
     if usage_cfg["enabled"]:
         report["usage"] = _task_usage(cfg, t, usage_cfg, end_epoch=time.time())
+        # C-26 WP6 slice 3: reconcile the dispatch seam's labelled estimate against this reading,
+        # both sides labelled. ``unmeasured`` stays unmeasured (the estimate is not backfilled).
+        if isinstance(t.get("dispatch_estimate"), dict):
+            from . import dispatch as dispatch_seam
+
+            report["usage_estimate"] = dispatch_seam.reconcile(t["dispatch_estimate"], report["usage"])
     report, _retrospective = _write_evidence(root, t, wt, changes, checks, verdict, flags, report, artifacts)
     atomic_write(tpath(root, tid) / "report.json", json.dumps(redact(report), ensure_ascii=False, indent=1).encode("utf-8"))
     return report

@@ -144,6 +144,11 @@ def legacy(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path) -> t
             from .worker import resume_context
 
             resume_txt = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")})
+    # C-26 WP6 slice 3: a group child's parent handover also reaches the legacy (pack off) resume
+    # text; a task without a seam context is byte-identical to 0.2.9.
+    seam_text = str(t.get("dispatch_context") or "")
+    if seam_text:
+        resume_txt = (resume_txt + "\n\n" if resume_txt else "") + seam_text
     return brief_txt, resume_txt
 
 
@@ -667,33 +672,45 @@ def tool_directory(cfg: dict, task: dict, root) -> str:
 
 
 def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest: dict) -> tuple:
-    if not t.get("resumes"):
+    # C-26 WP6 slice 3: a dispatch context prepared by the seam (the parent's handover) is context
+    # for a FRESH group child too, so it is checked before the resume-only early return. With no
+    # seam context this function is byte-for-byte what it was before the slice.
+    seam_text = str(t.get("dispatch_context") or "")
+    if not t.get("resumes") and not seam_text:
         return None, ""
-    head = "Continue from the existing worktree and current diff. Do not repeat completed work.\n"
-    if backend in EXTERNAL:
-        diff = _external_diff(wt, t["base"])
-        from .compress import compress
+    head, body, diff, rp = "", "", "", ""
+    if t.get("resumes"):
+        head = "Continue from the existing worktree and current diff. Do not repeat completed work.\n"
+        if backend in EXTERNAL:
+            diff = _external_diff(wt, t["base"])
+            from .compress import compress
 
-        filtered, info = compress("git diff", diff)
-        body = filtered
-        manifest["resume"] = {"source": "git diff", "raw_tokens": estimate(diff), "filter": info.get("filter"),
-                              "filtered": bool(info.get("applied"))}
-    else:
-        from .worker import resume_context
+            filtered, info = compress("git diff", diff)
+            body = filtered
+            manifest["resume"] = {"source": "git diff", "raw_tokens": estimate(diff), "filter": info.get("filter"),
+                                  "filtered": bool(info.get("applied"))}
+        else:
+            from .worker import resume_context
 
-        diff = ""
-        body = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")},
-                              max_chars=max(6000, budget * 4))
-        head = ""
-        manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
-    from .resumepack import render
+            body = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")},
+                                  max_chars=max(6000, budget * 4))
+            head = ""
+            manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
+        from .resumepack import render
 
-    rp = render(t.get("resume_state"))
-    if rp:
-        manifest["resume"]["resume_pack"] = True
-    text = (rp + "\n\n" if rp else "") + head + body
+        rp = render(t.get("resume_state"))
+        if rp:
+            manifest["resume"]["resume_pack"] = True
+    if seam_text:
+        # the seam's own text is budgeted here like everything else; never a must-inject zone.
+        # A resumed task already has a richer manifest["resume"]; a fresh child gets a minimal one.
+        if not isinstance(manifest.get("resume"), dict):
+            manifest["resume"] = {"source": "dispatch_context"}
+        manifest["resume"]["dispatch_context"] = estimate(seam_text)
+    text = (rp + "\n\n" if rp else "") + (seam_text + "\n\n" if seam_text else "") + head + body
     if estimate(text) > budget:
-        note = f"\n(truncated by the resume budget; full diff: git diff {t['base']})"
+        note = "\n(truncated by the resume budget" + (f"; full diff: git diff {t['base']}" if t.get("resumes")
+                                                      else "") + ")"
         cut = len(text)
         while cut > 0 and estimate(text[:cut]) + estimate(note) > budget:
             cut = int(cut * 0.9)

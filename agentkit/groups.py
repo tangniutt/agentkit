@@ -23,6 +23,11 @@ holds the three pieces the brief separates:
   existing ``tasks.create`` path, records task ids in state, accepts a verified pass and
   copies completion reports into ``handovers/``.
 
+Slice 3 (dispatch seam): a child dispatched after an ACCEPTED parent carries the parent's
+seven-field handover through :mod:`agentkit.dispatch` on the task record
+(``dispatch_context``), so it reaches the pack's budgeted resume zone -- not the goal text and
+never a must-inject zone.
+
 Gating rules (owner-approved fusion decisions, 2026-12-11):
 
 * a subtask dispatches only when its parent is ACCEPTED -- the independent verifier's
@@ -627,28 +632,41 @@ def _parent_report(root: Path, records: dict, parent: Optional[str]) -> Optional
         return None
 
 
-def _goal_for(sub: dict, parent_report: Optional[dict], root: Path) -> str:
-    """The subtask goal, plus a compact parent handover (slice 3 feeds resumes; here it is context)."""
-    goal = sub.get("goal") or (f"Follow the brief in {sub['brief_ref']}." if sub.get("brief_ref") else "")
-    if parent_report:
-        from . import report as R
+def _parent_handover(root: Path, records: dict, parent: Optional[str], gdir: Path) -> Optional[dict]:
+    """The parent's seven-field handover, read from disk (never re-derived here).
 
-        h = parent_report.get("handover") if isinstance(parent_report, dict) else None
-        if isinstance(h, dict):
-            card = R.handover(h)
-            lines = [f"PREVIOUS SUBTASK result: status={card['status']}"]
-            if card["files_changed"]:
-                lines.append("changed: " + ", ".join(card["files_changed"][:8]))
-            if card["next_step"]:
-                lines.append("next: " + card["next_step"])
-            if card["blockers"]:
-                lines.append("blockers: " + "; ".join(card["blockers"][:3]))
-            goal = f"{goal}\n\n" + "\n".join(lines)
-    return goal
+    The verifier writes it under ``report.json["handover"]`` (``tasks.verify_task``). The group's
+    own ``gdir/handovers/<sid>.json`` copy is preferred when present: it is the exact report the
+    group accepted, even if the task directory was cleaned afterwards. A parent whose report
+    lacks one (e.g. accepted from survey text only) contributes nothing rather than an invention."""
+    from . import dispatch as D
+
+    if not parent:
+        return None
+    h = D.read_handover(gdir / "handovers" / f"{parent}.json")
+    if h:
+        return h
+    rep = _parent_report(root, records, parent)
+    if not isinstance(rep, dict):
+        return None
+    h = rep.get("handover")
+    return h if isinstance(h, dict) and D.read_handover({"handover": h}) else None
+
+
+def _goal_for(sub: dict, root: Path) -> str:
+    """The subtask goal, and nothing else. The parent's report is CONTEXT (slice 3): it rides the
+    resume zone through :mod:`agentkit.dispatch`, so the goal stays the goal and is not extended."""
+    return sub.get("goal") or (f"Follow the brief in {sub['brief_ref']}." if sub.get("brief_ref") else "")
 
 
 def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dict:
-    """Create one task through the existing ``tasks.create`` path; the group only records its id."""
+    """Create one task through the existing ``tasks.create`` path; the group only records its id.
+
+    Slice 3: the parent's accepted handover (when there is one) is prepared by the dispatch seam
+    and carried on the task record as ``dispatch_context`` -- the pack's budgeted resume zone,
+    never the goal text and never a must-inject zone. The estimate is stored beside it (labelled
+    ``chars/4``) so WP0's later measurement can be reconciled, never backfilled."""
+    from . import dispatch as D
     from . import tasks
     from .cli import build_parser
 
@@ -660,7 +678,8 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
                       "run agentkit group create from the repository root (--root DIR)", code="AK-TASK-NOGIT")
     sub = state["subtasks"][sid]
     parent = sub["after"][0] if sub["after"] else None
-    goal = _goal_for(sub, _parent_report(ctx.root, records, parent), ctx.root)
+    handover = _parent_handover(ctx.root, records, parent, gdir)
+    goal = _goal_for(sub, ctx.root)
     argv = ["task", "create", goal, "--fresh"]
     if sub.get("brief_ref"):
         argv += ["--doc", sub["brief_ref"]]
@@ -674,10 +693,25 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
     if sub.get("supplier_alias"):
         argv += ["--model", sub["supplier_alias"]]
     args = build_parser().parse_args(argv)
-    out = tasks.create(ctx, args)
+    dctx = D.context(subtask_id=sid, attempt=int(sub.get("attempts") or 0) + 1, role=sub.get("kind") or "write",
+                     declared_paths=sub.get("paths") or [],
+                     upstream_handovers=[(parent, handover)] if handover else [],
+                     pinned_channel=sub.get("model") or "", supplier_alias=sub.get("supplier_alias") or "",
+                     hard_token_cap=int(group_settings(ctx.config)["handover_tokens"]),
+                     required=("commands_run", "checks") if handover else ())
+    pack = D.prepare_dispatch(dctx)
+    applied = {}
+    if pack["text"]:
+        applied = {"dispatch_context": pack["text"],
+                   "dispatch_estimate": D.estimate_record(pack)}
+    out = tasks.create(ctx, args, **applied)
     sub["task_id"] = out["id"]
     sub["attempts"] = int(sub.get("attempts") or 0) + 1
-    _event(gdir, "dispatched", subtask=sid, task=out["id"], attempt=sub["attempts"])
+    if pack["handovers"] or pack["dropped_items"]:
+        sub["dispatch"] = {**D.estimate_record(pack, task_id=out["id"]), "dropped": pack["dropped_items"][:8]}
+    _event(gdir, "dispatched", subtask=sid, task=out["id"], attempt=sub["attempts"],
+           handover=parent if handover else None,
+           context_tokens=pack["input_tokens_estimate"] if pack["text"] else None)
     return out
 
 
@@ -878,6 +912,10 @@ def _status_view(state: dict, gid: str) -> dict:
             row["files"] = list(h["changed_files"])[:6]
         if h.get("next_step"):
             row["next"] = str(h["next_step"])[:90]
+        d = sub.get("dispatch") or {}
+        if d.get("input_tokens"):
+            # labelled estimate (chars/4), never a measured token count; WP0 reads the ledger
+            row["ctx_tokens"] = {"estimate": d["input_tokens"], "method": d.get("method", "chars/4")}
         rows.append(row)
     out = {"id": gid, "title": state.get("title"), "status": state.get("status"),
            "budget": {"max_parallel": (state.get("budget") or {}).get("max_parallel"),
@@ -896,6 +934,8 @@ def _status_view(state: dict, gid: str) -> dict:
 def _shrink(data: dict) -> bool:
     """One shrink step on the largest variable part; False when nothing can shrink."""
     for row in data.get("subtasks") or []:
+        if row.pop("ctx_tokens", None) is not None:      # first thing to go: it is an estimate
+            return True
         for key, cap in (("files", 3), ("files", 1), ("why", 60), ("next", 45),
                          ("why", 0), ("next", 0), ("files", 0)):
             value = row.get(key)

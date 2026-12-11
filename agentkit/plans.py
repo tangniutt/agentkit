@@ -151,7 +151,7 @@ def slice_goal(plan: dict, sl: dict) -> str:
 
 
 def measure(ctx: Ctx, plan: dict, sl: dict) -> dict:
-    from . import pack
+    from . import dispatch as D, pack
 
     budget = int(((ctx.config or {}).get("plans") or {}).get("slice_prompt_tokens", DEFAULT_SLICE_TOKENS))
     goal = slice_goal(plan, sl)
@@ -159,9 +159,13 @@ def measure(ctx: Ctx, plan: dict, sl: dict) -> dict:
             "memory_pack": _slice_memory(ctx, sl)}
     d = ctx.state("plans", "measure")
     packed = pack.build(ctx.root, ctx.config or {}, task, "builtin", ctx.root, d)
-    tokens = estimate(goal) + estimate(packed.brief) + estimate("\n".join(sl["checks"] + sl["boundaries"]))
+    # Slice 3: the same seam the group dispatch calls prepares plan context too. With no upstream
+    # handover it is the pack text unchanged (and costs nothing extra to measure).
+    seam = _seam(ctx, plan, sl)
+    tokens = estimate(goal) + estimate(packed.brief) + estimate(seam["text"]) + \
+        estimate("\n".join(sl["checks"] + sl["boundaries"]))
     out = {"slice": sl["n"], "tokens": tokens, "budget": budget, "goal_tokens": estimate(goal),
-           "context_tokens": estimate(packed.brief)}
+           "context_tokens": estimate(packed.brief) + estimate(seam["text"])}
     if tokens > budget:
         out["lint"] = [f"AK-PLAN-BUDGET: slice {sl['n']} prompt is {tokens} tokens (budget {budget}); "
                        "split the slice or trim its evidence"]
@@ -174,6 +178,39 @@ def _slice_memory(ctx: Ctx, sl: dict) -> list:
 
     files = [e.split(":", 1)[0] for e in sl.get("evidence") or []] + list(sl.get("boundaries") or [])
     return [m["id"] for m in memory.select_for_task(ctx, sl["goal"], touched=files, limit=4)]
+
+
+def _previous_accepted(plan: dict, sl: dict) -> Optional[dict]:
+    """The accepted slice immediately before this one (by slice number), if any."""
+    prev = [s for s in plan.get("slices") or [] if int(s.get("n") or 0) < int(sl.get("n") or 0)
+            and s.get("status") == "accepted" and s.get("task_ids")]
+    return prev[-1] if prev else None
+
+
+def previous_handover(ctx: Ctx, plan: dict, sl: dict) -> Optional[dict]:
+    """The accepted slice before this one, as its seven-field completion report (slice 3).
+
+    A slice plan already carries a script-made relay card (files + check results). This adds the
+    full WP4 structure for the dispatch seam, read from the previous slice task's report.json --
+    never re-derived, and only when that slice was accepted."""
+    from . import dispatch as D, tasks
+
+    prev = _previous_accepted(plan, sl)
+    if not prev:
+        return None
+    return D.read_handover(tasks.tpath(ctx.root, prev["task_ids"][-1]) / "report.json")
+
+
+def _seam(ctx: Ctx, plan: dict, sl: dict) -> dict:
+    """The context the dispatch seam prepares for this slice (same entry the group dispatcher uses)."""
+    from . import dispatch as D
+
+    prev = _previous_accepted(plan, sl)
+    handover = previous_handover(ctx, plan, sl)
+    upstream = [(f"slice-{prev['n']}", handover)] if handover and prev else []
+    return D.prepare_dispatch(D.context(subtask_id=f"slice-{sl['n']}", role="write",
+                                        declared_paths=sl.get("boundaries") or [],
+                                        upstream_handovers=upstream))
 
 
 # ---------------------------------------------------------------- runner
@@ -197,7 +234,7 @@ def _relay_card(ctx: Ctx, t: dict, rep: dict) -> str:
 
 
 def _dispatch(ctx: Ctx, plan: dict, sl: dict, a) -> dict:
-    from . import tasks
+    from . import dispatch as D, tasks
     from .cli import build_parser
 
     m = measure(ctx, plan, sl)
@@ -221,7 +258,14 @@ def _dispatch(ctx: Ctx, plan: dict, sl: dict, a) -> dict:
         if v:
             argv += [f"--{flag.replace('_', '-')}", str(v)]
     args = build_parser().parse_args(argv)
-    out = tasks.create(ctx, args)
+    seam = _seam(ctx, plan, sl)
+    applied = {}
+    if seam["text"]:
+        applied = {"dispatch_context": seam["text"],
+                   "dispatch_estimate": D.estimate_record(seam)}
+    out = tasks.create(ctx, args, **applied)
+    if seam["handovers"]:
+        sl["handover_from"] = seam["handovers"][-1]["subtask"]
     sl["attempts"] += 1
     sl["task_ids"].append(out["id"])
     sl["status"] = "running"
@@ -328,6 +372,57 @@ def run(ctx: Ctx, pid: str, a=None, timeout: float = 3600, poll: float = 2.0) ->
             time.sleep(poll)
 
 
+# ---------------------------------------------------------------- export as a group (slice 3)
+
+
+def export_group(plan: dict) -> dict:
+    """Turn a slice plan into a group.json definition. Export only -- it creates and runs nothing.
+
+    Slices become subtasks in order as a serial single-parent chain (slice N after N-1, as the
+    plan runner dispatches them), ``kind`` ``write`` (survey slices included: their deliverable
+    is EVIDENCE.md and the plan's own runner stores it; a group has no survey consumer). Paths,
+    checks, evidence and binding clauses are carried from the slice where the slice declares
+    them. The returned dict is exactly what ``groups.validate`` accepts, plus a top-level
+    ``_warnings`` list that validate ignores (it only reads title/subtasks/budget)."""
+    slices = plan.get("slices") or []
+    if not slices:
+        raise AKError(f"plan {plan['id']} has no slices", "export needs at least one slice",
+                      f"agentkit plan add {plan['id']} --goal ... --check ...", code="AK-PLAN")
+    subtasks, warnings = [], []
+    prev = ""
+    for sl in slices:
+        sid = f"s{int(sl.get('n') or len(subtasks) + 1)}"
+        lines = [sl.get("goal") or f"slice {sid}"]
+        if plan.get("context"):
+            lines.append(f"JOB (context only): {plan['context']}")
+        evidence = list(sl.get("evidence") or [])
+        if sl.get("kind") != "survey" and plan.get("evidence_map"):
+            evidence += [e for e in plan["evidence_map"] if e not in evidence]
+        if evidence:
+            lines.append("EVIDENCE (start here):\n" + "\n".join(f"- {e}" for e in evidence))
+        if sl.get("clauses"):
+            lines.append("BINDING CLAUSES:\n" + "\n".join(f"- {c}" for c in sl["clauses"]))
+        if sl.get("kind") == "survey":
+            lines.append(f"DELIVERABLE: write {EVIDENCE_FILE} at the repo root, one line per relevant spot: "
+                         "path:line - why it matters. Change no other file.")
+        if sl.get("kind") == "integration":
+            lines.append("This is the integration slice: make the whole job's checks pass together.")
+        sub = {"id": sid, "goal": "\n\n".join(lines), "kind": "write",
+               "paths": list(sl.get("boundaries") or []), "checks": list(sl.get("checks") or [])}
+        if prev:
+            sub["after"] = [prev]
+        if sl.get("task_ids"):
+            warnings.append(f"slice {sl['n']} already ran a task; the export carries its slice shape, not its result")
+        if not sub["paths"]:
+            warnings.append(f"subtask {sid} declares no paths"
+                            + (" (survey slice)" if sl.get("kind") == "survey" else "")
+                            + ": group overlap detection cannot protect siblings")
+        subtasks.append(sub)
+        prev = sid
+    return {"title": f"{plan.get('title') or plan['id']} (from plan {plan['id']})", "subtasks": subtasks,
+            "_warnings": warnings}
+
+
 # ---------------------------------------------------------------- CLI
 
 
@@ -367,8 +462,20 @@ def cmd_plan(ctx: Ctx, a) -> Result:
                 continue
             rows.append(f"{pl['id']}: {pl['title'][:50]} [{pl['status']}] {len(pl['slices'])} slices")
         return Result({"total": len(rows), "plans": rows})
+    if sub == "export-group":
+        out = export_group(load(ctx, a.id))
+        warnings = out.pop("_warnings", [])
+        if getattr(a, "out", None):
+            target = ctx.resolve(a.out)
+            atomic_write(target, json.dumps(out, ensure_ascii=False, indent=1).encode("utf-8"))
+            return Result({"plan": a.id, "file": ctx.rel(target), "subtasks": len(out["subtasks"]),
+                           "warnings": warnings, "created": False,
+                           "next": f"agentkit group create --file {ctx.rel(target)}"})
+        return Result({"plan": a.id, "group": out, "subtasks": len(out["subtasks"]),
+                       "warnings": warnings, "created": False})
     if sub == "run":
         if getattr(a, "once", False):
             return Result(step(ctx, a.id, a))
         return Result(run(ctx, a.id, a, timeout=a.timeout))
-    raise AKError(f"unknown plan subcommand {sub}", "create|add|show|run", "agentkit plan show", code="AK-USAGE")
+    raise AKError(f"unknown plan subcommand {sub}", "create|add|show|export-group|run", "agentkit plan show",
+                  code="AK-USAGE")
