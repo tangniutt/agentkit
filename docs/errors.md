@@ -86,6 +86,8 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-GROUP-STATE` | group state.json is missing, partial or corrupt | inspect the path in `why`, restore it, or re-create the group |
 | `AK-GROUP-PRESET` | a preset subtask (explore/review) has no parent or an incompatible role | add `after`, or use `kind: "write"` |
 | `AK-GROUP-REVIEW` | a review subtask has no write parent, or a branch already has a review | point `after` at one write subtask; one review per branch |
+| `AK-GROUP-EXPLORE` | an auto-inserted explore parent would exceed `budget.max_tasks` | split the group, pin 1-3 paths on the subtask, or set `[groups] explore_auto=false` |
+| `AK-GROUP-RESTART` | a subtask exhausted its restart cap (`RESTART_REQUESTED` consumed) | inspect the subtask's task and logs; re-create the group to retry |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

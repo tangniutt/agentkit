@@ -493,6 +493,105 @@ def _task_tokens(record: dict) -> int:
         return 0
 
 
+# ---------------------------------------------------------------- slice 5, item 4: reserve budget
+
+
+def subtask_weight(sub: dict, settings: dict) -> float:
+    """The allocation weight of one subtask (owner-approved 0.5 / 1.0 / 1.5 defaults).
+
+    A readonly-family helper (explore/review/readonly) weighs ``weight_explore``; a write subtask
+    weighs ``weight_write``, or ``weight_multifile`` when it pins more than ``weight_multifile_paths``
+    paths. All four numbers are configurable defaults, never hard-coded."""
+    if _family(sub) == "readonly":
+        return float(settings["weight_explore"])
+    paths = [p for p in sub.get("paths") or [] if str(p).strip()]
+    if len(paths) > int(settings["weight_multifile_paths"]):
+        return float(settings["weight_multifile"])
+    return float(settings["weight_write"])
+
+
+def budget_shape(state: dict, settings: dict) -> dict:
+    """The group's reserve split and per-subtask caps, computed from the budget and weights.
+
+    ``budget.token_budget`` (0 = unlimited) splits into a RESERVE share (``budget_reserve_pct``)
+    that restart caps draw from and a NON-RESERVE pool distributed to subtasks by weight. Returns
+    ``{token_budget, reserve, pool, weights: {sid: w}, caps: {sid: n}, alarm_at}``. With no token
+    budget there is nothing to split: ``pool``/``reserve`` are 0 and ``caps``/``alarm`` are None,
+    so a group without a budget behaves exactly as before."""
+    budget = state.get("budget") or {}
+    total = int(budget.get("token_budget") or 0)
+    weights = {sid: subtask_weight(sub, settings) for sid, sub in state["subtasks"].items()}
+    if total <= 0:
+        return {"token_budget": 0, "reserve": 0, "pool": 0, "weights": weights,
+                "caps": {}, "alarm_at": None}
+    reserve = int(round(total * float(settings["budget_reserve_pct"]) / 100.0))
+    reserve = max(0, min(reserve, total))
+    pool = total - reserve
+    share = sum(weights.values())
+    caps = ({sid: int(pool * w / share) for sid, w in weights.items()} if share > 0 else {})
+    return {"token_budget": total, "reserve": reserve, "pool": pool, "weights": weights,
+            "caps": caps, "alarm_at": int(round(total * float(settings["budget_alarm_pct"]) / 100.0))}
+
+
+def _measured_usage(sid: str, records: dict, gdir: Optional[Path]) -> Optional[dict]:
+    """The WP0 usage block for one subtask, from the task record or the group's report copy.
+
+    ``tasks.load`` reads ``task.json``, where usage never lives: verify writes it to
+    ``report.json``, and the group copies the accepted report into ``handovers/<sid>.json``.
+    So the record is checked first (cheap, tests use it) and the group's own accepted copy is
+    the fallback -- the exact report the group accepted, still there if the task dir was cleaned.
+    """
+    rec = records.get(sid) if isinstance(records.get(sid), dict) else None
+    usage = (rec or {}).get("usage")
+    if isinstance(usage, dict):
+        return usage
+    if gdir is None:
+        return None
+    try:
+        rep = json.loads((Path(gdir) / "handovers" / f"{sid}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    usage = rep.get("usage") if isinstance(rep, dict) else None
+    if isinstance(usage, dict):
+        return usage
+    hand = rep.get("handover") if isinstance(rep, dict) else None
+    return hand.get("usage") if isinstance(hand, dict) and isinstance(hand.get("usage"), dict) else None
+
+
+def _reclaim(state: dict, records: dict, settings: dict, gdir: Optional[Path] = None) -> dict:
+    """Return MEASURED underspend to the reserve when an accepted subtask used less than its cap.
+
+    WP0 is the only measured source (``report["usage"]`` written by verify). An unmeasured
+    subtask reclaims NOTHING and says so -- an unmeasured number is never estimated into the
+    reserve. Reclaim happens once per subtask (``reclaimed`` recorded); a second call is a no-op.
+    """
+    shape = budget_shape(state, settings)
+    if not shape.get("pool"):
+        return {"reclaimed": 0, "unmeasured": [], "reclaims": []}
+    total_reclaimed, unmeasured, reclaims = 0, [], []
+    for sid, sub in state["subtasks"].items():
+        if sub.get("reclaimed") or sub.get("status") != "accepted":
+            continue
+        cap = int(shape["caps"].get(sid) or 0)
+        if cap <= 0:
+            continue
+        usage = _measured_usage(sid, records, gdir)
+        if not isinstance(usage, dict) or usage.get("source") != "gateway":
+            unmeasured.append(sid)
+            sub["reclaimed"] = {"amount": 0, "source": "unmeasured",
+                                "why": (usage or {}).get("reason") if isinstance(usage, dict)
+                                else "no measured usage on the task record"}
+            continue
+        used = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        amount = max(0, cap - used)
+        sub["reclaimed"] = {"amount": amount, "source": "gateway", "cap": cap, "used": used}
+        total_reclaimed += amount
+        reclaims.append({"subtask": sid, "amount": amount, "cap": cap, "used": used})
+    if total_reclaimed:
+        state["reserve_reclaimed"] = int(state.get("reserve_reclaimed") or 0) + total_reclaimed
+    return {"reclaimed": total_reclaimed, "unmeasured": unmeasured, "reclaims": reclaims}
+
+
 def _status_of(record: Optional[dict], blocked: bool) -> str:
     """The runtime status one subtask has now, derived from the task record alone."""
     if blocked:
@@ -564,11 +663,14 @@ def _free_slots(envelope: dict, settings: dict, running_write: int, running_read
     return out
 
 
-def next_actions(state: dict, task_records: dict, envelope: dict, settings: Optional[dict] = None) -> dict:
+def next_actions(state: dict, task_records: dict, envelope: dict, settings: Optional[dict] = None,
+                 alias_state: Optional[dict] = None) -> dict:
     """The pure scheduling decision: what to dispatch, accept, block or conclude. No I/O, no clock.
 
     ``task_records`` maps subtask id -> its task record (or None). ``envelope`` is
-    ``isolation.envelope(...)``. Inputs are never mutated; the returned dict is fresh.
+    ``isolation.envelope(...)``. ``alias_state`` is ``alias_report(...)`` when a supplier alias
+    registry is configured: zero healthy aliases holds EVERY new dispatch with a recorded reason
+    (running subtasks finish). Inputs are never mutated; the returned dict is fresh.
     """
     s = dict(group_settings({})) if settings is None else settings
     subs = state["subtasks"]
@@ -576,7 +678,8 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
     if not order:  # a hand-edited or half-created group: nothing can ever run, so it is not live
         return {"group": state.get("id"), "status": "failed", "terminal": True, "subtasks": {},
                 "actions": [], "pending": [],
-                "budget": {"token_budget": 0, "tokens_used": 0, "spent": False},
+                "budget": {"token_budget": 0, "tokens_used": 0, "spent": False,
+                           "reserve": 0, "pool": 0, "alarm_at": None, "alarmed": False},
                 "slots": {"cap": 1, "running_write": 0, "running_readonly": 0,
                           "free_write": 0, "free_readonly": 0}}
     records = task_records or {}
@@ -610,9 +713,17 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
 
     used_tokens = sum(_task_tokens(records.get(sid) or {}) for sid in order)
     token_budget = int(state["budget"].get("token_budget") or 0)
+    # Item 4: the pool a NEW dispatch may draw from is the non-reserve share; a subtask also
+    # stops at its own weighted cap (``shape.caps``). Unbudgeted groups keep the old exact rule.
+    shape = budget_shape(state, s)
+    pool = int(shape["pool"])
+    caps = shape["caps"]
     spent = token_budget > 0 and used_tokens >= token_budget
+    pool_spent = bool(token_budget and pool and used_tokens >= pool)
+    per_cap = {sid: int(caps.get(sid) or 0) for sid in order}
+    used_by = {sid: _task_tokens(records.get(sid) or {}) for sid in order}
 
-    actions, pending = [], []
+    actions, pending, held = [], [], []
     for sid in order:
         if status[sid] in TERMINAL_SUB or status[sid] in ("running", "paused", "interrupted", "stopped", "blocked"):
             if status[sid] == "blocked":
@@ -627,7 +738,15 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
             pending.append(sid)
             continue
         kind = _family(subs[sid])
-        if spent or free_total <= 0 or not _fits(shared, kind, s):
+        if alias_state is not None and alias_state.get("mode") == "hold":
+            # Slice 5: zero healthy aliases -> hold new dispatch (never spin against 503s).
+            # Running subtasks finish normally; the reason is recorded on every held subtask.
+            held.append({"subtask": sid, "why": alias_state.get("reason") or "no healthy supplier alias"})
+            continue
+        # Item 4: a budgeted subtask also stops at its own weighted cap (``per_cap``); an
+        # unbudgeted group has no caps, so the slice-2 boundary rule is unchanged.
+        over_cap = bool(per_cap.get(sid)) and used_by.get(sid, 0) >= per_cap[sid]
+        if spent or pool_spent or over_cap or free_total <= 0 or not _fits(shared, kind, s):
             continue
         _take(shared, kind, s)
         actions.append({"action": "dispatch", "subtask": sid})
@@ -642,6 +761,8 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
         group_status = "running"
     elif any(status[sid] == "awaiting_accept" for sid in order):
         group_status = "waiting"        # nothing is running, but the gate needs an accept
+    elif held:
+        group_status = "held"           # readiness is there, but no healthy alias: wait, never spin
     else:
         group_status = "blocked" if any(status[sid] == "blocked" for sid in order) else "waiting"
 
@@ -661,8 +782,11 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
             "tokens": _task_tokens(rec),
         }
     return {"group": state.get("id"), "status": group_status, "terminal": terminal,
-            "subtasks": detail, "actions": actions, "pending": pending,
-            "budget": {"token_budget": token_budget, "tokens_used": used_tokens, "spent": bool(spent)},
+            "subtasks": detail, "actions": actions, "pending": pending, "held": held,
+            "budget": {"token_budget": token_budget, "tokens_used": used_tokens, "spent": bool(spent),
+                       "reserve": int(shape["reserve"]), "pool": pool,
+                       "alarm_at": shape["alarm_at"],
+                       "alarmed": bool(shape["alarm_at"]) and used_tokens >= shape["alarm_at"]},
             "slots": {"cap": cap, "running_write": running_w, "running_readonly": running_r,
                       "free_write": slots["write"], "free_readonly": slots["readonly"]}}
 
@@ -807,7 +931,7 @@ def _goal_for(sub: dict, root: Path) -> str:
         return sub["goal"]
     if sub.get("brief_ref"):
         return f"Follow the brief in {sub['brief_ref']}."
-    return PRESETS.get(sub.get("kind") or "", PRESETS["write"])["goal_hint"]
+    return sub.get("goal_override") or PRESETS.get(sub.get("kind") or "", PRESETS["write"])["goal_hint"]
 
 
 def _evidence_pack(sub: dict, sid: str, root: Path, gdir: Path) -> Optional[dict]:
@@ -879,15 +1003,16 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
             argv += ["--allow", p]
     if sub.get("model"):
         argv += ["--model", sub["model"]]
-    if sub.get("supplier_alias"):
-        argv += ["--model", sub["supplier_alias"]]
+    alias = sub.get("assigned_alias") or sub.get("supplier_alias")
+    if alias:
+        argv += ["--model", alias]
     args = build_parser().parse_args(argv)
     packs, stale = _routed_evidence(state, sid, ctx.root, gdir, settings)
     dctx = D.context(subtask_id=sid, attempt=int(sub.get("attempts") or 0) + 1, role=sub.get("role") or "write",
                      declared_paths=sub.get("paths") or [],
                      upstream_handovers=[(parent, handover)] if handover else [],
                      evidence_packs=packs,
-                     pinned_channel=sub.get("model") or "", supplier_alias=sub.get("supplier_alias") or "",
+                     pinned_channel=sub.get("model") or "", supplier_alias=alias or "",
                      hard_token_cap=int(settings["handover_tokens"]),
                      required=("commands_run", "checks") if handover else ())
     pack = D.prepare_dispatch(dctx, evidence_cap=int(settings["evidence_tokens"]))
@@ -953,6 +1078,159 @@ def _routed_evidence(state: dict, sid: str, root: Path, gdir: Path, settings: di
             continue
         packs.append(pack)
     return packs, stale
+
+
+# ---------------------------------------------------------------- slice 5: suppliers + restarts
+
+
+def alias_report(cfg: dict) -> dict:
+    """Health of the configured supplier aliases, labelled MEASURED or DECLARED (never invented).
+
+    ``[groups] supplier_aliases`` is a list of gateway model ids. When ``[usage]`` is enabled and
+    points at the gateway ledger, each alias's recent success ratio is MEASURED from it
+    (``usage.alias_health``); otherwise -- and for any alias with too few measured rows -- it is
+    DECLARED healthy and the record says so. Returns ``{"aliases": [...], "healthy": [...],
+    "source": "measured"|"declared"|"mixed", "mode": "spread"|"pin"|"none"}``:
+    ``spread`` needs >=2 healthy aliases, ``pin`` exactly 1, ``none`` zero (hold new dispatch)."""
+    from . import usage as U
+    from .config import usage_settings
+
+    settings = group_settings(cfg)
+    names = list(settings.get("supplier_aliases") or [])
+    if not names:
+        # No registry: each subtask keeps its own declared alias (the pre-slice-5 path). This is
+        # not "zero healthy" -- there is simply nothing to spread over.
+        return {"aliases": [], "healthy": [], "source": "declared", "mode": "none",
+                "reason": "no [groups] supplier_aliases configured; each subtask pins its own alias"}
+    uc = usage_settings(cfg)
+    if uc.get("enabled") and uc.get("gateway_db"):
+        rows = U.alias_health(uc["gateway_db"], names, window_s=int(settings["alias_window_s"]),
+                              min_requests=int(settings["alias_min_requests"]),
+                              min_success=float(settings["alias_min_success"]))
+    else:
+        rows = [{"alias": n, "healthy": True, "source": "declared", "requests": 0,
+                 "why": "no gateway ledger ([usage] disabled); declared healthy"} for n in names]
+    healthy = [r["alias"] for r in rows if r.get("healthy")]
+    kinds = {r["source"] for r in rows}
+    # A registry with ZERO healthy aliases HOLDS new dispatch (owner rule: never spin against
+    # 503s). "none" is reserved for "no registry configured", which is the pre-slice-5 path.
+    if not healthy:
+        mode = "hold"
+    elif len(healthy) == 1:
+        mode = "pin"
+    else:
+        mode = "spread"
+    return {"aliases": rows, "healthy": healthy,
+            "source": kinds.pop() if len(kinds) == 1 else "mixed", "mode": mode,
+            "reason": "no healthy supplier alias; new dispatch is held (running subtasks finish)"
+                      if mode == "hold" else f"{len(healthy)} healthy alias(es): {mode}"}
+
+
+def assign_alias(report: dict, index: int) -> dict:
+    """Which alias one new dispatch gets. Pure: ``report`` is ``alias_report``'s output.
+
+    >=2 healthy -> round-robin over them by ``index`` (the subtask's position in the group order,
+    so the assignment is deterministic and replayable); exactly 1 -> pin it; 0 -> hold
+    (``{"alias": None, "hold": True, ...}``, never a dispatch against an unhealthy set)."""
+    healthy = list((report or {}).get("healthy") or [])
+    if len(healthy) >= 2:
+        return {"alias": healthy[int(index) % len(healthy)], "healthy": len(healthy),
+                "source": "spread", "hold": False}
+    if len(healthy) == 1:
+        return {"alias": healthy[0], "healthy": 1, "source": "pin", "hold": False}
+    return {"alias": None, "healthy": 0, "source": "hold", "hold": True,
+            "reason": (report or {}).get("reason") or "no healthy supplier alias; new dispatch is held"}
+
+
+def _apply_aliases(state: dict, cfg: dict) -> dict:
+    """Record each not-yet-dispatched subtask's alias assignment on the group state.
+
+    Done once, before the first dispatch round, from the CURRENT health report: the assignment is
+    part of the schedule (recorded in state and group.json is never rewritten for it), so a
+    restart replays it instead of re-rolling. A subtask that declares its own ``supplier_alias``
+    keeps it -- the officer and the scheduler never reassign a declared choice. Returns the report
+    so the caller can record why a hold happened."""
+    report = alias_report(cfg)
+    if not report.get("aliases"):
+        # No registry: leave every subtask exactly as the pre-slice-5 path (no new state).
+        return report
+    order = [s for s in (state.get("order") or []) if s in state["subtasks"]]
+    spread_i = 0
+    for sid in order:
+        sub = state["subtasks"][sid]
+        if sub.get("supplier_alias") and not sub.get("alias_assigned"):
+            continue  # declared: pin it, never reassign
+        assigned = sub.get("alias_assigned") or {}
+        # A HELD assignment is not final: when the report recovers, the subtask is eligible again.
+        # A real assignment (``assigned_alias``) is part of the schedule and is never re-rolled.
+        if sub.get("assigned_alias") or (assigned and not assigned.get("hold")):
+            spread_i += 1
+            continue
+        pick = assign_alias(report, spread_i)
+        spread_i += 1
+        sub["alias_assigned"] = {"alias": pick["alias"], "source": pick["source"],
+                                 "healthy": pick["healthy"], "report_source": report["source"]}
+        if pick["alias"]:
+            sub["assigned_alias"] = pick["alias"]
+        elif pick.get("hold"):
+            sub["alias_assigned"]["hold"] = True
+            sub["alias_assigned"]["why"] = pick["reason"]
+    return report
+
+
+def restart_requests(state: dict) -> list:
+    """Subtask ids with an unconsumed RESTART_REQUESTED entry (pure read, stable order).
+
+    The duty officer never relaunches a raw command: after a hard stop it writes
+    ``RESTART_REQUESTED`` (job, attempt+1, reason) into the group state, and the scheduler side
+    consumes it through the normal dispatch seam -- a fresh attempt, a new cap from reserve."""
+    return [sid for sid, sub in (state.get("subtasks") or {}).items()
+            if isinstance(sub.get("restart_requested"), dict)
+            and not sub["restart_requested"].get("consumed")]
+
+
+def request_restart(state: dict, sid: str, *, reason: str = "", settings: Optional[dict] = None) -> dict:
+    """Write a RESTART_REQUESTED entry for one subtask (the officer's only restart channel).
+
+    Shape (documented in duty/officer-brief.md): ``{"requested_by": "officer", "attempt": n+1,
+    "reason": "...", "cap": k, "consumed": false}``. ``cap`` defaults to ``[groups] restart_cap``
+    (drawn from reserve); a subtask cannot exceed it."""
+    s = dict(group_settings({})) if settings is None else settings
+    sub = state["subtasks"][sid]
+    entry = {"requested_by": "officer", "attempt": int(sub.get("attempts") or 0) + 1,
+             "reason": str(reason or "no progress")[:200],
+             "cap": int(s["restart_cap"]), "consumed": False}
+    sub["restart_requested"] = entry
+    return entry
+
+
+def consume_restart(state: dict, sid: str, settings: Optional[dict] = None) -> dict:
+    """Consume one RESTART_REQUESTED at a dispatch boundary (scheduler side).
+
+    Under the cap: clears the dead attempt's task id and status so the next round re-dispatches
+    through the seam (``attempts + 1``), counts the restart. At/over the cap: the subtask is
+    marked failed with a named reason -- never a silent relaunch, never an endless cap. Returns
+    the applied record; mutates ``state`` only."""
+    s = dict(group_settings({})) if settings is None else settings
+    sub = state["subtasks"][sid]
+    req = sub.get("restart_requested") if isinstance(sub.get("restart_requested"), dict) else None
+    if req is None or req.get("consumed"):
+        return {"subtask": sid, "applied": False, "why": "no pending restart request"}
+    req["consumed"] = True
+    cap = int(req.get("cap", s["restart_cap"]))
+    used = int(sub.get("restarts_used") or 0)
+    if used >= cap:
+        sub.update(status="failed", ended=sub.get("ended") or _now(),
+                   reason=f"AK-GROUP-RESTART: restart cap reached ({used}/{cap})")
+        return {"subtask": sid, "applied": False, "why": f"restart cap reached ({used}/{cap})",
+                "status": "failed"}
+    sub["restarts_used"] = used + 1
+    # Drop the dead attempt so next_actions sees a fresh pending subtask. The parent chain and
+    # the recorded alias assignment stay untouched: a restart replays the schedule, not rerolls it.
+    sub.update(status="pending", task_id=None, ended=None, verdict=None,
+               reason=f"redispatch after restart {used + 1}/{cap}")
+    return {"subtask": sid, "applied": True, "restart": used + 1, "cap": cap,
+            "attempt": req.get("attempt"), "reason": req.get("reason")}
 
 
 def _store_handover(state: dict, sid: str, root: Path, gdir: Path) -> Optional[dict]:
@@ -1022,9 +1300,18 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
     with locked(gdir):
         state = load_state(gid, base)
         settings = group_settings(ctx.config)
-        records = task_records(state, ctx.root)
-        decision = next_actions(state, records, envelope_for(ctx.config), settings)
         applied, failed_sids = [], set()
+        # Slice 5: consume RESTART_REQUESTED entries first -- the officer never relaunches a raw
+        # command, it asks the scheduler to re-prepare through the seam with a fresh attempt.
+        for sid in restart_requests(state):
+            res = consume_restart(state, sid, settings)
+            applied.append({"action": "restart", **res})
+            _event(gdir, "restart_consumed", subtask=sid, applied=res.get("applied"),
+                   attempt=res.get("attempt"), why=res.get("why"))
+        alias_state = _apply_aliases(state, ctx.config)
+        records = task_records(state, ctx.root)
+        decision = next_actions(state, records, envelope_for(ctx.config), settings,
+                                alias_state=alias_state if alias_state.get("aliases") else None)
         for action in decision["actions"]:
             sid = action["subtask"]
             if action["action"] == "dispatch" and executor:
@@ -1103,8 +1390,31 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                 if "violation" not in sub["readonly"]:
                     sub["readonly"]["violation"] = enforce_readonly(ctx.root, sub["task_id"]) if sub.get("task_id") else None
         final = _settled(state, next_actions(state, task_records(state, ctx.root),
-                                             envelope_for(ctx.config), settings))
+                                             envelope_for(ctx.config), settings,
+                                             alias_state=alias_state if alias_state.get("aliases") else None))
         state["status"] = final["status"]
+        # Item 4: 80% crossing records an ALARM event ONCE (label changed) -- an alarm, never a
+        # stop. Measured underspend of accepted subtasks returns to the reserve at this boundary.
+        b = final.get("budget") or {}
+        alarm_at = b.get("alarm_at")
+        if alarm_at and b.get("tokens_used", 0) >= alarm_at and not state.get("alarm_recorded"):
+            state["alarm_recorded"] = {"at": int(b["tokens_used"]), "threshold": int(alarm_at)}
+            _event(gdir, "budget_alarm", tokens_used=int(b["tokens_used"]), threshold=int(alarm_at))
+        rc = _reclaim(state, records, settings, gdir)
+        if rc["reclaims"]:
+            state.setdefault("reclaims", []).extend(rc["reclaims"])
+            _event(gdir, "budget_reclaimed", amount=rc["reclaimed"],
+                   subtasks=[r["subtask"] for r in rc["reclaims"]])
+        if rc["unmeasured"]:
+            state["reclaim_unmeasured"] = list(rc["unmeasured"])
+        if alias_state.get("aliases"):
+            # Record WHY a hold happened (and the health basis) so group status can show it.
+            state["aliases"] = {"source": alias_state["source"],
+                                "mode": alias_state["mode"],
+                                "healthy": list(alias_state["healthy"]),
+                                "why": (final["held"][0]["why"] if final.get("held")
+                                        else (alias_state.get("reason")
+                                              if alias_state["mode"] == "hold" else None))}
         save_state(gdir, state)
         if final["terminal"]:
             _event(gdir, "terminal", status=final["status"])
@@ -1122,27 +1432,143 @@ def _schedule(spec: dict, settings: dict, allow_overlap: bool) -> tuple:
     return definition, subtasks, edges, warnings
 
 
+EXPLORE_PREFIX = "explore-"
+
+
+def explore_id(sid: str) -> str:
+    """The deterministic id an inserted explore parent gets for write subtask ``sid``.
+
+    Deterministic on purpose: the same definition always produces the same id, so a re-run, a
+    ``group check`` projection and a reader of ``group.json`` all name the same subtask. The
+    prefix plus the original id also stays inside the 32-char subtask id limit (ids are <= 32)."""
+    return f"{EXPLORE_PREFIX}{sid}"[:32]
+
+
+def _explore_subtask(sid: str, reason: str, settings: dict) -> dict:
+    """The inserted explore subtask, shaped exactly like a declared preset (slice 4's data)."""
+    limit = int(settings["explore_path_limit"])
+    why = ("no evidence and no paths declared" if not reason else reason)
+    return {
+        "id": explore_id(sid), "title": f"explore before {sid}",
+        "kind": "explore", "role": PRESETS["explore"]["role"], "family": PRESETS["explore"]["family"],
+        "output": PRESETS["explore"]["output"], "posture": list(PRESETS["explore"]["posture"]),
+        "after": [], "paths": [], "checks": [], "goal": "", "brief_ref": "",
+        "model": "", "supplier_alias": "",
+        "goal_override": PRESETS["explore"]["goal_hint"] + f" The write subtask '{sid}' follows you "
+                         f"and consumes your evidence pack. Trigger: {why} (limit {limit} paths).",
+        "inserted": {"by": "explore-trigger", "for": sid, "reason": "explore-trigger", "why": why},
+    }
+
+
+def _insert_explores(subtasks: dict, definition: dict, settings: dict) -> tuple:
+    """Perform the owner-approved explore trigger at create: a write subtask that needs one gains
+    an inserted explore PARENT (explore -> write; the write's original parent, if any, becomes the
+    explore's parent, so the single-parent chain is preserved).
+
+    Pure apart from ``subtasks``/``definition`` inputs (never mutated). Returns ``(subtasks,
+    inserted, warnings)``; raises ``AK-GROUP-EXPLORE`` when the insertion cannot fit -- a named
+    error telling the manager to split the group or pin 1-3 paths. Never a silent skip, never a
+    silent overflow. Skipped entirely when ``[groups] explore_auto = false`` or when the write
+    subtask already follows an explore on its chain (declared or inserted)."""
+    from . import evidence as E
+
+    inserted, warnings = [], []
+    if not settings.get("explore_auto"):
+        return subtasks, inserted, warnings
+    out = {sid: {**sub, "after": list(sub["after"])} for sid, sub in subtasks.items()}
+    limit = int(settings["explore_path_limit"])
+    for sid in list(out):
+        sub = out[sid]
+        if _family(sub) != "write":
+            continue
+        if not E.needs_explore(sub, None, path_limit=limit):
+            continue
+        parent = sub["after"][0] if sub["after"] else None
+        # A declared explore already on the chain means the evidence path exists; inserting a
+        # second one would be a helper for a helper. "Accepted inserted" routing still works.
+        cur = parent
+        while cur and cur in out:
+            if out[cur].get("role") == "explore":
+                break
+            cur = out[cur]["after"][0] if out[cur].get("after") else None
+        if cur and cur in out and out[cur].get("role") == "explore":
+            continue
+        eid = explore_id(sid)
+        if eid in out:  # an id collision can only come from a hand-authored id; name it, never overwrite
+            raise _fail("AK-GROUP-EXPLORE", f"inserted explore id '{eid}' for '{sid}' collides with a declared subtask",
+                        "rename the declared subtask: ids starting 'explore-' are reserved for auto-insertion")
+        if len(out) + 1 > int(definition["budget"]["max_tasks"]):
+            paths = [p for p in sub.get("paths") or [] if str(p).strip()]
+            raise _fail("AK-GROUP-EXPLORE",
+                        f"explore insertion for '{sid}' would exceed budget.max_tasks "
+                        f"({definition['budget']['max_tasks']}); the group declares {len(out)} subtasks",
+                        next_=f"split the group, pin 1-{limit} paths on '{sid}', or set [groups] explore_auto=false")
+        paths = [p for p in sub.get("paths") or [] if str(p).strip()]
+        ex = _explore_subtask(sid, "paths empty" if not paths else f"{len(paths)} paths (limit {limit})", settings)
+        ex["after"] = [parent] if parent else []
+        out[eid] = ex
+        # single-parent chain: explore -> write; the write's old parent is now the explore's parent
+        out[sid]["after"] = [eid]
+        inserted.append({"subtask": sid, "explore": eid, "parent": parent, "reason": "explore-trigger"})
+        warnings.append({"code": "AK-GROUP-EXPLORE", "subtask": sid, "explore": eid,
+                         "why": f"inserted explore parent (paths empty or more than {limit}); "
+                                f"evidence routes back to '{sid}' when accepted"})
+    return out, inserted, warnings
+
+
+def _schedule_with_explores(spec: dict, settings: dict, allow_overlap: bool) -> tuple:
+    """``_schedule`` + the performed explore insertion: what create lands AND check reports.
+
+    Order matters: insert first, then auto-serialize, so the inserted explore (a readonly helper)
+    never takes part in path-overlap serialisation and the write/dependency edges stay correct.
+    The group budget's ``max_tasks`` is re-checked against the FINAL size."""
+    definition, warnings = validate(spec, settings)
+    subtasks, inserted, more = _insert_explores(definition["subtasks"], definition, settings)
+    if inserted:
+        # the definition is what state/status read; keep it in sync with what is actually scheduled
+        definition = {**definition, "subtasks": subtasks}
+        _topo(subtasks)  # the chain must still be a DAG
+    subtasks, edges = auto_serialize(subtasks, allow_overlap=allow_overlap)
+    warnings = list(warnings) + more + [
+        {"code": "AK-GROUP-PATHS", "subtask": e["before"], "paths": e["paths"],
+         "why": f"paths overlap {e['after']}; serialized to run after it"} for e in edges]
+    return definition, subtasks, edges, warnings, inserted
+
+
 def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[Path] = None) -> dict:
-    """Validate, auto-serialize overlapping paths, persist the definition and state, dispatch once."""
+    """Validate, auto-serialize overlapping paths, insert needed explores, persist and dispatch once."""
     settings = group_settings(ctx.config)
-    definition, subtasks, edges, warnings = _schedule(spec, settings, allow_overlap)
+    definition, subtasks, edges, warnings, inserted = _schedule_with_explores(spec, settings, allow_overlap)
     gid = _new_gid(base)
     gdir = group_dir(gid, base)
     gdir.mkdir(parents=True, exist_ok=True)
     # group.json stays the DEFINITION, but records the schedule the group actually runs
-    # (auto-serialized edges included), so a reader who loses state.json can still see them.
-    definition_file = {**spec, "subtasks": [{**sub_spec, "after": list(subtasks[str(sub_spec.get("id"))]["after"])}
-                                           for sub_spec in spec["subtasks"]]}
+    # (auto-serialized edges and inserted explore subtasks included), so a reader who loses
+    # state.json can still see them. Inserted explores are appended with their trigger recorded.
+    by_id = {str(sub_spec.get("id")): sub_spec for sub_spec in spec["subtasks"]}
+    written = []
+    for sub_spec in spec["subtasks"]:
+        sid = str(sub_spec.get("id"))
+        written.append({**sub_spec, "after": list(subtasks[sid]["after"])})
+    for item in inserted:
+        ex = subtasks[item["explore"]]
+        written.append({"id": ex["id"], "kind": "explore", "role": "explore",
+                        "goal": ex["goal_override"], "after": list(ex["after"]),
+                        "inserted": {"by": "explore-trigger", "for": item["subtask"],
+                                     "reason": "explore-trigger"}})
+    definition_file = {**spec, "subtasks": written}
     atomic_write(gdir / "group.json", json.dumps(redact(definition_file), ensure_ascii=False,
                                                   indent=1).encode("utf-8"))
     state = new_state(gid, {"title": definition["title"], "budget": definition["budget"]},
                       {sid: subtasks[sid] for sid in _topo(subtasks)}, edges, warnings)
+    state["inserted_explores"] = inserted
     save_state(gdir, state)
     _event(gdir, "created", title=definition["title"], subtasks=len(state["subtasks"]),
-           auto_serialized=len(edges))
+           auto_serialized=len(edges), inserted_explores=[i["explore"] for i in inserted] or None)
     result = step(ctx, gid, base=base)
     return {"id": gid, "status": result["status"], "subtasks": len(state["subtasks"]),
-            "auto_serialized": edges, "warnings": warnings, "actions": result["actions"],
+            "auto_serialized": edges, "inserted_explores": inserted,
+            "warnings": warnings, "actions": result["actions"],
             "next": f"agentkit group wait {gid} --timeout 600" if not result["terminal"] else None}
 
 
@@ -1171,13 +1597,15 @@ def _simulate(subtasks: dict, envelope: dict, settings: dict) -> tuple:
 
 
 def _check_explores(subtasks: dict, settings: dict, evidence: Optional[dict] = None) -> list:
-    """What the owner-approved trigger WOULD add at dispatch (reported, never inserted this slice).
+    """What the owner-approved trigger WOULD still add, given evidence and the switch.
 
-    Pure: for every write subtask, :func:`evidence.needs_explore` with no evidence present. The
-    explore subtask itself belongs to slice 5; here the report names the candidates and why, so a
-    reviewer can pre-add a declared explore by hand if they want it."""
+    Kept as a pure projection for callers that already hold a schedule: it applies the same owner
+    rule :func:`_insert_explores` performs. With ``[groups] explore_auto = false`` nothing is
+    inserted there either, so this returns [] -- the switch is honoured in one place."""
     from . import evidence as E
 
+    if not settings.get("explore_auto"):
+        return []
     out = []
     evidence = evidence or {}
     for sid, sub in subtasks.items():
@@ -1197,20 +1625,23 @@ def _check_explores(subtasks: dict, settings: dict, evidence: Optional[dict] = N
 def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
     """Validate and REPORT a definition without creating state or dispatching anything.
 
-    Same validator, same auto-serialisation and the same named errors as ``create`` (the test
-    corpus proves parity), but no group directory, no task and no event is written: the output is
-    a projection on this host -- normalised subtasks, the schedule edits and why, envelope fit
-    under the joint allocator, the explore trigger's WOULD-BE insertions (slice 5 inserts them)
-    and the budget shape as configured. Read-only by construction (cache-only isolation probe)."""
+    Same validator, same auto-serialisation, the same PERFORMED explore insertion and the same
+    named errors as ``create`` (the test corpus proves parity), but no group directory, no task
+    and no event is written: the output is a projection on this host -- normalised subtasks, the
+    schedule edits and why, envelope fit under the joint allocator, the explore parents the
+    trigger inserted (``explore_inserted``; performed, since slice 5 inserts them for real) and
+    the budget shape as configured. Read-only by construction (cache-only isolation probe)."""
     from . import isolation
 
     settings = group_settings(ctx.config)
-    definition, subtasks, edges, warnings = _schedule(spec, settings, allow_overlap)
+    definition, subtasks, edges, warnings, inserted = _schedule_with_explores(spec, settings, allow_overlap)
     envelope = isolation.envelope(isolation.host_mem_mib(), isolation.host_cpus(), ctx.config.get("groups"))
     now, queued = _simulate(subtasks, envelope, settings)
     rows = []
     for sid, sub in subtasks.items():
         row = {"id": sid, "kind": sub["kind"], "after": list(sub["after"])}
+        if sub.get("inserted"):
+            row["inserted"] = sub["inserted"]["reason"]
         if sub.get("paths"):
             row["paths"] = list(sub["paths"])[:8]
         if _family(sub) == "readonly":
@@ -1222,6 +1653,11 @@ def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
                           "write": envelope.get("write"), "readonly": envelope.get("readonly")}
     budget["weights"] = {k: settings[k] for k in ("write_worker_mib", "write_worker_cpus",
                                                   "readonly_mib", "readonly_cpus", "reserve_mib")}
+    # Item 4: the token reserve shape a budgeted group would run with (weights are per subtask).
+    shape = budget_shape({"budget": definition["budget"], "subtasks": subtasks}, settings)
+    budget["token"] = {"budget": shape["token_budget"], "reserve": shape["reserve"],
+                       "pool": shape["pool"], "alarm_at": shape["alarm_at"],
+                       "weight": {sid: shape["weights"][sid] for sid in subtasks}}
     out = {"valid": True, "title": definition["title"], "subtasks": rows,
            "serialized": [{"after": e["after"], "before": e["before"], "reason": e["reason"],
                            "paths": e["paths"]} for e in edges],
@@ -1229,7 +1665,8 @@ def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
            "fit": {"now": now, "queued": queued,
                    "why": ("readonly workers are allocated before write workers out of one joint budget; "
                            "the rest wait for a free slot") if queued else "everything fits at once"},
-           "explore_would_insert": _check_explores(subtasks, settings),
+           "explore_inserted": inserted,
+           "explore_auto": bool(settings.get("explore_auto")),
            "budget": budget}
     if env_fit_missing(envelope):
         out["warnings"] = list(out["warnings"]) + [{
@@ -1289,11 +1726,30 @@ def _status_view(state: dict, gid: str) -> dict:
         if d.get("input_tokens"):
             # labelled estimate (chars/4), never a measured token count; WP0 reads the ledger
             row["ctx_tokens"] = {"estimate": d["input_tokens"], "method": d.get("method", "chars/4")}
+        aa = sub.get("alias_assigned") or {}
+        if aa.get("alias"):
+            row["alias"] = aa["alias"]            # slice 5: recorded assignment, never reassigned
+        if sub.get("restarts_used"):
+            row["restarts"] = int(sub["restarts_used"])
+        if sub.get("restart_requested") and not sub["restart_requested"].get("consumed"):
+            row["restart_pending"] = int(sub["restart_requested"].get("attempt") or 0)
         rows.append(row)
     out = {"id": gid, "title": state.get("title"), "status": state.get("status"),
            "budget": {"max_parallel": (state.get("budget") or {}).get("max_parallel"),
                       "token_budget": (state.get("budget") or {}).get("token_budget")},
            "counts": _counts({r["id"]: r["status"] for r in rows}), "subtasks": rows}
+    reserve = _status_reserve(state)
+    if reserve:
+        out["budget"]["reserve"] = reserve
+    if state.get("reserve_reclaimed"):
+        out["budget"]["reclaimed"] = int(state["reserve_reclaimed"])
+    if state.get("reclaim_unmeasured"):
+        out["budget"]["reclaim_unmeasured"] = list(state["reclaim_unmeasured"])[:8]
+    if state.get("aliases"):
+        a = state["aliases"]
+        out["aliases"] = {k: a[k] for k in ("source", "mode", "healthy", "why") if a.get(k) is not None}
+    if state.get("inserted_explores"):
+        out["inserted_explores"] = [i["explore"] for i in state["inserted_explores"]]
     if state.get("auto_serialized"):
         out["serialized"] = [f"{e['after']}->{e['before']}" for e in state["auto_serialized"]]
     nxt = [f"agentkit task status {r['task']}" for r in rows
@@ -1329,7 +1785,25 @@ def _shrink(data: dict) -> bool:
     if data.get("serialized") and len(data["serialized"]) > 1:
         data["serialized"] = data["serialized"][:1]
         return True
+    if (data.get("budget") or {}).pop("reclaim_unmeasured", None) is not None:
+        return True
     return False
+
+
+def _status_reserve(state: dict) -> Optional[dict]:
+    """The reserve shape shown by ``group status``/``group check``: pool split and cap totals.
+
+    Computed from the group's own definition and the defaults in effect, so it reports what the
+    scheduler enforces. ``None`` when the group has no token budget (nothing to split)."""
+    try:
+        shape = budget_shape(state, group_settings({}))
+    except Exception:  # noqa: BLE001 - status must never fail on a display detail
+        return None
+    if not shape.get("token_budget"):
+        return None
+    return {"reserve": shape["reserve"], "pool": shape["pool"],
+            "alarm_at": shape["alarm_at"],
+            "caps": {sid: cap for sid, cap in list(shape["caps"].items())[:8]}}
 
 
 def wait(ctx: Ctx, gid: str, timeout: float = 300, poll: float = 0.5, *, base: Optional[Path] = None) -> dict:

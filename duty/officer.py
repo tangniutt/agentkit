@@ -17,6 +17,17 @@ push, or declare acceptance passed. An inbox request for any of those is
 refused and logged. Screening by a different-company model is optional, is
 never required, and never counts as a pass.
 
+C-26 WP6 slice 5 added two bounded powers, both deterministic:
+
+  * a group watch (``state["group"]``) that reports terminal/partial and
+    per-subtask deaths read-only -- an unreachable box or SSH is never a death;
+  * restarts of a group job go through ``groups.request_restart``
+    (RESTART_REQUESTED), never a raw relaunch: the scheduler re-prepares the
+    subtask through the dispatch seam with attempt+1 and a cap from reserve.
+
+Progress is token consumption OR log growth OR repo activity; the clock excludes
+box paused/cooldown spans; an unmeasured ledger is never treated as zero.
+
 Standard library only. On-demand process, never a daemon.
 """
 
@@ -52,6 +63,20 @@ EXIT_DONE = 0
 EXIT_CAP = 2
 EXIT_TIMEOUT = 3
 EXIT_NO_PROGRESS = 4
+# C-26 WP6 slice 5: a group-managed job is never relaunched raw. The officer writes a
+# RESTART_REQUESTED entry and stands down; the group scheduler consumes it through the seam.
+EXIT_RESTART_REQUESTED = 5
+
+# Owner rules (2026-12-11) that are not configurable per job:
+#   * progress = token consumption OR log growth OR repo activity; consumption alone keeps a
+#     worker alive regardless of edits (a worker burning tokens slowly is alive);
+#   * the progress clock excludes box paused/cooldown spans (a gap in this officer's own poll
+#     cadence), for both no-progress and max_runtime;
+#   * zero measured consumption AND zero log/repo activity for the hard-stop window is dead --
+#     but an unmeasured ledger is never treated as zero;
+#   * after a hard stop, redispatch only with a manager PRE-QUEUED steer brief.
+GAP_DEFAULT = 300.0        # a pause/cooldown longer than this is excluded from every clock
+CONSUMPTION_TOKEN_DEFAULT = "all"  # the gateway token name every worker line shares by default
 
 
 def utc_now():
@@ -180,9 +205,9 @@ class Officer:
         return newest
 
     # ---- launches ------------------------------------------------------
-    def launch(self, job, brief):
+    def launch(self, job, brief, suffix=""):
         brief = Path(brief)
-        log_path = self.artefact(job, "log")
+        log_path = self.artefact(job, f"{suffix}.log" if suffix else "log")
         if self.fake_runner:
             argv = [str(self.fake_runner), job, str(brief)]
         else:
@@ -298,10 +323,19 @@ class Officer:
         st = self.state
         start = self._clock()
         max_runtime = float(st.get("max_runtime_s", MAX_RUNTIME_DEFAULT))
+        gap_s = float(st.get("gap_s", GAP_DEFAULT))
         job = st.get("active_job")
+        # C-26 WP6 slice 5: clock state. ``elapsed`` is WALL time minus every excluded pause span;
+        # ``last_beat`` is the last progress beat (log growth, repo change or MEASURED token
+        # consumption). ``dead_since`` only starts once the worker is seen dead, unchanged.
+        clock = {"last_tick": start, "elapsed": 0.0}
+        last_log, last_mark = self.job_log_size(job), self.repo_activity_marker()
+        beat = {"at": start, "tokens": self.consumption(job)}
+        dead_since = None
         self.log("START", f"brief={Path(st['brief']).name} "
                           f"max_restarts={st.get('max_restarts')} "
-                          f"queue={len(st.get('queue') or [])}")
+                          f"queue={len(st.get('queue') or [])}"
+                          + (f" group={st['group']}" if st.get("group") else ""))
         # If the manager has not launched the active job yet, launch it once.
         # (When run-job.sh already started it, the pid/done artefacts exist.)
         if not self.job_done(job) and not self.artefact(job, "pid").exists():
@@ -309,28 +343,29 @@ class Officer:
             self.log("START", f"launched brief={Path(st['brief']).name} pid={pid}")
         self.save_state()
 
-        last_log = self.job_log_size(job)
-        last_mark = self.repo_activity_marker()
-        last_progress = start
-        dead_since = None
-
         while True:
             now = self._clock()
-            if now - start > max_runtime:
+            # Advance the pause-aware clock first: a clock jump means the box was suspended or
+            # unreachable while we were not polling, and that span never counts against the job.
+            tick = self.tick(clock, now, gap_s)
+            if tick is not None:
+                self.log("PAUSE", f"excluded {tick:.0f}s (box was not reachable; "
+                                  "clock paused, no-progress untouched)")
+            if clock["elapsed"] > max_runtime:
                 self.log("TIMEOUT", f"max_runtime_s={max_runtime:g} elapsed; standing down")
                 self.save_state()
                 return EXIT_TIMEOUT
 
             self.drain_inbox()
+            self.watch_group()
 
             if self.job_done(job):
                 self.log("COMPLETE", self.run_tests(job))
                 self.screen(job)
                 if self._feed_next():
-                    job = st["active_job"]
-                    last_log = self.job_log_size(job)
-                    last_mark = self.repo_activity_marker()
-                    last_progress = self._clock()
+                    job, clock = st["active_job"], {"last_tick": now, "elapsed": clock["elapsed"]}
+                    last_log, last_mark = self.job_log_size(job), self.repo_activity_marker()
+                    beat = {"at": now, "tokens": self.consumption(job)}
                     dead_since = None
                     self.save_state()
                     continue
@@ -348,17 +383,25 @@ class Officer:
                 if self.job_done(job):  # wrote .done during the grace window
                     dead_since = None
                     continue
-                used = int(st.get("restarts_used", 0))
-                cap = int(st.get("max_restarts", 0))
+                used, cap = int(st.get("restarts_used", 0)), int(st.get("max_restarts", 0))
                 if used < cap:
+                    if st.get("group"):
+                        # Owner rule: never relaunch a group job raw -- the scheduler re-prepares
+                        # it through the seam on RESTART_REQUESTED (attempt+1, cap from reserve).
+                        self.request_group_restart(st["group"], job, "process died")
+                        self.log("RESTART-REQUESTED", f"count={used + 1}/{cap} "
+                                                      f"group={st['group']} job={job}; "
+                                                      "scheduler re-prepares through the seam")
+                        st["restarts_used"] = used + 1
+                        self.save_state()
+                        return EXIT_RESTART_REQUESTED
                     new_pid = self.launch(job, st["brief"])
                     st["restarts_used"] = used + 1
                     self.save_state()
                     self.log("RESTART", f"count={used + 1}/{cap} "
                                         f"brief={Path(st['brief']).name} pid={new_pid}")
-                    last_log = self.job_log_size(job)
-                    last_mark = self.repo_activity_marker()
-                    last_progress = self._clock()
+                    last_log, last_mark = self.job_log_size(job), self.repo_activity_marker()
+                    beat = {"at": self._clock(), "tokens": self.consumption(job)}
                     dead_since = None
                     self._sleep(self.poll_s)
                     continue
@@ -368,13 +411,29 @@ class Officer:
                 return EXIT_CAP
             dead_since = None
 
-            size = self.job_log_size(job)
-            mark = self.repo_activity_marker()
+            size, mark = self.job_log_size(job), self.repo_activity_marker()
             if size > last_log or mark > last_mark:
                 last_log, last_mark = size, mark
-                last_progress = now
-            elif now - last_progress >= float(
-                    st.get("progress_timeout_s", PROGRESS_TIMEOUT_DEFAULT)):
+                beat = {"at": now, "tokens": beat.get("tokens")}
+            tokens = self.consumption(job)
+            if self.consumption_grew(tokens, beat.get("tokens")):
+                # A worker that spends tokens is ALIVE even with zero edits (WP4 lesson: ~2 h
+                # with no file output then a complete delivery). Only MEASURED growth counts.
+                beat = {"at": now, "tokens": tokens}
+            window = float(st.get("progress_timeout_s", PROGRESS_TIMEOUT_DEFAULT))
+            # The hard stop needs BOTH signals quiet for the window: zero MEASURED consumption
+            # and no log/repo beat. With no readable ledger nothing here is "zero", so a worker
+            # that writes no log cannot be judged by consumption -- the pre-slice-5 no-log rule
+            # (a log/repo stale for the window) still applies, never the other way round.
+            if tokens.get("source") == "gateway":
+                idle = self.measured_zero(tokens) and now - beat["at"] >= window
+            else:
+                # No ledger: the pre-slice-5 rule (no log/repo beat for the window). It can only
+                # ever stop a worker that is silent in both observables the officer can read --
+                # an unmeasured ledger is never itself evidence of death.
+                idle = now - max(beat["at"], 0) >= window
+            hard_stop = idle and clock["elapsed"] >= window
+            if hard_stop:
                 kill_group(pid, signal.SIGTERM)
                 self._sleep(1.0)
                 if self.alive(pid):
@@ -382,17 +441,210 @@ class Officer:
                 note = self.duty_dir / f"note-{job}.txt"
                 note.parent.mkdir(parents=True, exist_ok=True)
                 note.write_text(
-                    f"stopped {job} at {iso()}: no progress for "
-                    f"{st.get('progress_timeout_s')}s\n", encoding="utf-8")
-                self.log("STOPPED-NO-PROGRESS",
-                         f"no log growth or repo change for "
-                         f"{st.get('progress_timeout_s')}s; killed pid={pid}; "
-                         f"not relaunched (note: {note.name})")
+                    f"stopped {job} at {iso()}: zero consumption and no log/repo activity for "
+                    f"{window:g}s\n", encoding="utf-8")
+                steer = self.take_steer(job)
+                measured = tokens.get("source") == "gateway"
+                why = ("zero token consumption and no log/repo change" if measured
+                       else "no log growth or repo activity (ledger unmeasured)")
+                detail = f"{why} for {window:g}s; killed pid={pid}; "
+                if st.get("group"):
+                    # A group job's relaunch ALWAYS goes through the scheduler (never raw), even
+                    # when a steer brief is queued: the request carries the steer brief forward.
+                    self.request_group_restart(st["group"], job, f"hard stop: {why}"
+                                               + (f"; steer brief {Path(steer).name}" if steer else ""))
+                    detail += f"RESTART-REQUESTED group={st['group']} (scheduler re-prepares"
+                    detail += f" with steer brief {Path(steer).name})" if steer else ")"
+                elif steer:
+                    # Queue semantics: a steer-on-stall entry is distinct from a
+                    # feed-next-after-completion entry, and it is only used here.
+                    next_pid = self.launch(job, steer, suffix="steer")
+                    detail += f"redispatched with pre-queued steer brief={Path(steer).name} pid={next_pid}"
+                else:
+                    detail += "not relaunched (no pre-queued steer brief)"
+                detail += f" (note: {note.name})"
+                self.log("STOPPED-NO-PROGRESS", detail)
                 self.save_state()
                 return EXIT_NO_PROGRESS
+            if (tokens or {}).get("source") != "gateway":
+                # Unmeasured is never zero: say the ledger could not speak, once per job, so the
+                # log never claims a consumption check that did not happen.
+                self._note_unmeasured(job, tokens)
 
             self.save_state()
             self._sleep(self.poll_s)
+
+    # ---- clocks and signals --------------------------------------------
+    def tick(self, clock, now, gap_s):
+        """Advance the pause-aware clock. Returns the excluded span in seconds, or None.
+
+        A gap longer than ``gap_s`` between two polls means this officer was not running (the box
+        was suspended, frozen or unreachable). That span is EXCLUDED from both the no-progress
+        clock and ``max_runtime`` -- never counted as the worker idling. A short poll is normal
+        and adds its delta. Pure arithmetic on ``clock``; the caller logs the exclusion."""
+        delta = max(0.0, float(now) - float(clock["last_tick"]))
+        clock["last_tick"] = now
+        if delta > float(gap_s):
+            return delta
+        clock["elapsed"] += delta
+        return None
+
+    def consumption(self, job):
+        """Measured token consumption for one job window, or ``{"source": "unmeasured"}``.
+
+        Read from the WP0 gateway ledger (read-only): ``usage.consumption`` over the job's own
+        token name (``state["usage_token"]``, default ``all``) and window (its log/start time to
+        now). Never inferred from the log; an unreadable ledger says so and is never zero."""
+        cfg = self.state.get("usage") if isinstance(self.state.get("usage"), dict) else {}
+        if not cfg.get("gateway_db"):
+            return {"source": "unmeasured", "reason": "no gateway ledger configured ([usage] gateway_db)"}
+        token = str(self.state.get("usage_token") or CONSUMPTION_TOKEN_DEFAULT)
+        start = self.job_window(job)
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from agentkit import usage as U  # the WP0 reader; read-only by construction
+
+            return U.consumption(cfg["gateway_db"], token_name=token,
+                                 start_epoch=int(start), end_epoch=int(self._clock()))
+        except Exception as exc:  # noqa: BLE001 - accounting must never stop the watch
+            return {"source": "unmeasured", "reason": f"ledger read failed ({type(exc).__name__})"}
+        finally:
+            try:
+                sys.path.pop(0)
+            except (IndexError, ValueError):
+                pass
+
+    def job_window(self, job):
+        """Start epoch of this job's window: its log's mtime, else now (never invented).
+
+        The steer redispatch appends to a separate ``<job>.steer.log``; the original ``<job>.log``
+        keeps its creation time, so the window of every run (initial + steer) stays covered."""
+        for name in ("log", "steer.log"):
+            p = self.work_dir / f"{job}.{name}"
+            try:
+                return os.stat(p).st_mtime
+            except OSError:
+                continue
+        return self._clock()
+
+    @staticmethod
+    def consumption_grew(now_tokens, before):
+        """Did MEASURED consumption grow? Two unmeasured readings never count as growth."""
+        if not isinstance(now_tokens, dict) or now_tokens.get("source") != "gateway":
+            return False
+        if not isinstance(before, dict) or before.get("source") != "gateway":
+            return True  # first measured reading after an unmeasured one is progress
+        return int(now_tokens.get("tokens") or 0) > int(before.get("tokens") or 0)
+
+    @staticmethod
+    def measured_zero(tokens):
+        """True only when the ledger says this job consumed nothing. Unmeasured is NOT zero."""
+        return (isinstance(tokens, dict) and tokens.get("source") == "gateway"
+                and int(tokens.get("tokens") or 0) == 0)
+
+    def _note_unmeasured(self, job, tokens):
+        seen = self.state.setdefault("_unmeasured_noted", {})
+        if seen.get(job):
+            return
+        seen[job] = True
+        self.log("CONSUMPTION", f"unmeasured: {tokens.get('reason')}; progress falls back to "
+                                "log growth and repo activity")
+
+    # ---- steer queue + restart requests --------------------------------
+    def take_steer(self, job):
+        """Pop the manager's PRE-QUEUED steer brief for this job, or None.
+
+        Distinct from ``queue``: ``queue`` is feed-next-after-completion (started only when the
+        active job finishes); ``steer`` is steer-on-stall (used only after a hard stop). Both
+        entries are plain brief paths; this is the documented shape."""
+        steer = self.state.get("steer") if isinstance(self.state.get("steer"), dict) else {}
+        brief = steer.pop(job, None)
+        if brief and Path(brief).exists():
+            return brief
+        if brief:
+            self.log("REFUSED", f"queued steer brief missing: {Path(brief).name}")
+        return None
+
+    def request_group_restart(self, gid, job, reason):
+        """Write RESTART_REQUESTED into a group's state (the officer's only group restart path).
+
+        Shape and rules live in ``agentkit.groups.request_restart``; the write takes the group's
+        own lock so a scheduler round never sees a half-written state."""
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from agentkit import groups as G
+
+            gdir = G.group_dir(gid)
+            with G.locked(gdir):
+                state = G.load_state(gid)
+                sid = None
+                for sub_id, sub in state["subtasks"].items():
+                    if sub.get("task_id") == job or sub_id == job or job.endswith(sub_id):
+                        sid = sub_id
+                        break
+                if sid is None:
+                    sid = next((s for s, x in state["subtasks"].items()
+                                if x.get("status") == "running"), None)
+                if sid is None:
+                    self.log("RESTART-REQUESTED", f"group={gid}: no running subtask to restart")
+                    return None
+                entry = G.request_restart(state, sid, reason=reason)
+                G.save_state(gdir, state)
+                G._event(gdir, "restart_requested", subtask=sid, attempt=entry["attempt"],
+                         reason=entry["reason"])
+                return entry
+        except Exception as exc:  # noqa: BLE001 - a failed request must never crash the watch
+            self.log("RESTART-REQUESTED", f"group={gid}: could not write request "
+                                          f"({type(exc).__name__})")
+            return None
+        finally:
+            try:
+                sys.path.pop(0)
+            except (IndexError, ValueError):
+                pass
+
+    def watch_group(self):
+        """Read-only group watch: report terminal/partial and per-subtask deaths once each.
+
+        SSH/box unreachable is never a death (``tick`` excludes the gap; this method only reads
+        disk and never launches). A group whose subtasks are all terminal logs one ``GROUP`` line.
+        """
+        gid = self.state.get("group")
+        if not gid:
+            return
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from agentkit import groups as G
+
+            state = G.load_state(gid)
+        except Exception:  # noqa: BLE001 - an unreadable group is reported once, never fatal
+            self._note_group(gid, {"status": "unreadable"})
+            return
+        finally:
+            try:
+                sys.path.pop(0)
+            except (IndexError, ValueError):
+                pass
+        deaths = {sid: sub.get("reason") for sid, sub in state["subtasks"].items()
+                  if sub.get("status") == "failed"}
+        seen = self.state.setdefault("_group_deaths", {})
+        for sid, why in deaths.items():
+            if sid not in seen:
+                seen[sid] = True
+                self.log("GROUP-DEATH", f"group={gid} subtask={sid} {str(why or '')[:120]}")
+        status = state.get("status")
+        if status in ("done", "partial", "failed"):
+            self._note_group(gid, {"status": status,
+                                   "counts": G._counts({s: x.get("status")
+                                                        for s, x in state["subtasks"].items()})})
+
+    def _note_group(self, gid, summary):
+        seen = self.state.setdefault("_group_seen", {})
+        if seen.get(gid) == summary:
+            return
+        seen[gid] = summary
+        self.log("GROUP", f"group={gid} status={summary.get('status')} "
+                          f"counts={summary.get('counts') or {}}")
 
     def _feed_next(self):
         st = self.state

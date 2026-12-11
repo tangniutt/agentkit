@@ -123,6 +123,11 @@ ERRORS: dict = {
                         "see agentkit manual group create; a review follows a write subtask"),
     "AK-GROUP-REVIEW": ("a review subtask is not attached to one write branch, or a branch has two reviews",
                         "point 'after' at exactly one write subtask; 0.3.0 allows one review per branch"),
+    # C-26 WP6 slice 5: explore auto-insertion cannot fit
+    "AK-GROUP-EXPLORE": ("an inserted explore parent would exceed budget.max_tasks",
+                         "split the group, pin 1-3 paths on the subtask, or set [groups] explore_auto=false"),
+    "AK-GROUP-RESTART": ("a subtask exhausted its restart cap (RESTART_REQUESTED consumed)",
+                         "inspect the subtask's task and logs; re-create the group to retry"),
 }
 
 _RULES = [

@@ -313,7 +313,10 @@ def test_the_task_pack_puts_the_parent_report_in_the_resume_zone_not_must_inject
 
 
 def test_group_without_a_parent_handover_changes_nothing(tmp_path, group_home, fake_tasks):
-    gid = _create(tmp_path, _spec({"id": "a", "goal": "only"}))
+    # a pathless write gets an inserted explore parent (slice 5), so the WRITE is dispatched in
+    # a later round; the point here is that nothing is routed to it when it has no handover.
+    gid = _create(tmp_path, _spec({"id": "a", "goal": "only",
+                                   "paths": ["src/a.py"]}))
     child = fake_tasks.created[0]
     assert "dispatch_context" not in child and child["goal"] == "only"
     assert G.status(gid)["subtasks"][0]["task"] == child["id"]

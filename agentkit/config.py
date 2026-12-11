@@ -106,6 +106,22 @@ readonly_cpus = 0.5
 readonly_pids = 128
 max_parallel = 2
 handover_tokens = 900  # cap of the parent report a group child gets in its resume zone (0 = header only)
+# C-26 WP6 slice 5: perform the explore insertion at create; spread subtasks over >=2 HEALTHY
+# supplier aliases (health measured from the [usage] gateway ledger; never invented). With no
+# aliases listed the default path pins each subtask's declared alias, exactly as before.
+explore_auto = true
+supplier_aliases = []  # e.g. ["DeepSeek-V4.1-Flash-TR", "DeepSeek-V4.1-Flash"]
+alias_window_s = 21600  # health window (6 h) of gateway-measured requests per alias
+alias_min_requests = 5  # fewer measured requests -> declared-healthy, and the record says so
+alias_min_success = 0.9  # measured success ratio at or above this counts as healthy
+restart_cap = 2        # reserve funded restarts per subtask (RESTART_REQUESTED)
+# C-26 WP6 slice 5, item 4: reserve split and per-subtask weight shares of the token budget.
+budget_reserve_pct = 15.0   # share of budget.token_budget held for restart caps
+budget_alarm_pct = 80.0     # crossing this records an ALARM event; never a stop
+weight_explore = 0.5        # readonly helpers: explore/review/readonly share
+weight_write = 1.0
+weight_multifile = 1.5      # a write touching more than weight_multifile_paths paths
+weight_multifile_paths = 3
 
 [codeintel]
 backend = "auto"        # auto | builtin | xerj
@@ -251,7 +267,22 @@ _RULES = {
                "handover_tokens": ("nonnegative_int", "an integer >= 0"),
                # C-26 WP6 slice 4: routed evidence-pack cap and the explore trigger's path limit.
                "evidence_tokens": ("nonnegative_int", "an integer >= 0"),
-               "explore_path_limit": ("nonnegative_int", "an integer >= 0")},
+               "explore_path_limit": ("nonnegative_int", "an integer >= 0"),
+               # C-26 WP6 slice 5: auto-insert an explore parent at create, supplier alias
+               # spreading (round-robin only with >=2 healthy aliases) and restart caps.
+               "explore_auto": ("bool", "a boolean"),
+               "supplier_aliases": ("str_list", "a list of non-empty strings"),
+               "alias_window_s": ("positive_int", "a positive integer"),
+               "alias_min_requests": ("nonnegative_int", "an integer >= 0"),
+               "alias_min_success": ("nonnegative_number", "a number >= 0"),
+               "restart_cap": ("nonnegative_int", "an integer >= 0"),
+               # C-26 WP6 slice 5, item 4: group token reserve and per-subtask weight shares.
+               "budget_reserve_pct": ("nonnegative_number", "a number >= 0"),
+               "budget_alarm_pct": ("nonnegative_number", "a number >= 0"),
+               "weight_explore": ("nonnegative_number", "a number >= 0"),
+               "weight_write": ("nonnegative_number", "a number >= 0"),
+               "weight_multifile": ("nonnegative_number", "a number >= 0"),
+               "weight_multifile_paths": ("nonnegative_int", "an integer >= 0")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
                 for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
@@ -471,6 +502,22 @@ GROUP_DEFAULTS = {
     # owner-approved explore trigger ("no evidence, paths empty or more than this many").
     "evidence_tokens": 600,
     "explore_path_limit": 3,
+    # C-26 WP6 slice 5: perform the explore insertion at create (owner rule; switchable off),
+    # supplier spreading only with >=2 healthy aliases, and the restart cap drawn from reserve.
+    "explore_auto": True,
+    "supplier_aliases": [],
+    "alias_window_s": 6 * 3600,
+    "alias_min_requests": 5,
+    "alias_min_success": 0.9,
+    "restart_cap": 2,
+    # C-26 WP6 slice 5, item 4: the group token budget splits this share into RESERVE (restart
+    # caps draw from it); per-subtask caps come from weight shares of the non-reserve pool.
+    "budget_reserve_pct": 15.0,
+    "budget_alarm_pct": 80.0,
+    "weight_explore": 0.5,
+    "weight_write": 1.0,
+    "weight_multifile": 1.5,
+    "weight_multifile_paths": 3,
     "reserve_mib": 1843,
     "write_worker_mib": 2048,
     "write_worker_cpus": 1.5,
@@ -490,6 +537,20 @@ def group_settings(cfg: dict) -> dict:
     out = dict(GROUP_DEFAULTS)
     for key, default in GROUP_DEFAULTS.items():
         value = raw.get(key)
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                out[key] = value
+            continue
+        if isinstance(default, str):
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
+            continue
+        if isinstance(default, list):
+            # C-26 WP6 slice 5: supplier aliases are names; an empty or malformed list keeps []
+            # so the default path (pin each subtask's declared alias, or no alias at all) holds.
+            if isinstance(value, list) and all(isinstance(x, str) and x.strip() for x in value):
+                out[key] = [x.strip() for x in value]
+            continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
         if value > 0 or (key in ("reserve_mib", "handover_tokens") and value == 0):

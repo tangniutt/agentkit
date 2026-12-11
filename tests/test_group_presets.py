@@ -366,9 +366,12 @@ def test_group_check_reports_serialisation_explore_trigger_and_budget_shape(tmp_
     out = _run_check(tmp_path, spec)
     assert [e["reason"] for e in out["serialized"]] == ["paths-overlap"]
     assert out["serialized"][0]["before"] == "b" and out["serialized"][0]["after"] == "a"
-    # the trigger names w3 (4 paths > limit 3) and the two pathless writes would be named too
-    cands = {c["subtask"] for c in out["explore_would_insert"]}
+    # the trigger inserts w3's explore parent (4 paths > limit 3); the two pinned writes do not.
+    # Slice 5 performs the insertion, so `check` reports it as performed (`explore_inserted`).
+    cands = {c["subtask"] for c in out["explore_inserted"]}
     assert "w3" in cands and "a" not in cands and "b" not in cands
+    assert any(r["id"] == "explore-w3" and r.get("inserted") == "explore-trigger"
+               for r in out["subtasks"])
     # a stale pack re-opens the trigger; a fresh one leaves it closed
     root = _git_repo(tmp_path / "g")
     fresh = E.make_pack(root, "ex", [{"file": "a.py", "line": 1, "claim": "c"}])

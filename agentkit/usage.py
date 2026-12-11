@@ -143,3 +143,150 @@ def task_window(task: dict, end_epoch=None) -> tuple:
     except (TypeError, ValueError):
         return None, None
     return start, max(start, end)
+
+
+# ---------------------------------------------------------------- C-26 WP6 slice 5: signal sources
+
+
+def _ledger_path(db_path) -> tuple:
+    """``(path, reason)`` for the read-only ledger: an existing file, else ``(None, why)``."""
+    raw_path = str(db_path or "").strip()
+    if not raw_path:
+        return None, "no gateway database configured ([usage] gateway_db)"
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        return None, "gateway database not found"
+    return path, ""
+
+
+def _query(db_path, sql: str, params: tuple) -> tuple:
+    """``(rows, reason)`` from the read-only ledger; a failure is a reason, never an exception."""
+    path, why = _ledger_path(db_path)
+    if path is None:
+        return None, why
+    con = None
+    try:
+        con = _open_read_only(path)
+        return con.execute(sql, params).fetchall(), ""
+    except sqlite3.Error as e:
+        return None, f"gateway database unreadable: {e}"
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def consumption(db_path, *, token_name: str, start_epoch, end_epoch) -> dict:
+    """Tokens a gateway ACCEPTED for one task window, whatever model the rows name.
+
+    This is the duty officer's "is the worker alive?" signal: a worker burning tokens slowly is
+    alive even when it has written no file for hours. Deliberately wider than
+    :func:`task_usage` -- a handoff may change the model mid-window, and attributing by token +
+    window is exactly what the dispatcher already knows. Returns ``{"source": "gateway",
+    "tokens": p + c, "prompt_tokens": p, "completion_tokens": c, "requests": n, "window": {...}}``
+    or ``{"source": "unmeasured", "reason": ...}``. Never writes and never creates the database.
+    """
+    token_name = str(token_name or "").strip()
+    if not token_name:
+        return _unmeasured("no gateway token name recorded")
+    try:
+        start, end = int(start_epoch), int(end_epoch)
+    except (TypeError, ValueError):
+        return _unmeasured("window is unknown")
+    if end < start:
+        return _unmeasured("window is invalid")
+    rows, why = _query(
+        db_path,
+        "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COUNT(*) "
+        "FROM logs WHERE token_name = ? AND created_at BETWEEN ? AND ?",
+        (token_name, start, end),
+    )
+    if rows is None:
+        return _unmeasured(why)
+    prompt, completion, requests = (int(x or 0) for x in rows[0])
+    return {"source": SOURCE, "tokens": prompt + completion, "prompt_tokens": prompt,
+            "completion_tokens": completion, "requests": requests,
+            "window": {"start": start, "end": end}}
+
+
+def alias_health(db_path, aliases, *, window_s: int = 6 * 3600, now=None,
+                 min_requests: int = 5, min_success: float = 0.9) -> list:
+    """Per-alias health from the gateway ledger, labelled MEASURED or DECLARED -- never invented.
+
+    An alias is a gateway model id (``[groups] supplier_aliases``). A row belongs to it when
+    ``model_name`` matches; it SUCCEEDED when ``other.stream_status.status`` is ``ok`` and failed
+    when it is ``error`` (new-api writes that field per request). Fewer than ``min_requests``
+    measured rows is not evidence of health in either direction, so the alias is reported
+    ``declared-healthy`` with the count that was too small; only measured rows can mark an alias
+    unhealthy. Returns one record per alias, same order:
+    ``{alias, healthy, source: "measured"|"declared", requests, ok, failed, success}``.
+    """
+    names = [str(a) for a in aliases or [] if str(a).strip()]
+    if not names:
+        return []
+    end = int(float(time.time() if now is None else now))
+    start = end - max(1, int(window_s))
+    marks = {name: (0, 0) for name in names}
+    why = ""
+    path, reason = _ledger_path(db_path)
+    if path is not None:
+        con = None
+        try:
+            con = _open_read_only(path)
+            placeholders = ",".join("?" for _ in names)
+            rows = con.execute(
+                f"SELECT model_name, other FROM logs WHERE model_name IN ({placeholders}) "
+                "AND created_at BETWEEN ? AND ?",
+                (*names, start, end),
+            ).fetchall()
+        except sqlite3.Error as e:
+            rows, why = None, f"gateway database unreadable: {e}"
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+    else:
+        rows, why = None, reason
+    if rows is not None:
+        for model_name, other in rows:
+            status = None
+            if isinstance(other, str) and other.strip():
+                try:
+                    data = json.loads(other)
+                except (ValueError, RecursionError):
+                    data = None
+                if isinstance(data, dict):
+                    stream = data.get("stream_status")
+                    status = stream.get("status") if isinstance(stream, dict) else None
+            if status is None:
+                continue  # a row that cannot say whether it succeeded is not evidence either way
+            ok, failed = marks[str(model_name)]
+            marks[str(model_name)] = (ok + (1 if status == "ok" else 0),
+                                      failed + (0 if status == "ok" else 1))
+    out = []
+    for name in names:
+        ok, failed = marks[name]
+        requests = ok + failed
+        rec = {"alias": name, "requests": requests, "ok": ok, "failed": failed}
+        if requests < max(1, int(min_requests)):
+            # Not enough measured rows: report it as declared-healthy, and say so. Zero-padding
+            # this to "measured healthy" would be inventing a number the ledger never had.
+            rec.update({"healthy": True, "source": "declared",
+                        "why": f"{requests} measured requests in {int(window_s)}s "
+                               f"(below {int(min_requests)}); declared healthy"})
+        else:
+            ratio = ok / requests
+            rec.update({"healthy": ratio >= float(min_success), "source": "measured",
+                        "success": round(ratio, 4),
+                        "why": f"{ok}/{requests} measured requests ok" +
+                               ("" if ratio >= float(min_success) else f" (below {min_success})")})
+        out.append(rec)
+    if why:
+        # The ledger itself was unreadable: every alias is declared, and the record names why.
+        for rec in out:
+            rec["why"] = f"{rec['why']}; ledger unreadable ({why})"
+    return out
