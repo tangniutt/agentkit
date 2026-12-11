@@ -1444,8 +1444,11 @@ def explore_id(sid: str) -> str:
     return f"{EXPLORE_PREFIX}{sid}"[:32]
 
 
-def _explore_subtask(sid: str, reason: str, settings: dict) -> dict:
-    """The inserted explore subtask, shaped exactly like a declared preset (slice 4's data)."""
+def _explore_subtask(sid: str, reason: str, settings: dict, *, by: str = "explore-trigger") -> dict:
+    """The inserted explore subtask, shaped exactly like a declared preset (slice 4's data).
+
+    ``by`` names who inserted it: the deterministic owner rule (``explore-trigger``) or the
+    advisory decision seat (``decision-explore``, only with the explicit opt-in)."""
     limit = int(settings["explore_path_limit"])
     why = ("no evidence and no paths declared" if not reason else reason)
     return {
@@ -1456,25 +1459,94 @@ def _explore_subtask(sid: str, reason: str, settings: dict) -> dict:
         "model": "", "supplier_alias": "",
         "goal_override": PRESETS["explore"]["goal_hint"] + f" The write subtask '{sid}' follows you "
                          f"and consumes your evidence pack. Trigger: {why} (limit {limit} paths).",
-        "inserted": {"by": "explore-trigger", "for": sid, "reason": "explore-trigger", "why": why},
+        "inserted": {"by": by, "for": sid, "reason": by, "why": why},
     }
 
 
-def _insert_explores(subtasks: dict, definition: dict, settings: dict) -> tuple:
+# ---------------------------------------------------------------- decision seat (advisory)
+
+
+def decision_explore_seat(sub: dict, cfg, *, transport=None, settings: Optional[dict] = None) -> Optional[dict]:
+    """Ask the optional decision seat whether a rule-SKIPPED write subtask should still explore.
+
+    Advisory only, and it can never override the owner rule: the caller consults this only where
+    :func:`evidence.needs_explore` returned False, so a rule-triggered explore is never removed.
+    Returns ``None`` when the seat is disabled (the default: byte-identical behaviour, no
+    transport call). Otherwise a record with the recommendation, its confidence, the threshold
+    and the action taken -- ``record`` (recorded only, the default), ``applied`` (inserted; only
+    with ``[decision] explore_recommend_insert = true`` AND confidence at/above the threshold) or
+    ``escalated`` (the seat could not answer confidently: the deterministic path stands).
+
+    Never raises and never blocks: every failure is an ``unavailable`` record with a reason."""
+    from . import decision as D
+
+    cfg = cfg if isinstance(cfg, dict) else {}
+    s = D.decision_settings(cfg) if settings is None else dict(settings)
+    if not s.get("enabled"):
+        return None
+    goal = str(sub.get("goal") or sub.get("brief_ref") or "").strip()
+    paths = [str(p) for p in sub.get("paths") or [] if str(p).strip()]
+    text = ("A group write subtask was given 1-3 pinned paths, which SKIPS the deterministic "
+            "explore trigger. Judge only whether the goal text implies the worker still needs a "
+            "read-only survey first.\n\n"
+            f"goal:\n{goal[:1500]}\n\npinned paths: {', '.join(paths[:12]) or '(none)'}")
+    questions = {"explore": {"type": "choice",
+                             "instructions": "Should a read-only explore subtask run before this "
+                                             "write subtask? Pick one option with a probability.",
+                             "criteria": {"insert": "run an explore first",
+                                          "skip": "the pinned paths are enough; write directly"}}}
+    result = D.decide(text, questions, cfg=cfg, settings=s, transport=transport)
+    rec = D.labelled(result)
+    rec["reason"] = "decision-explore"
+    rec["routed"] = "recorded only; the deterministic trigger decided"
+    if result.get("status") != "answered":
+        rec["action"] = "escalated"
+        rec["routed"] = "deterministic trigger decides (no explore inserted)"
+        return rec
+    ans = (result.get("answers") or {}).get("explore") or {}
+    rec["recommendation"] = ans.get("top")
+    rec["confidence"] = ans.get("confidence")
+    if not D.confident(result) or ans.get("top") != "insert":
+        # A low-confidence answer is an ESCALATION with the probability that triggered it; a
+        # confident "skip" is recorded like any other confident recommendation (still record-only).
+        rec["action"] = "escalated" if not D.confident(result) else "record"
+        rec["routed"] = "deterministic trigger decides (no explore inserted)"
+        return rec
+    if s.get("explore_recommend_insert"):
+        rec["action"] = "applied"
+        rec["routed"] = "explore inserted (opt-in [decision] explore_recommend_insert=true)"
+    else:
+        rec["action"] = "record"
+        rec["routed"] = ("recommended an explore; not inserted (record-only: set [decision] "
+                         "explore_recommend_insert=true)")
+    return rec
+
+
+def _insert_explores(subtasks: dict, definition: dict, settings: dict, cfg=None,
+                     transport=None) -> tuple:
     """Perform the owner-approved explore trigger at create: a write subtask that needs one gains
     an inserted explore PARENT (explore -> write; the write's original parent, if any, becomes the
     explore's parent, so the single-parent chain is preserved).
 
     Pure apart from ``subtasks``/``definition`` inputs (never mutated). Returns ``(subtasks,
-    inserted, warnings)``; raises ``AK-GROUP-EXPLORE`` when the insertion cannot fit -- a named
-    error telling the manager to split the group or pin 1-3 paths. Never a silent skip, never a
-    silent overflow. Skipped entirely when ``[groups] explore_auto = false`` or when the write
-    subtask already follows an explore on its chain (declared or inserted)."""
+    inserted, warnings, decisions)``; raises ``AK-GROUP-EXPLORE`` when the insertion cannot fit -- a
+    named error telling the manager to split the group or pin 1-3 paths. Never a silent skip, never
+    a silent overflow. Skipped entirely when ``[groups] explore_auto = false`` or when the write
+    subtask already follows an explore on its chain (declared or inserted).
+
+    The optional decision seat is consulted only where this owner rule SKIPS (1-3 pinned paths,
+    fresh evidence): it may RECOMMEND an explore, and inserts one only with the explicit opt-in
+    and a confidence at/above the threshold. Without ``[decision]`` enabled ``decisions`` is
+    empty and the schedule is exactly today's. ``[groups] explore_auto=false`` is the single off
+    switch for the whole engine: neither the rule nor the seat is consulted, and the schedule is
+    today's."""
     from . import evidence as E
 
     inserted, warnings = [], []
     if not settings.get("explore_auto"):
-        return subtasks, inserted, warnings
+        # The owner switch is off: the seat is not consulted either (the deterministic rule --
+        # including its off switch -- decides the whole question).
+        return subtasks, inserted, warnings, []
     out = {sid: {**sub, "after": list(sub["after"])} for sid, sub in subtasks.items()}
     limit = int(settings["explore_path_limit"])
     for sid in list(out):
@@ -1513,17 +1585,66 @@ def _insert_explores(subtasks: dict, definition: dict, settings: dict) -> tuple:
         warnings.append({"code": "AK-GROUP-EXPLORE", "subtask": sid, "explore": eid,
                          "why": f"inserted explore parent (paths empty or more than {limit}); "
                                 f"evidence routes back to '{sid}' when accepted"})
-    return out, inserted, warnings
+    # C-26 WP6 decision seat: advisory only, and ONLY where the owner rule skipped. Asked last so
+    # the deterministic insertions above are never touched; disabled (the default) returns nothing.
+    # A recommendation never inserts unless [decision] explore_recommend_insert=true AND the
+    # confidence is at/above the threshold; an insertion that cannot fit is RECORDED, never raised
+    # (the owner rule is authoritative, the seat never blocks a create).
+    decisions = []
+    for sid in list(out):
+        sub = out[sid]
+        if _family(sub) != "write" or E.needs_explore(sub, None, path_limit=limit):
+            continue
+        cur = sub["after"][0] if sub["after"] else None
+        while cur and cur in out:
+            if out[cur].get("role") == "explore":
+                break
+            cur = out[cur]["after"][0] if out[cur].get("after") else None
+        if cur and cur in out and out[cur].get("role") == "explore":
+            continue
+        rec = decision_explore_seat(sub, cfg, transport=transport)
+        if rec is None:
+            continue
+        rec["subtask"] = sid
+        decisions.append(rec)
+        if rec.get("action") != "applied":
+            warnings.append({"code": "AK-GROUP-DECISION", "subtask": sid,
+                             "why": rec.get("routed") or "decision seat recommendation recorded"})
+            continue
+        eid = explore_id(sid)
+        if eid in out or len(out) + 1 > int(definition["budget"]["max_tasks"]):
+            rec["action"] = "record"
+            rec["routed"] = ("recommendation kept as a record: the insertion does not fit "
+                             "(id collision or budget.max_tasks)")
+            warnings.append({"code": "AK-GROUP-DECISION", "subtask": sid, "why": rec["routed"]})
+            continue
+        parent = sub["after"][0] if sub["after"] else None
+        limit_paths = [p for p in sub.get("paths") or [] if str(p).strip()]
+        ex = _explore_subtask(sid, f"decision seat recommended an explore "
+                                   f"(p={rec.get('confidence')} >= threshold); "
+                                   f"{len(limit_paths)} paths pinned", settings, by="decision-explore")
+        ex["after"] = [parent] if parent else []
+        out[eid] = ex
+        out[sid]["after"] = [eid]
+        inserted.append({"subtask": sid, "explore": eid, "parent": parent, "reason": "decision-explore",
+                         "decision": {"model": rec.get("model"), "confidence": rec.get("confidence"),
+                                      "threshold": rec.get("threshold")}})
+        warnings.append({"code": "AK-GROUP-DECISION", "subtask": sid, "explore": eid,
+                         "why": f"decision seat (preliminary) recommended an explore; inserted with "
+                                f"opt-in [decision] explore_recommend_insert=true"})
+    return out, inserted, warnings, decisions
 
 
-def _schedule_with_explores(spec: dict, settings: dict, allow_overlap: bool) -> tuple:
+def _schedule_with_explores(spec: dict, settings: dict, allow_overlap: bool, cfg=None,
+                            transport=None) -> tuple:
     """``_schedule`` + the performed explore insertion: what create lands AND check reports.
 
     Order matters: insert first, then auto-serialize, so the inserted explore (a readonly helper)
     never takes part in path-overlap serialisation and the write/dependency edges stay correct.
     The group budget's ``max_tasks`` is re-checked against the FINAL size."""
     definition, warnings = validate(spec, settings)
-    subtasks, inserted, more = _insert_explores(definition["subtasks"], definition, settings)
+    subtasks, inserted, more, decisions = _insert_explores(definition["subtasks"], definition,
+                                                           settings, cfg=cfg, transport=transport)
     if inserted:
         # the definition is what state/status read; keep it in sync with what is actually scheduled
         definition = {**definition, "subtasks": subtasks}
@@ -1532,13 +1653,15 @@ def _schedule_with_explores(spec: dict, settings: dict, allow_overlap: bool) -> 
     warnings = list(warnings) + more + [
         {"code": "AK-GROUP-PATHS", "subtask": e["before"], "paths": e["paths"],
          "why": f"paths overlap {e['after']}; serialized to run after it"} for e in edges]
-    return definition, subtasks, edges, warnings, inserted
+    return definition, subtasks, edges, warnings, inserted, decisions
 
 
-def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[Path] = None) -> dict:
+def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[Path] = None,
+           decision_transport=None) -> dict:
     """Validate, auto-serialize overlapping paths, insert needed explores, persist and dispatch once."""
     settings = group_settings(ctx.config)
-    definition, subtasks, edges, warnings, inserted = _schedule_with_explores(spec, settings, allow_overlap)
+    definition, subtasks, edges, warnings, inserted, decisions = _schedule_with_explores(
+        spec, settings, allow_overlap, cfg=ctx.config, transport=decision_transport)
     gid = _new_gid(base)
     gdir = group_dir(gid, base)
     gdir.mkdir(parents=True, exist_ok=True)
@@ -1552,24 +1675,32 @@ def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[
         written.append({**sub_spec, "after": list(subtasks[sid]["after"])})
     for item in inserted:
         ex = subtasks[item["explore"]]
+        by = item.get("reason") or "explore-trigger"
         written.append({"id": ex["id"], "kind": "explore", "role": "explore",
                         "goal": ex["goal_override"], "after": list(ex["after"]),
-                        "inserted": {"by": "explore-trigger", "for": item["subtask"],
-                                     "reason": "explore-trigger"}})
+                        "inserted": {"by": by, "for": item["subtask"], "reason": by}})
     definition_file = {**spec, "subtasks": written}
     atomic_write(gdir / "group.json", json.dumps(redact(definition_file), ensure_ascii=False,
                                                   indent=1).encode("utf-8"))
     state = new_state(gid, {"title": definition["title"], "budget": definition["budget"]},
                       {sid: subtasks[sid] for sid in _topo(subtasks)}, edges, warnings)
     state["inserted_explores"] = inserted
+    if decisions:
+        # C-26 WP6: the advisory seat's opinion, confined to where the owner rule skipped. Every
+        # record is labelled preliminary and names the action taken (record / applied / escalated).
+        state["decision_seats"] = decisions
     save_state(gdir, state)
     _event(gdir, "created", title=definition["title"], subtasks=len(state["subtasks"]),
-           auto_serialized=len(edges), inserted_explores=[i["explore"] for i in inserted] or None)
+           auto_serialized=len(edges), inserted_explores=[i["explore"] for i in inserted] or None,
+           decision_seats=[d.get("action") for d in decisions] or None)
     result = step(ctx, gid, base=base)
-    return {"id": gid, "status": result["status"], "subtasks": len(state["subtasks"]),
-            "auto_serialized": edges, "inserted_explores": inserted,
-            "warnings": warnings, "actions": result["actions"],
-            "next": f"agentkit group wait {gid} --timeout 600" if not result["terminal"] else None}
+    out = {"id": gid, "status": result["status"], "subtasks": len(state["subtasks"]),
+           "auto_serialized": edges, "inserted_explores": inserted,
+           "warnings": warnings, "actions": result["actions"],
+           "next": f"agentkit group wait {gid} --timeout 600" if not result["terminal"] else None}
+    if decisions:
+        out["decision_seats"] = decisions   # only when the seat is enabled (byte-identical otherwise)
+    return out
 
 
 CHECK_CHARS = 1500 * 4  # `group check` reports within the same <=1500 token budget as status
@@ -1622,7 +1753,7 @@ def _check_explores(subtasks: dict, settings: dict, evidence: Optional[dict] = N
     return out
 
 
-def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
+def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, decision_transport=None) -> dict:
     """Validate and REPORT a definition without creating state or dispatching anything.
 
     Same validator, same auto-serialisation, the same PERFORMED explore insertion and the same
@@ -1634,7 +1765,8 @@ def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
     from . import isolation
 
     settings = group_settings(ctx.config)
-    definition, subtasks, edges, warnings, inserted = _schedule_with_explores(spec, settings, allow_overlap)
+    definition, subtasks, edges, warnings, inserted, decisions = _schedule_with_explores(
+        spec, settings, allow_overlap, cfg=ctx.config, transport=decision_transport)
     envelope = isolation.envelope(isolation.host_mem_mib(), isolation.host_cpus(), ctx.config.get("groups"))
     now, queued = _simulate(subtasks, envelope, settings)
     rows = []
@@ -1668,6 +1800,13 @@ def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False) -> dict:
            "explore_inserted": inserted,
            "explore_auto": bool(settings.get("explore_auto")),
            "budget": budget}
+    if decisions:
+        # One short row per advisory answer: the decision output stays inside the <=1500-token
+        # `group check` budget (the full records live on the state `create` writes).
+        out["decision_seats"] = [
+            {k: d.get(k) for k in ("subtask", "action", "recommendation", "confidence", "model")
+             if d.get(k) is not None}
+            for d in decisions[:8]]
     if env_fit_missing(envelope):
         out["warnings"] = list(out["warnings"]) + [{
             "code": "AK-GROUP-ENVELOPE", "why": "this host reports no post-reserve capacity; "
@@ -1750,6 +1889,13 @@ def _status_view(state: dict, gid: str) -> dict:
         out["aliases"] = {k: a[k] for k in ("source", "mode", "healthy", "why") if a.get(k) is not None}
     if state.get("inserted_explores"):
         out["inserted_explores"] = [i["explore"] for i in state["inserted_explores"]]
+    if state.get("decision_seats"):
+        # C-26 WP6: one short row per advisory seat answer (never anything binding). A recommendation
+        # that was not applied says so; the deterministic rule is the reason the schedule is what it is.
+        out["decision_seats"] = [
+            {k: d.get(k) for k in ("subtask", "action", "recommendation", "confidence", "model",
+                                   "routed") if d.get(k) is not None}
+            for d in state["decision_seats"][:8]]
     if state.get("auto_serialized"):
         out["serialized"] = [f"{e['after']}->{e['before']}" for e in state["auto_serialized"]]
     nxt = [f"agentkit task status {r['task']}" for r in rows
@@ -1784,6 +1930,18 @@ def _shrink(data: dict) -> bool:
         return True
     if data.get("serialized") and len(data["serialized"]) > 1:
         data["serialized"] = data["serialized"][:1]
+        return True
+    if data.get("decision_seats"):
+        # Advisory rows shrink before anything the manager needs (status, why, next): halve, then
+        # drop. The full records stay on the state file and in `group check`'s output.
+        seats = data["decision_seats"]
+        if len(seats) > 4:
+            data["decision_seats"] = seats[:4]
+            return True
+        if len(seats) > 1:
+            data["decision_seats"] = seats[:1]
+            return True
+        data.pop("decision_seats", None)
         return True
     if (data.get("budget") or {}).pop("reclaim_unmeasured", None) is not None:
         return True

@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1706 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4845 tokens).
+JSON form: `agentkit manual` (overview, ~1689 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4822 tokens).
 
 ## Quick start (supervisor)
 
@@ -15,24 +15,25 @@ JSON form: `agentkit manual` (overview, ~1706 tokens), `agentkit manual <command
 3. `agentkit task create 'GOAL' --check 'pytest -q' --budget-tokens N`
 4. `agentkit task wait ID --timeout 600`
 5. pass -> merge; needs_review -> diff; fail -> checks/logs
-6. paused -> resume; done -> task clean; group: group create|wait
+6. paused -> resume; done -> clean; group: group create|wait
 
 ## Direct vs delegate mode
 
 - **direct**: you read/edit/run; your tokens. Small edits, hard reasoning, failing workers.
-- **delegate**: task create: a cheap worker spends its worktree tokens; you pay ~200-600 (worker 42k-70k).
-- **hybrid**: hard part direct, rest delegated; trust the verifier, not the claim.
+- **delegate**: task create: a cheap worker spends its tokens; you pay ~200-600 (worker 42k-70k).
+- **hybrid**: hard part direct, rest delegated; trust the verifier, not claims.
 - **group**: group create: parallel subtasks; dependents wait for ACCEPTED parents.
 
 ## Budget and safety rules
 
 - keys: store the env var NAME only (--key-env); values redacted, never printed
-- feedback only drafts (posted:false); ask before filing; no secrets/private code
-- uninstall is a dry run unless --yes; never touches source or git history
-- workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo, rm -rf, .env
-- scripts: --script grant; ungranted/unverified/edited -> refused; edits checkpointed
+- feedback only drafts (posted:false); ask first; no secrets or private code
+- uninstall is dry-run unless --yes; never touches source or history
+- workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo
+- scripts: --script grant; ungranted/unverified/edited refused; checkpointed
 - money: --budget-tokens/usd/minutes; usd needs --price-in/out
 - language: chat follows the user; records English; --goal-summary-en adds one
+- decision: off; advisory; free tier: public data only
 
 ## Recovering from common errors
 
@@ -58,7 +59,7 @@ Every command can also fail with `AK-USAGE`, `AK-CONFIG`, `AK-INTERNAL`. Full re
 
 ## Output compression
 
-C-08: run/check output filtered per command (data.filtered); error/fail/assert lines are never dropped; raw: logs RUN --raw; repeats -> same_as_turn.
+C-08: run/check output filtered (data.filtered); error/fail/assert lines kept; raw: logs RUN --raw; repeats -> same_as_turn.
 
 ## Side-effect legend
 

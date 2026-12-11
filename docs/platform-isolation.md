@@ -117,3 +117,62 @@ to the reserve; an unmeasured subtask reclaims nothing and is recorded. Crossing
 `group check` show the reserve shape. Nothing is predicted or queued by estimated cost.
 
 Racing (best-of-n) remains out of 0.3.0, as the baseline defers it.
+
+## Decision seats (C-26 WP6): advisory, off by default
+
+A **decision seat** asks an optional structured-decision model one question per seat and receives
+a calibrated probability per named option (`agentkit/decision.py`, stdlib `urllib` only). The seat
+is generic: the reference configuration is a Gemini Decision 1 endpoint
+(`POST /v1beta/decisions`, model `gemini-decision-1`), but any endpoint that speaks the same
+request shape works. AgentKit stays provider-agnostic and offline by default.
+
+**Off by default.** `[decision] enabled = false` is the default; a config without the table, or
+with it disabled, produces byte-identical output and makes no transport call. Any failure --
+disabled, no key, HTTP error, timeout, malformed answer, an answer naming an option the question
+did not offer -- returns a labelled `unavailable` result with a reason. A seat degrades to today's
+behaviour, never blocks a job and never guesses. Transport is injectable, so the test suite never
+opens a socket.
+
+**Keys are names.** `[decision] key_env` is the NAME of the environment variable holding the key.
+The key is read at call time, sent only in an authorization header, and never written to config,
+code, records, logs or tests. The settings a diagnostic prints carry `key_env` and `key_present`
+(a boolean), never a value.
+
+**FREE-TIER DATA WARNING.** A free tier may use submitted content to improve the provider's
+products. Configure a decision seat only for PUBLIC project content. Never send private repository
+content, credentials, customer data or anything under NDA to a free-tier decision endpoint.
+
+The three seats are **advisory only**: acceptance stays with the manager, the officer's limits are
+unchanged (no contract/scope edits, no merge/release/push, no alias reassignment, screen
+preliminary) and every record is labelled preliminary.
+
+* **Officer pre-screen** (`duty/officer.py`). When a worker completes and `[decision]` is enabled,
+  the officer asks `complete` / `next_step` questions over the worker's seven-field report BEFORE
+  the generative screen. A high-confidence "complete" still gets the generative screen -- the
+  decision never replaces it and never declares acceptance. A low-confidence answer (below
+  `confidence_threshold`, default 0.8) or a `send_back` top choice is recorded as an escalation
+  in the handover log (`DECISION-ESCALATE`, with the probability that triggered it) for the
+  manager. The verdict is recorded on the state as `decision`, labelled preliminary.
+* **Explore trigger** (`agentkit/groups.py`). The deterministic `evidence.needs_explore` rule
+  stays authoritative: a rule-triggered explore is NEVER removed by a decision answer. Where the
+  rule SKIPS (1-3 pinned paths, fresh evidence) the seat is consulted on goal-text semantics and
+  may RECOMMEND an explore. Insertion happens only when `[decision] explore_recommend_insert=true`
+  (default false = record-only) AND confidence is at/above the threshold; the recommendation,
+  confidence and action taken are recorded in group state (`decision_seats`) and warnings with
+  reason `decision-explore`.
+* **Tool selection** (`agentkit/pack.py`). The pack tools zone keeps mandatory tools
+  unconditionally and BM25 as the baseline. An enabled seat may rank the BM25 candidate set for
+  the task goal; the ranking is recorded in the pack manifest (`manifest["tools"]["decision"]`:
+  model, top choice, confidence, applied or record-only). It is applied only with
+  `[decision] tool_rank_apply=true` (default false), and even then it may only reorder/select
+  WITHIN the candidate set: a mandatory tool is never dropped and no tool outside the catalog is
+  ever added.
+
+**Escalation discipline everywhere.** A confidence below the threshold escalates to the existing
+path (generative screen / manager / deterministic rule), recorded as `escalated` with the
+probability that triggered it. No seat ever silently acts on a low-confidence answer. A recorded
+recommendation that was not applied is a named `AK-GROUP-DECISION` warning.
+
+**One off switch.** `[groups] explore_auto=false` turns the whole explore engine off: neither
+the deterministic trigger nor the decision seat is consulted, so a group created with it behaves
+exactly as one without `[decision]` at all.

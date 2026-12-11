@@ -521,7 +521,72 @@ def selection_query(t: dict) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def select_tools(cfg: dict, task: dict, backend: str = "", root=None) -> dict:
+def _tool_selection_seat(cfg: dict, task: dict, backend: str, mandatory: list, optional: list,
+                         transport=None) -> Optional[dict]:
+    """C-26 WP6 tool-selection seat: ADVISORY ranking of the BM25 candidate set.
+
+    Mandatory tools (named in the goal/checks, or explicitly granted) are kept unconditionally and
+    BM25 remains the baseline. An enabled seat may only RANK the ``optional`` candidates; its
+    ranking is recorded in the pack manifest as ``manifest["tools"]["decision"]`` (model, top
+    choice, confidence, applied or record-only). It is APPLIED only with
+    ``[decision] tool_rank_apply = true`` AND a confidence at/above the threshold, and even then
+    it can only reorder/select WITHIN the candidate set: a mandatory tool is never dropped and a
+    tool outside the catalog is never added.
+
+    Returns ``None`` when the seat is disabled (the default: byte-identical selection). Otherwise
+    ``{"model", "top", "confidence", "threshold", "action", "routed", "ranked"?}`` where
+    ``ranked`` is the applied key order (only when ``action == "applied"``). Never raises."""
+    from . import decision as D
+
+    s = D.decision_settings(cfg)
+    if not s.get("enabled"):
+        return None
+    cands = [k for k, _row in optional]
+    if not cands:
+        return None
+    labels = [f"{server}:{name}" for server, name in cands]
+    text = ("Rank the candidate tools for this task. Keep the order that best serves the goal; "
+            "this ranking is advisory only and can never add a tool or remove a mandatory one.\n\n"
+            f"goal:\n{str(task.get('goal_original') or task.get('goal') or '')[:1200]}\n\n"
+            "candidates:\n" + "\n".join(labels[:24]))
+    questions = {"tool": {"type": "choice",
+                          "instructions": "Which single candidate best serves the goal first?",
+                          "criteria": {label: "candidate" for label in labels[:24]}}}
+    result = D.decide(text, questions, cfg=cfg, settings=s, transport=transport)
+    rec = D.labelled(result)
+    rec["reason"] = "decision-tool-rank"
+    if result.get("status") != "answered":
+        rec["action"] = "escalated"
+        rec["routed"] = "BM25 baseline kept (no answer)"
+        return rec
+    ans = (result.get("answers") or {}).get("tool") or {}
+    rec["top"] = ans.get("top")
+    rec["confidence"] = ans.get("confidence")
+    if not D.confident(result):
+        rec["action"] = "escalated"
+        rec["routed"] = "BM25 baseline kept (confidence below threshold)"
+        return rec
+    top_label = str(ans.get("top") or "")
+    top_key = next((k for k in cands if f"{k[0]}:{k[1]}" == top_label), None)
+    if top_key is None:  # the answer named a tool outside the candidate set: refuse to apply
+        rec["action"] = "record"
+        rec["routed"] = "BM25 baseline kept (answer names a tool outside the candidate set)"
+        return rec
+    if not s.get("tool_rank_apply"):
+        rec["action"] = "record"
+        rec["routed"] = ("recommended a top tool; not applied (record-only: set [decision] "
+                         "tool_rank_apply=true)")
+        return rec
+    # Apply WITHIN the candidate set: the chosen candidate moves to the front of the optional
+    # order; mandatory tools keep their (earlier) slots and nothing else is touched.
+    ranked = [top_key] + [k for k in cands if k != top_key]
+    rec["action"] = "applied"
+    rec["routed"] = "candidate order re-ranked (mandatory tools untouched)"
+    rec["ranked"] = [f"{s_}:{n}" for s_, n in ranked]
+    return rec
+
+
+def select_tools(cfg: dict, task: dict, backend: str = "", root=None, decision_transport=None) -> dict:
     """Choose the tools a task needs (C-26 WP1). Pure given (cfg, task, catalog, backend).
 
     Mandatory: tools named directly in the goal/checks, and tools the task was explicitly
@@ -607,12 +672,24 @@ def select_tools(cfg: dict, task: dict, backend: str = "", root=None) -> dict:
                 mandatory.append((key, row))
             else:
                 optional.append((key, row))
+        # C-26 WP6 tool-selection seat: ADVISORY ranking of the BM25 candidate set. Disabled (the
+        # default) returns None and the order below is exactly the BM25 baseline. Applied only with
+        # the opt-in AND a high-confidence answer, and only within the candidate set.
+        seat = _tool_selection_seat(cfg, task, backend, mandatory, optional,
+                                    transport=decision_transport)
+        if seat is not None and seat.get("action") == "applied" and seat.get("ranked"):
+            rank = {label: i for i, label in enumerate(seat["ranked"])}
+            opt_order = sorted(optional,
+                               key=lambda kr: (rank.get(f"{kr[0][0]}:{kr[0][1]}", len(rank)),
+                                               kr[0][0], kr[0][1]))
+        else:
+            opt_order = sorted(optional, key=lambda o: (-o[1]["score"], o[0][0], o[0][1]))
         used = 0
         for key, row in sorted(mandatory, key=lambda kr: (kr[0][0], kr[0][1])):
             selected.append(key)
             used += row["tokens"]
         picked = 0
-        for key, row in sorted(optional, key=lambda o: (-o[1]["score"], o[0][0], o[0][1])):
+        for key, row in opt_order:
             if picked >= top_k:
                 dropped.append({**{k: v for k, v in row.items() if k != "why"}, "reason": "top_k"})
                 continue
@@ -640,7 +717,7 @@ def select_tools(cfg: dict, task: dict, backend: str = "", root=None) -> dict:
         rows.append({"server": server, "tool": name, "score": round(float(scores.get((server, name)) or 0.0), 4),
                      **({"signature": entry.get("signature")} if entry.get("signature") else {}),
                      "tokens": int(entry.get("schema_tokens") or 0)})
-    return {"selected": [{"server": r["server"], "tool": r["tool"], "score": r["score"],
+    out = {"selected": [{"server": r["server"], "tool": r["tool"], "score": r["score"],
                           "tokens": r["tokens"], **({"signature": r["signature"]} if r.get("signature") else {})}
                          for r in rows],
             "by_server": by_server, "scores": scores, "selected_tokens": selected_tokens,
@@ -648,6 +725,11 @@ def select_tools(cfg: dict, task: dict, backend: str = "", root=None) -> dict:
             "dropped": dropped, "mode": mode, "budget": budget, "top_k": top_k,
             "defer_threshold": threshold, "native_excluded": external,
             "backend": backend or None, "query_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest()[:16]}
+    if mode == "select" and seat is not None:
+        # Recorded only when the seat was enabled (byte-identical selection otherwise). Never
+        # binding: `selected`/`dropped` above are the effective answer.
+        out["decision"] = seat
+    return out
 
 
 def tool_directory(cfg: dict, task: dict, root) -> str:
@@ -724,7 +806,7 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
 
 
 def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
-          force: Optional[bool] = None) -> Packed:
+          force: Optional[bool] = None, decision_transport=None) -> Packed:
     """Assemble the worker context for this task. force=True/False overrides [pack] enabled."""
     from . import memory
 
@@ -857,7 +939,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     tools_sel = None
     if tools_zone_active(t):
         try:
-            tools_sel = select_tools(cfg, t, backend, root)
+            tools_sel = select_tools(cfg, t, backend, root, decision_transport=decision_transport)
         except Exception as e:  # a broken catalog must not block the task: record, then continue
             manifest["tools"] = {"error": str(e)[:200]}
     else:
@@ -872,6 +954,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                              "defer_threshold": tools_sel["defer_threshold"],
                              "native_excluded": tools_sel["native_excluded"],
                              "backend": tools_sel["backend"], "query_sha256": tools_sel["query_sha256"]}
+        if tools_sel.get("decision"):
+            # C-26 WP6: an enabled decision seat's advisory ranking, recorded in the manifest with
+            # what it measured and whether it was applied. Never part of `selected`.
+            manifest["tools"]["decision"] = tools_sel["decision"]
         if settings(cfg).get("tools_deferred") and tools_sel["mode"] != "all":
             manifest["tools"]["deferred"] = True
             manifest["tools"]["directory"] = tool_directory(cfg, t, root)

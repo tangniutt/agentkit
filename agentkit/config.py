@@ -159,6 +159,27 @@ profile = "full"       # full | core; core keeps ~10 common tools resident and l
 [usage]                # C-26 WP0: per-task usage read from the local gateway log (read-only)
 enabled = false        # true only when gateway_db points at the new-api SQLite file
 gateway_db = ""        # absolute path to the new-api database; never a key
+
+# C-26 WP6 decision seats: optional structured decision questions (probability per option).
+# OFF BY DEFAULT. Disabled or absent = every seat keeps today's behaviour, byte-for-byte.
+#
+# FREE-TIER DATA WARNING: a free tier may use submitted content to improve the provider's
+# products. Point this ONLY at PUBLIC project content. Never send private repository content,
+# credentials, customer data or anything under NDA to a free-tier decision endpoint.
+#
+# The seat is advisory: it may record, escalate or (with an explicit opt-in below) RECOMMEND.
+# It never accepts a task, never overrides the deterministic owner rules, never blocks a job.
+# The reference configuration is a Gemini Decision 1 endpoint; any endpoint with the same
+# request shape works (`{"model", "input": [{"type": "text", "text"}], "questions": ...}`).
+[decision]
+enabled = false        # master switch; false = byte-identical behaviour everywhere
+endpoint = ""          # e.g. "https://generativelanguage.googleapis.com/v1beta/decisions"
+model = ""             # e.g. "gemini-decision-1"; must be set for the seat to answer
+key_env = ""           # the ENV VAR NAME holding the key; never the key itself
+timeout_s = 30.0
+confidence_threshold = 0.8   # below this a seat escalates to the existing path, never acts
+explore_recommend_insert = false  # true = a high-confidence recommendation may INSERT an explore
+tool_rank_apply = false       # true = a high-confidence ranking may reorder within the candidate set
 """
 
 
@@ -312,6 +333,19 @@ _RULES = {
     # C-26 WP0: per-task gateway accounting. Off by default; the DB is opened read-only, never created.
     "usage": {"enabled": ("bool", "a boolean"),
               "gateway_db": ("string", "a string (path to the new-api SQLite database)")},
+    # C-26 WP6 decision seats: optional, off by default. key_env is a NAME, never a value;
+    # the free-tier data warning lives beside the table (this module's EXAMPLE and the docs).
+    "decision": {"enabled": ("bool", "a boolean"),
+                 "endpoint": ("string", "a string (the decision endpoint URL)"),
+                 "model": ("string", "a string (the decision model id)"),
+                 "key_env": ("env_name", "an environment variable NAME such as DECISION_API_KEY, "
+                             "never a key value"),
+                 "auth_header": ("string", "a string (the request header that carries the key)"),
+                 "auth_scheme": ("string", 'a string (the auth scheme, e.g. "Bearer")'),
+                 "timeout_s": ("positive_number", "a positive number"),
+                 "confidence_threshold": ("threshold", "a number between 0 and 1"),
+                 "explore_recommend_insert": ("bool", "a boolean"),
+                 "tool_rank_apply": ("bool", "a boolean")},
 }
 
 # C-23 defaults: no fixed conversation language, English final instructions and records.
@@ -348,6 +382,13 @@ def _valid(kind: str, value) -> bool:
         return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
     if kind == "mcp_profile":
         return isinstance(value, str) and value in MCP_PROFILES
+    if kind == "threshold":
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and 0.0 <= float(value) <= 1.0)
+    if kind == "env_name":
+        # A config carries the NAME of the variable; a value here is a leaked credential. An empty
+        # string is the documented "no key configured" default.
+        return value == "" or (isinstance(value, str) and bool(MCP_ENV_RE.match(value)))
     if kind == "string":
         return isinstance(value, str)
     return False

@@ -260,32 +260,33 @@ QUICK_START = [
     "agentkit task create 'GOAL' --check 'pytest -q' --budget-tokens N",
     "agentkit task wait ID --timeout 600",
     "pass -> merge; needs_review -> diff; fail -> checks/logs",
-    "paused -> resume; done -> task clean; group: group create|wait",
+    "paused -> resume; done -> clean; group: group create|wait",
 ]
 
 MODES = {
     "direct": "you read/edit/run; your tokens. Small edits, hard reasoning, failing workers.",
-    "delegate": "task create: a cheap worker spends its worktree tokens; you pay ~200-600 (worker 42k-70k).",
-    "hybrid": "hard part direct, rest delegated; trust the verifier, not the claim.",
+    "delegate": "task create: a cheap worker spends its tokens; you pay ~200-600 (worker 42k-70k).",
+    "hybrid": "hard part direct, rest delegated; trust the verifier, not claims.",
     "group": "group create: parallel subtasks; dependents wait for ACCEPTED parents.",
 }
 
 SAFETY = [
     "keys: store the env var NAME only (--key-env); values redacted, never printed",
-    "feedback only drafts (posted:false); ask before filing; no secrets/private code",
-    "uninstall is a dry run unless --yes; never touches source or git history",
-    "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo, rm -rf, .env",
-    "scripts: --script grant; ungranted/unverified/edited -> refused; edits checkpointed",
+    "feedback only drafts (posted:false); ask first; no secrets or private code",
+    "uninstall is dry-run unless --yes; never touches source or history",
+    "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo",
+    "scripts: --script grant; ungranted/unverified/edited refused; checkpointed",
     "money: --budget-tokens/usd/minutes; usd needs --price-in/out",
     "language: chat follows the user; records English; --goal-summary-en adds one",
+    "decision: off; advisory; free tier: public data only",
 ]
 
 RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", "AK-TASK-NOGIT", "AK-VERIFY-NOCHECK",
            "AK-VERIFY-INVALID", "AK-VERIFY-SUSPICIOUS", "AK-BUDGET", "AK-WORKER-STUCK", "AK-TASK-INTERRUPTED",
            "AK-TOOL-EDIT-NOMATCH", "AK-RUN-DENIED", "AK-GROUP-STATE", "AK-INTERNAL"]
 
-COMPRESSION = ("C-08: run/check output filtered per command (data.filtered); error/fail/assert lines are "
-               "never dropped; raw: logs RUN --raw; repeats -> same_as_turn.")
+COMPRESSION = ("C-08: run/check output filtered (data.filtered); error/fail/assert lines kept; "
+               "raw: logs RUN --raw; repeats -> same_as_turn.")
 
 NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeat; long rows: agentkit manual <cmd>"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
@@ -402,7 +403,9 @@ def compact_detail(path: str, entry) -> dict:
     d["do"] = short(d["do"], 40)
     # Slice 4 added `group check` to the index; clipping output keys from 38 to 34 chars pays for
     # it inside the hard 5000-token cap (the full key list stays in `agentkit manual <cmd>`).
-    d["out"] = short(d["out"], 34)
+    # WP6 decision seats cost the manual ~10 tokens; clipping to 32 pays for them without raising
+    # either cap (full < 5000, overview < 1900) -- trim, never raise.
+    d["out"] = short(d["out"], 32)
     args = [compact_arg(x) for x in d["args"]]
     # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
     # its 5000-token cap; the compact row names the count and the detail views list them all.
@@ -468,8 +471,8 @@ def short(text: str, n: int = 64) -> str:
 def overview(tree: Optional[dict] = None) -> dict:
     tree = tree or walk()
     return {
-        "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are verified; "
-                 "each command prints one JSON line {ok,data,error,truncated,next}.",
+        "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are "
+                 "verified; each command prints one JSON line {ok,data,error,truncated,next}.",
         "globals": "--budget N (default 2000), --human, --root DIR",
         "quick_start": QUICK_START,
         "modes": MODES,
@@ -478,8 +481,7 @@ def overview(tree: Optional[dict] = None) -> dict:
         "compression": COMPRESSION,
         "fx_legend": FX,
         "commands": {k: f"{short(purpose(k, v[1]), 32)} [{','.join(fx_of(k))}]" for k, v in tree.items()},
-        "more": "detail: agentkit manual <command>; all: --all; docs: docs/agent-manual.md, docs/errors.md, "
-            "docs/platform-isolation.md",
+        "more": "detail: agentkit manual <command>; all: --all; docs: docs/agent-manual.md",
     }
 
 

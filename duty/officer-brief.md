@@ -59,3 +59,24 @@ the box was reachable. Then: stop, log `STOPPED-NO-PROGRESS`, and if a steer
 brief was **pre-queued** for this job (`state["steer"] = {"<job>": "<brief>"}`),
 redispatch with that brief only. `steer` (steer-on-stall) is distinct from
 `queue` (feed-next-after-completion): only `steer` is ever used after a stop.
+
+## Decision pre-screen (C-26 WP6 — advisory, preliminary, never acceptance)
+
+When `[decision]` is enabled in the project config (off by default), the officer
+asks one structured decision question over the worker's seven-field report BEFORE
+the generative screen: is the work complete, and should the next step be accept,
+continue or send back. The verdict is recorded on the state as `decision`
+(labelled `preliminary: true`) and logged on one line (`DECISION` or
+`DECISION-ESCALATE`).
+
+- A high-confidence "complete" STILL gets the generative screen: the decision
+  never replaces it and never declares acceptance. Officer limits are unchanged.
+- A confidence below `[decision] confidence_threshold` (default 0.8), or a top
+  choice of `send_back`, is an escalation for the manager and is logged with the
+  probability that triggered it (`DECISION-ESCALATE ... p=... threshold=...`).
+- Disabled, unconfigured, no key, transport error or a malformed answer logs one
+  `DECISION unavailable — <reason>` line; the watch and the generative screen
+  carry on. The seat never blocks a job and never guesses.
+- No API key is ever written to the state, the log or a record: the config names
+  an environment variable (`key_env`), and only a boolean says whether it is set.
+  A free-tier endpoint may use submitted content; use it for PUBLIC content only.

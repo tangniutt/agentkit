@@ -113,7 +113,7 @@ def kill_group(pid, sig=signal.SIGTERM):
 class Officer:
     def __init__(self, state_path, work_dir=None, repo_dir=None, poll_s=None,
                  fake_runner=None, screen_runner=None, clock=None, sleep=None,
-                 grace_s=None):
+                 grace_s=None, decision=None, decision_transport=None):
         self.state_path = Path(state_path)
         self.work_dir = Path(work_dir) if work_dir else WORK_DIR_DEFAULT
         self.repo_dir = Path(repo_dir) if repo_dir else REPO_DEFAULT
@@ -124,9 +124,26 @@ class Officer:
         self.grace_s = DEAD_GRACE_DEFAULT if grace_s is None else float(grace_s)
         self.fake_runner = Path(fake_runner) if fake_runner else None
         self.screen_runner = screen_runner  # callable(evidence) -> str | None
+        # C-26 WP6 decision seat: a cfg dict (its [decision] table is read at completion time; a
+        # bare [decision] table is accepted too), an optional injected transport (tests only) and
+        # the clock used to measure latency.
+        self.decision = self._decision_cfg(decision)
+        self.decision_transport = decision_transport
+        self.decision_clock = None
         self._clock = clock or time.time
         self._sleep = sleep or time.sleep
         self.state = {}
+
+    @staticmethod
+    def _decision_cfg(decision):
+        """Normalise the seat config: a full config dict, a bare [decision] table, or None."""
+        if not isinstance(decision, dict) or not decision:
+            return None
+        if isinstance(decision.get("decision"), dict):
+            return decision
+        if any(k in decision for k in ("enabled", "endpoint", "model", "key_env")):
+            return {"decision": decision}
+        return decision
 
     # ---- state / log ---------------------------------------------------
     def load_state(self):
@@ -268,6 +285,160 @@ class Officer:
         except OSError:
             return ""
 
+    def report_path(self, job):
+        """Where this job's seven-field completion report lives, or None.
+
+        Checked in order (all disk reads): an explicit ``state["report"]`` path, the task id
+        recorded as ``state["task_id"]``, a job name that is itself a task id, and -- for a group
+        job -- the group state's subtask that names this job. Nothing is guessed beyond those
+        recorded links: no report means the seat records ``unavailable`` and today's behaviour
+        (the generative screen) runs unchanged."""
+        explicit = self.state.get("report")
+        if explicit and Path(explicit).is_file():
+            return Path(explicit)
+        repo = self.repo_dir
+        tid = self.state.get("task_id") or (job if re.match(r"^t[0-9a-f]{6,12}$", str(job or "")) else None)
+        if not tid and self.state.get("group"):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+                from agentkit import groups as G
+
+                gstate = G.load_state(self.state["group"])
+                for sid, sub in (gstate.get("subtasks") or {}).items():
+                    if sub.get("task_id") == job or sid == job or str(job).endswith(sid):
+                        tid = sub.get("task_id")
+                        break
+            except Exception:  # noqa: BLE001 - a missing group is not a decision failure
+                tid = None
+            finally:
+                try:
+                    sys.path.pop(0)
+                except (IndexError, ValueError):
+                    pass
+        if not tid:
+            return None
+        p = repo / ".agentkit" / "tasks" / str(tid) / "report.json"
+        return p if p.is_file() else None
+
+    def read_report(self, job):
+        """The worker's seven-field report (``report.json["handover"]``), or None."""
+        path = self.report_path(job)
+        if path is None:
+            return None, None
+        try:
+            rep = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        hand = rep.get("handover") if isinstance(rep, dict) else None
+        return (hand if isinstance(hand, dict) else None), rep
+
+    @staticmethod
+    def _report_text(job, hand):
+        """One compact text block for the decision question: the seven fields, nothing invented."""
+        if not isinstance(hand, dict):
+            return ""
+        lines = [f"job: {job}"]
+        for key in ("status", "next_step"):
+            value = hand.get(key)
+            if value:
+                lines.append(f"{key}: {' '.join(str(value).split())[:600]}")
+        for key in ("changed_files", "dead_ends", "open_questions"):
+            values = hand.get(key)
+            if isinstance(values, list) and values:
+                lines.append(f"{key}: " + "; ".join(" ".join(str(x).split())[:200] for x in values[:12]))
+        cmds = hand.get("commands_run")
+        if isinstance(cmds, list) and cmds:
+            lines.append("commands_run: " + "; ".join(
+                f"{' '.join(str(c.get('cmd') or '').split())[:80]} -> exit {c.get('exit')}"
+                for c in cmds[:12] if isinstance(c, dict)))
+        checks = hand.get("checks")
+        if isinstance(checks, list) and checks:
+            lines.append("checks: " + "; ".join(
+                f"{c.get('name') or c.get('cmd') or '?'} {c.get('verdict') or c.get('status') or ''}".strip()
+                for c in checks[:12] if isinstance(c, dict)))
+        return "\n".join(lines)
+
+    def decision_seat(self, job):
+        """The officer's decision pre-screen (C-26 WP6): ADVISORY, preliminary, never acceptance.
+
+        Reads the worker's seven-field report and asks one structured question with two noul
+        sub-questions -- is it complete, and what should the next step be. The verdict is
+        recorded in the handover log and (when a state file is present) on the state as
+        ``decision``, labelled preliminary. It never replaces the generative screen and never
+        declares acceptance: a high-confidence "complete" still gets the screen, and a
+        low-confidence answer or a ``send_back`` is recorded as an ESCALATION for the manager.
+
+        Disabled, unconfigured, no key, transport error or malformed answer -> one
+        ``DECISION unavailable`` line with the reason and unchanged behaviour. Never raises.
+        """
+        from agentkit import decision as D
+
+        cfg = self.decision
+        s = D.decision_settings(cfg or {})
+        if not s.get("enabled"):
+            # Byte-identical rule: a disabled seat does not even read the report or log a line.
+            return None
+        hand, _rep = self.read_report(job)
+        if not isinstance(hand, dict):
+            result = D.unavailable("no seven-field report found for this job", s)
+            self.log("DECISION", f"unavailable — {result['reason']}")
+            return result
+        text = ("Duty-officer preliminary screen. The manager, not you, decides acceptance.\n\n"
+                + self._report_text(job, hand))
+        questions = {
+            # A `noul` question may answer with free text or a probability; the officer reads a
+            # probability when one is present and records the text otherwise.
+            "complete": {"type": "noul", "instructions":
+                         "Is this worker's report evidence that the stated work is complete, with "
+                         "its checks run and no unresolved blocker? Answer with a calibrated "
+                         "probability that it is complete."},
+            "next_step": {"type": "noul", "instructions":
+                          "Should the next step be to ACCEPT for manager review, continue, or SEND "
+                          "BACK to the worker? If answering with probabilities, use the labels "
+                          "accept, continue, send_back."},
+        }
+        result = D.decide(text, questions, cfg=cfg, settings=s, transport=self.decision_transport,
+                          clock=self.decision_clock)
+        record = D.labelled(result)
+        record["job"] = job
+        nexts = (result.get("answers") or {}).get("next_step") or {}
+        # A "send_back" top choice and a below-threshold answer are both escalations: the manager
+        # must look. A confidence at/above the threshold is recorded (never acted on by this seat).
+        escalate = False
+        if result.get("status") == "answered":
+            if record.get("action") == "escalated":
+                escalate = True
+            if str(nexts.get("top") or "").strip().lower() in ("send_back", "send back", "sendback"):
+                escalate = True
+        record["action"] = "escalated" if escalate else record.get("action")
+        record["escalated"] = escalate
+        if escalate:
+            record["why_escalated"] = {
+                "send_back": bool(str(nexts.get("top") or "").strip().lower()
+                                  in ("send_back", "send back", "sendback")),
+                "probability": nexts.get("confidence"),
+                "threshold": result.get("threshold"),
+            }
+        st = self.state
+        st["decision"] = record
+        try:
+            self.save_state()
+        except (OSError, ValueError):
+            pass  # a read-only drill state must not break the watch
+        if result.get("status") != "answered":
+            self.log("DECISION", f"unavailable — {record.get('reason')}")
+            return result
+        summary = (f"preliminary top={nexts.get('top')} p={nexts.get('confidence')} "
+                   f"threshold={result.get('threshold')} model={result.get('model')} "
+                   f"latency_ms={result.get('latency_ms')}")
+        if escalate:
+            # One line the manager greps for: the probability that triggered the escalation.
+            self.log("DECISION-ESCALATE", f"{summary} — escalated to the existing path "
+                                          f"(manager review; the generative screen still runs)")
+        else:
+            self.log("DECISION", f"{summary} — recorded only; the generative screen still runs")
+        return result
+
     def screen(self, job):
         """Optional preliminary screen. Any failure logs `SCREEN unavailable`
         and returns None; a missing screen never blocks and never passes."""
@@ -361,6 +532,7 @@ class Officer:
 
             if self.job_done(job):
                 self.log("COMPLETE", self.run_tests(job))
+                self.decision_seat(job)   # C-26 WP6: advisory pre-screen first; never blocks
                 self.screen(job)
                 if self._feed_next():
                     job, clock = st["active_job"], {"last_tick": now, "elapsed": clock["elapsed"]}
@@ -722,6 +894,20 @@ def main(argv=None):
     args = ap.parse_args(argv)
     officer = Officer(args.state, work_dir=args.work_dir, repo_dir=args.repo,
                       poll_s=args.poll, fake_runner=args.fake_runner)
+    # C-26 WP6 decision seat: configured in the project's .agentkit/config.toml [decision] table.
+    # Read here only; the seat stays off unless the table enables it.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from agentkit.config import load_config
+
+        officer.decision = load_config(Path(args.repo))
+    except Exception:  # noqa: BLE001 - an unreadable config means "no seat", never a crash
+        officer.decision = None
+    finally:
+        try:
+            sys.path.pop(0)
+        except (IndexError, ValueError):
+            pass
     if not args.no_screen:
         st = officer.load_state()
         officer.screen_runner = make_screen_runner(
