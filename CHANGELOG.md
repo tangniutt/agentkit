@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- C-26 WP6 slice 2: task groups. `agentkit group create --file group.json|status ID|wait ID|list` runs up to 8 subtasks as ordinary tasks from a small DAG (`after` is single-parent in 0.3.0; more than one is `AK-GROUP-FANIN`). A child dispatches only after its parent's verifier returned `pass` AND the manager accepted it -- a process exiting 0 opens nothing. Concurrent write subtasks whose `paths` overlap get a recorded `paths-overlap` scheduling edge (`--allow-overlap` opts out); readonly subtasks take a concurrency slot without writing and a diff from one is a reported `readonly_violation`. Concurrency is `min(group max_parallel, envelope max_parallel)` with write and readonly drawing from ONE post-reserve memory/CPU budget, so `doctor`'s per-pool `write=2, readonly=2` can no longer be spent as if both fit together (`envelope()` itself is unchanged). The group token budget is checked at dispatch boundaries only (running subtasks finish); a failed/rejected parent blocks its descendants; terminal states are `done`, `partial`, `failed`. State lives under `$AGENTKIT_HOME/groups/<id>/` (`group.json`, atomic `state.json`, append-only `events.jsonl`, `handovers/`), so it survives a replaced manager VM; a corrupt `state.json` is `AK-GROUP-STATE` with the path. `group status` is disk-only, stays under 1500 tokens for eight subtasks, and a fresh `group wait` resumes scheduling after any interruption. New codes: `AK-GROUP`, `AK-GROUP-SCHEMA/SIZE/DUPLICATE/PARENT/CYCLE/FANIN/BUDGET/PATHS/STATE`.
+
 ## 0.2.10
 
 Released 2026-12-09.

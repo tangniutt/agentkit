@@ -99,6 +99,25 @@ ERRORS: dict = {
                              "grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID"),
     "AK-MCP-FILTER-CALL": ("the wrapped MCP server returned an error for a forwarded tool call",
                            "read the MCP error; fix the tool arguments or the server"),
+    # C-26 WP6 slice 2: task groups (schema, scheduling, state)
+    "AK-GROUP": ("unknown or malformed group id / definition", "agentkit group list"),
+    "AK-GROUP-SCHEMA": ("group.json is missing, unreadable or has a malformed field",
+                        "fix the file against agentkit manual group create; agentkit group create --file group.json"),
+    "AK-GROUP-SIZE": ("a group declares more subtasks than budget.max_tasks allows (max 8)",
+                      "split the work into two groups or lower the subtask count"),
+    "AK-GROUP-DUPLICATE": ("two subtasks share an id", "give every subtask a unique id"),
+    "AK-GROUP-PARENT": ("a subtask depends on an id that is not in the group",
+                        "fix 'after' or declare the missing subtask"),
+    "AK-GROUP-CYCLE": ("the 'after' edges form a cycle (including a subtask depending on itself)",
+                       "break the loop; dependencies must form a DAG"),
+    "AK-GROUP-FANIN": ("a subtask declares more than one parent; 0.3.0 allows single-parent dependencies",
+                       "wait on one parent and join in a following subtask"),
+    "AK-GROUP-BUDGET": ("group budget is invalid (max_parallel/token_budget) or smaller than the group",
+                        "fix group.json [budget]; agentkit manual group create"),
+    "AK-GROUP-PATHS": ("a write subtask declares no paths, or paths overlap and were auto-serialized",
+                       "declare paths per subtask so concurrent writes cannot collide"),
+    "AK-GROUP-STATE": ("group state.json is missing, partial or corrupt; scheduling cannot resume",
+                       "inspect the file path in why, restore it, or create the group again"),
 }
 
 _RULES = [

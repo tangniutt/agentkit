@@ -17,9 +17,9 @@ agentkit doctor            # healthy:true = ready. version, git, write permissio
 agentkit uninstall         # prints what would be removed; agentkit uninstall --yes removes package, config, .agentkit/ state and worktrees (never your code or git history)
 
 ## Operating manual (for a supervising AI; generated from the CLI, cannot drift)
-agentkit manual                 # quick start, direct vs delegate, safety rules, error recovery, command index (~1.9k tokens)
+agentkit manual                 # quick start, direct/delegate/group, safety rules, error recovery, command index (~1.7k tokens)
 agentkit manual task create     # one command or group: args (type/default), output keys, error codes, side effects, example
-agentkit manual --all --budget 5000   # everything (~4.8k tokens); Markdown copy: docs/agent-manual.md
+agentkit manual --all --budget 5000   # everything (~5k tokens); Markdown copy: docs/agent-manual.md
 agentkit mcp                          # MCP stdio server; tools + dynamic task/Goal resources + cursor pagination
 # MCP 2025-06-18/2025-11-25: resources/subscribe + notifications/resources/updated|list_changed. MCP 2026-07-28 is explicitly unsupported (-32022).
 

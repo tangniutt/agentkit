@@ -91,7 +91,7 @@ SPEC: dict = {
                "fx": ["ro"], "fx_online": True, "ex": "agentkit doctor --no-probe"},
     "model add": {"do": "add model; env name",
                   "out": "added,scope,key_env_set", "err": ["AK-USAGE"], "fx": ["state"],
-                  "ex": "agentkit model add x --preset n"},
+                  "ex": "agentkit model add x --preset nvidia"},
     "model list": {"do": "models; no keys", "out": "models[{name,model,tier,key_env}],default",
                    "err": [], "fx": ["ro"], "ex": "agentkit model list"},
     "model test": {"do": "tiny chat call", "out": "model,ok,latency_s,reply,usage,reasoning_only?",
@@ -150,6 +150,17 @@ SPEC: dict = {
                   "fx": ["ro"], "ex": "agentkit plan show"},
     "plan run": {"do": "gated slices; retry 2x", "out": "plan,status,actions", "err": ["AK-PLAN"],
                  "fx": ["tokens", "exec", "state", "repo"], "ex": "agentkit plan run p1a2b3c --once"},
+    "group create": {"do": "group.json -> gated dispatch", "out": "id,status,subtasks,serialized,warnings",
+                    "err": ["AK-GROUP-SCHEMA", "AK-GROUP-SIZE", "AK-GROUP-DUPLICATE", "AK-GROUP-PARENT",
+                            "AK-GROUP-CYCLE", "AK-GROUP-FANIN", "AK-GROUP-BUDGET", "AK-GROUP-PATHS",
+                            "AK-GROUP-STATE"],
+                    "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit group create --file g.json"},
+    "group status": {"do": "summary from disk; <=1500 tok", "out": "id,status,counts,subtasks[{id,kind,status,...}]",
+                     "err": ["AK-GROUP", "AK-GROUP-STATE"], "fx": ["ro"], "ex": "agentkit group status g1a2b3c"},
+    "group wait": {"do": "block, drive scheduler", "out": "id,done,status,summary | timed_out,next",
+                   "err": ["AK-GROUP", "AK-GROUP-STATE"], "fx": ["state"], "ex": "agentkit group wait g1a2b3c --timeout 60"},
+    "group list": {"do": "groups + counts", "out": "total,groups[{id,status,counts}]", "err": [], "fx": ["ro"],
+                   "ex": "agentkit group list"},
     "pack": {"do": "task context | code evidence", "out": "task,enabled,tokens,goal,brief,resume? | manifest",
              "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
     "tools refresh": {"do": "cache tool catalog", "out": "servers,refreshed,failed",
@@ -240,13 +251,14 @@ QUICK_START = [
     "agentkit task create 'GOAL' --check 'pytest -q' --budget-tokens N",
     "agentkit task wait ID --timeout 600",
     "pass -> merge; needs_review -> diff; fail -> checks/logs",
-    "paused -> resume ID; cancel -> task cancel ID; done -> task clean ID",
+    "paused -> resume; done -> task clean; group: group create|wait",
 ]
 
 MODES = {
     "direct": "you read/edit/run; your tokens. Small edits, hard reasoning, failing workers.",
     "delegate": "task create: a cheap worker spends its worktree tokens; you pay ~200-600 (worker 42k-70k).",
     "hybrid": "hard part direct, rest delegated; trust the verifier, not the claim.",
+    "group": "group create: parallel subtasks; dependents wait for ACCEPTED parents.",
 }
 
 SAFETY = [
@@ -254,22 +266,19 @@ SAFETY = [
     "feedback only drafts (posted:false); ask before filing; no secrets/private code",
     "uninstall is a dry run unless --yes; never touches source or git history",
     "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo, rm -rf, .env",
-    "scripts: --script grant; ungranted/unverified/edited -> refused",
-    "edit/create/delete/rename/patch are checkpointed",
-    "money: task create --budget-tokens/usd-minutes; usd needs --price-in/out",
-    "output fits --budget N tokens (default 2000); truncated:true -> run next",
+    "scripts: --script grant; ungranted/unverified/edited -> refused; edits checkpointed",
+    "money: --budget-tokens/usd/minutes; usd needs --price-in/out",
     "language: chat follows the user; records English; --goal-summary-en adds one",
 ]
 
 RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", "AK-TASK-NOGIT", "AK-VERIFY-NOCHECK",
            "AK-VERIFY-INVALID", "AK-VERIFY-SUSPICIOUS", "AK-BUDGET", "AK-WORKER-STUCK", "AK-TASK-INTERRUPTED",
-           "AK-TOOL-EDIT-NOMATCH", "AK-TOOL-EDIT-STALE", "AK-RUN-DENIED", "AK-INTERNAL"]
+           "AK-TOOL-EDIT-NOMATCH", "AK-RUN-DENIED", "AK-GROUP-STATE", "AK-INTERNAL"]
 
-COMPRESSION = ("C-08: run/check output is filtered per command (data.filtered{filter,lines,raw}); error/fail/"
-               "assert/traceback lines are never dropped. Raw (redacted): logs RUN --raw or run --raw. Worker: "
-               "repeats -> same_as_turn, old turns -> one-line summaries.")
+COMPRESSION = ("C-08: run/check output filtered per command (data.filtered); error/fail/assert lines are "
+               "never dropped; raw: logs RUN --raw; repeats -> same_as_turn.")
 
-NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeat"
+NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeat; long rows: agentkit manual <cmd>"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
 
 
@@ -381,19 +390,22 @@ def detail(path: str, entry) -> dict:
 
 def compact_detail(path: str, entry) -> dict:
     d = detail(path, entry)
-    d["do"] = short(d["do"], 48)
-    d["out"] = short(d["out"], 52)
+    d["do"] = short(d["do"], 40)
+    d["out"] = short(d["out"], 38)
     args = [compact_arg(x) for x in d["args"]]
     # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
     # its 5000-token cap; the compact row names the count and the detail views list them all.
     if len(args) > 20:
-        args = args[:14] + [f"+{len(args) - 14} flags (agentkit manual {path})"]
+        args = args[:8] + [f"+{len(args) - 8} flags -> agentkit manual {path}"]
     d["args"] = " ".join(args)  # one string: ~180 tokens cheaper than a list
     d["fx"] = ",".join(d["fx"])
     if not d["args"]:
         del d["args"]
     # listed once in common_err; the shared AK- prefix is implied (see notation)
     d["err"] = ",".join(c[3:] if c.startswith("AK-") else c for c in d["err"] if c not in COMMON_ERR)
+    # fx_legend spells every tag out; the compact row keeps only the most consequential one, so a
+    # reviewer still sees "this spends money" / "this deletes" without 20 chars of tag soup.
+    d["fx"] = next((t for t in ("destructive", "tokens", "repo", "exec", "net", "state", "ro") if t in d["fx"]), "")
     if not d["err"]:
         del d["err"]
     return d
@@ -424,22 +436,26 @@ def detail_json(path: str, entry) -> dict:
 
 
 def recover() -> dict:
-    """code -> fix, straight from the error registry (causes: docs/errors.md / agentkit manual --format md)."""
+    """code -> fix, straight from the error registry (causes: docs/errors.md / agentkit manual --format md).
+
+    The fix is clipped here, not in the registry: the overview has a hard token cap and the
+    full text stays one call away (agentkit manual --format md | docs/errors.md)."""
     from .events import ERRORS
 
-    return {c: ERRORS[c][1] for c in RECOVER}
+    return {c: short(ERRORS[c][1], 30) for c in RECOVER}
 
 
 def short(text: str, n: int = 64) -> str:
+    """Clip on a word boundary without an ellipsis glyph: it costs 7 bytes in ASCII JSON."""
     text = text.split(" (")[0] if len(text) > n else text
-    return text if len(text) <= n else text[: n].rsplit(" ", 1)[0] + "…"
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0]
 
 
 def overview(tree: Optional[dict] = None) -> dict:
     tree = tree or walk()
     return {
-        "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are verified. "
-                 "Each command prints one JSON line {ok,data,error,truncated,next}.",
+        "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are verified; "
+                 "each command prints one JSON line {ok,data,error,truncated,next}.",
         "globals": "--budget N (default 2000), --human, --root DIR",
         "quick_start": QUICK_START,
         "modes": MODES,
@@ -448,7 +464,8 @@ def overview(tree: Optional[dict] = None) -> dict:
         "compression": COMPRESSION,
         "fx_legend": FX,
         "commands": {k: f"{short(purpose(k, v[1]), 32)} [{','.join(fx_of(k))}]" for k, v in tree.items()},
-        "more": "agentkit manual <command> (detail: args, out, err, fx, ex) | agentkit manual --all | docs/agent-manual.md | docs/errors.md",
+        "more": "detail: agentkit manual <command>; all: --all; docs: docs/agent-manual.md, docs/errors.md, "
+            "docs/platform-isolation.md",
     }
 
 

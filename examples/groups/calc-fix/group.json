@@ -1,0 +1,54 @@
+{
+  "title": "fix add and sub in two parallel branches, then verify together",
+  "budget": {
+    "max_tasks": 8,
+    "max_parallel": 2
+  },
+  "subtasks": [
+    {
+      "id": "add",
+      "title": "fix add()",
+      "goal": "calc.py add() returns a-b; make add(2,3) return 5. Only calc.py.",
+      "kind": "write",
+      "paths": [
+        "calc.py"
+      ],
+      "checks": [
+        "python -m pytest -q tests/test_add.py"
+      ]
+    },
+    {
+      "id": "sub",
+      "title": "fix sub()",
+      "goal": "calc.py sub() returns a+b; make sub(5,3) return 2. Only calc.py.",
+      "kind": "write",
+      "paths": [
+        "calc.py"
+      ],
+      "checks": [
+        "python -m pytest -q tests/test_sub.py"
+      ]
+    },
+    {
+      "id": "review",
+      "title": "review the diff",
+      "goal": "Review both branches' diffs against tests/; list problems as path:line. Change nothing.",
+      "kind": "readonly"
+    },
+    {
+      "id": "integration",
+      "title": "whole suite",
+      "after": [
+        "add"
+      ],
+      "goal": "All of tests pass together after add() and the review are in.",
+      "kind": "write",
+      "paths": [
+        "tests"
+      ],
+      "checks": [
+        "python -m pytest -q tests"
+      ]
+    }
+  ]
+}

@@ -406,8 +406,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     mn = sub.add_parser("manual", help="manual for the supervising AI: overview | <command> | --all")
     mn.add_argument("words", nargs="*", help="a command or group, e.g. task create")
-    mn.add_argument("--all", action="store_true", help="every command in full (≈4k tokens; may need --budget)")
+    mn.add_argument("--all", action="store_true", help="every command in full (≈5k tokens; may need --budget)")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
+
+    gp = sub.add_parser("group", help="task groups: create|status|wait|list (dependency-gated parallel dispatch)")
+    gps = gp.add_subparsers(dest="group_cmd", parser_class=_Parser)
+    gpc = gps.add_parser("create", help="create a group from group.json and dispatch what is ready")
+    gpc.add_argument("--file", required=True, metavar="FILE", help="group definition JSON")
+    gpc.add_argument("--allow-overlap", action="store_true",
+                     help="keep concurrent write subtasks with overlapping paths parallel (default: serialized)")
+    gps.add_parser("list", help="groups under $AGENTKIT_HOME/groups")
+    gpsr = gps.add_parser("status", help="reconnectable summary from disk (<=1500 tokens)")
+    gpsr.add_argument("id")
+    gpw = gps.add_parser("wait", help="block until terminal, driving the scheduler")
+    gpw.add_argument("id")
+    gpw.add_argument("--timeout", type=float, default=300, help="seconds to wait")
 
     pl = sub.add_parser("plan", help="slice plans: create|add|show|run (gated sequential dispatch)")
     pls = pl.add_subparsers(dest="plan_cmd", parser_class=_Parser)
@@ -510,6 +523,7 @@ def _handlers():
         "script": _script,
         "pack": _pack_cmd,
         "plan": _plan_cmd,
+        "group": _group_cmd,
         "tools": _tools_cmd,
     }
 
@@ -528,6 +542,12 @@ def _plan_cmd(ctx, a):
     from . import plans
 
     return plans.cmd_plan(ctx, a)
+
+
+def _group_cmd(ctx, a):
+    from . import groups
+
+    return groups.cmd_group(ctx, a)
 
 
 def _pack_cmd(ctx, a):
@@ -713,6 +733,8 @@ def _config_command_is_read_only(args) -> bool:
         return (args.mem_cmd or "brief") == "brief"
     if args.cmd == "task":
         return (args.task_cmd or "status") in {"status", "report", "wait"}
+    if args.cmd == "group":
+        return (args.group_cmd or "list") in {"status", "list"}
     return False
 
 

@@ -74,6 +74,16 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-MCP-TOOL-UNKNOWN` | tool name is not in the server's catalog tools/list | agentkit tools list --server NAME (names are case-sensitive) |
 | `AK-MCP-FILTER-DENIED` | mcp-filter refused a tool the packer did not select for this task | grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID |
 | `AK-MCP-FILTER-CALL` | the wrapped MCP server returned an error for a forwarded tool call | read the MCP error; fix the tool arguments or the server |
+| `AK-GROUP` | unknown or malformed group id / definition | agentkit group list |
+| `AK-GROUP-SCHEMA` | group.json is missing, unreadable or has a malformed field | fix the file against `agentkit manual group create` |
+| `AK-GROUP-SIZE` | a group declares more than 8 subtasks (or more than budget.max_tasks) | split the work into two groups |
+| `AK-GROUP-DUPLICATE` | two subtasks share an id | give every subtask a unique id |
+| `AK-GROUP-PARENT` | a subtask depends on an id that is not in the group | fix `after` or declare the missing subtask |
+| `AK-GROUP-CYCLE` | the `after` edges form a cycle | break the loop; dependencies must form a DAG |
+| `AK-GROUP-FANIN` | a subtask declares more than one parent; 0.3.0 allows single-parent dependencies | wait on one parent and join in a following subtask |
+| `AK-GROUP-BUDGET` | group budget is invalid or smaller than the group | fix `[budget]` in group.json |
+| `AK-GROUP-PATHS` | a write subtask declares no paths, or paths overlap and were auto-serialized | declare `paths` per subtask |
+| `AK-GROUP-STATE` | group state.json is missing, partial or corrupt | inspect the path in `why`, restore it, or re-create the group |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

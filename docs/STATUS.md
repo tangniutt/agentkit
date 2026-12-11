@@ -14,6 +14,7 @@
 | M4 Rust/Go 正式版 | 未开始 |
 | M5 评测与发布 | 未开始 |
 | C-15 至 C-21 生产化目标 | **P0 与 P1 控制面完成；P2 代码智能部分完成**：路径/记忆安全、fail-to-pass、EvidenceReceipt、模型接力、bubblewrap 适配、MCP stdio、Goal v1、task 控制面、Builtin/XERJ/LSP、HandoffPacket v1、Codex/OpenCode/Qoder/Cursor 适配器已实现；Antigravity、真实 Cursor/Qoder 账号任务、其余 LSP 服务器、真实基准与远端发布待做 |
+| C-26 WP6 任务组 | 分片 1-2 完成：隔离探针/资源信封（`isolation.py`，doctor 如实报告档位）；任务组核心（`groups.py`：group.json 校验 AK-GROUP-*、SINGLE-PARENT 依赖、paths 重叠自动串行、按验证通过+验收放行下游、联合内存分配、组预算派发边界、原子 state/损坏报错、≤1500 token 可重连 status、`group create|status|wait|list`）。分片 3-5（只读帮手/证据包/交接续跑/竞速/供应商摊开/值班员看守组）待做 |
 
 ## M2 完成情况
 

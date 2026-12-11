@@ -70,7 +70,7 @@ AI 读 [`llms.txt`](llms.txt) 即可上手；管理 AgentKit 的主管 AI 用 `a
 | `agentkit credential show TASK_ID` / `credential revoke GRANT_ID\|BINDING_ID` | 查看或撤销凭证授权元数据；只显示环境变量名/认证目录引用，绝不显示密钥值 |
 | `agentkit logs <id> [--errors]` / `agentkit debug-bundle <id>` | 定位失败：结构化事件（哪一步、哪个组件、错误码）；脱敏归档用于报 Bug（错误码见 [docs/errors.md](docs/errors.md)） |
 | `agentkit feedback --bug <id> \| --idea "..."` | 生成脱敏的 Issue 草稿和预填链接，**从不自动提交** |
-| `agentkit manual [命令] [--all] [--format md]` | 主管 AI 操作手册（C-09）：总览约 1.9k token，全量约 4.8k token；由 CLI 定义自动生成，见 [docs/agent-manual.md](docs/agent-manual.md) |
+| `agentkit manual [命令] [--all] [--format md]` | 主管 AI 操作手册（C-09）：总览约 1.7k token，全量约 5k token；由 CLI 定义自动生成，见 [docs/agent-manual.md](docs/agent-manual.md) |
 | `agentkit mcp` | 启动 MCP stdio 服务端，向 Muse 等 Agent 暴露核心工具、动态任务/Goal 资源、资源分页；支持 2025-06-18/2025-11-25 的资源订阅与状态变更通知，2026-07-28 明确不支持 |
 | `agentkit code search/defs/refs/index` | 可替换代码智能：内置词法/符号检索、LSP 语义引用、可选 XERJ 索引/代码检索/定义/记忆；XERJ 不可用时自动回退 |
 
