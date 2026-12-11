@@ -1,0 +1,133 @@
+{
+  "schema_version": "1.0",
+  "frozen": "2026-12-10",
+  "epsilon": 0.05,
+  "note": "C-26 WP5: ten landed slices, frozen before the gate was written. Tuning entries never enter the non-inferiority gate; only heldout entries do. Do not add, remove or re-split entries: tests/test_c26_eval.py pins the id+split list.",
+  "entries": [
+    {
+      "id": "c23-fix",
+      "split": "tuning",
+      "brief_ref": "brief-box-c23-fix.md",
+      "goal": "Pin, with a fixture test, that the C-23 record templates render in English.",
+      "checks": [
+        "tests/test_language_templates_en.py"
+      ],
+      "base_ref": "3bd98bc",
+      "landed_ref": null,
+      "base_note": "grounded in the local clone agentkit-c23line: feat/c23-language-policy HEAD is 3bd98bc (C-23 registration); the C-23 implementation and this fix were uncommitted working-tree state on top of it."
+    },
+    {
+      "id": "curator-fix",
+      "split": "tuning",
+      "brief_ref": "brief-box-curator-fix.md",
+      "goal": "Make memory curate produce a parseable proposal on reasoning models: larger budget, longer timeout, one retry.",
+      "checks": [
+        "tests/test_curator_unit.py"
+      ],
+      "base_ref": "a6faa03",
+      "landed_ref": null,
+      "base_note": "grounded from the slice brief: the manager synced the box to main a6faa03 before the fix."
+    },
+    {
+      "id": "c26-wp2",
+      "split": "tuning",
+      "brief_ref": "brief-box-c26-wp2.md",
+      "goal": "Wire verified script grants into the worker: grant, consume, and refuse unverified or changed scripts.",
+      "checks": [
+        "tests/test_script_grants.py"
+      ],
+      "base_ref": "7eaac5c",
+      "landed_ref": "f379f60",
+      "base_note": "grounded from the WP2 brief (file copy of feat/c26-tools-zone at 7eaac5c); landed ref from the WP3 brief (HEAD: WP2 landed as f379f60)."
+    },
+    {
+      "id": "c26-wp3",
+      "split": "tuning",
+      "brief_ref": "brief-box-c26-wp3.md",
+      "goal": "Add the manager-side MCP core profile with tool search and a generic call entry.",
+      "checks": [
+        "tests/test_mcp_server_core.py",
+        "tests/test_manual.py"
+      ],
+      "base_ref": "f379f60",
+      "landed_ref": "762d41e",
+      "base_note": "grounded from the WP3 brief (HEAD: WP2 landed as f379f60); landed ref from the WP1 brief (HEAD: WP3 landed as 762d41e)."
+    },
+    {
+      "id": "c25-duty-officer",
+      "split": "tuning",
+      "brief_ref": "brief-box-c25-duty-officer.md",
+      "goal": "Build the minimal duty-officer harness that watches box worker jobs within hard limits.",
+      "checks": [
+        "tests/test_duty_officer.py"
+      ],
+      "base_ref": "79a31ff",
+      "landed_ref": null,
+      "base_note": "grounded from the slice brief: box synced to feat/c24-decision-model HEAD 79a31ff before the slice."
+    },
+    {
+      "id": "c26-wp1",
+      "split": "heldout",
+      "brief_ref": "brief-box-c26-wp1.md",
+      "goal": "Add the pack tools zone, the tool catalog, and the per-tool MCP filter.",
+      "checks": [
+        "tests/test_tools_zone.py",
+        "tests/test_manual.py"
+      ],
+      "base_ref": "762d41e",
+      "landed_ref": "14ae301",
+      "base_note": "grounded from the WP1 brief (HEAD: WP3 landed as 762d41e); landed ref from the WP4 brief (HEAD: WP1 landed as 14ae301)."
+    },
+    {
+      "id": "c26-wp4",
+      "split": "heldout",
+      "brief_ref": "brief-box-c26-wp4.md",
+      "goal": "Audit the must-inject path and add the seven-field completion report.",
+      "checks": [
+        "tests/test_completion_report.py",
+        "tests/test_must_inject.py",
+        "tests/test_manual.py"
+      ],
+      "base_ref": "14ae301",
+      "landed_ref": "0d71718",
+      "base_note": "grounded from the WP4 brief (HEAD: WP1 landed as 14ae301); landed ref from the WP0 brief (WP1-WP4 landed, HEAD 0d71718)."
+    },
+    {
+      "id": "c26-wp0",
+      "split": "heldout",
+      "brief_ref": "brief-box-c26-wp0.md",
+      "goal": "Account gateway usage per task, read-only, keeping unmeasured tasks unmeasured.",
+      "checks": [
+        "tests/test_usage.py"
+      ],
+      "base_ref": "0d71718",
+      "landed_ref": null,
+      "base_note": "grounded from the WP0 brief (WP2/WP3/WP1/WP4 landed on this branch, HEAD 0d71718); WP0's own landed commit is not named anywhere in the tree."
+    },
+    {
+      "id": "curator-window",
+      "split": "heldout",
+      "brief_ref": "brief-curator-window.md",
+      "goal": "Give memory curate a window mode that reviews every task in a time window, not one task.",
+      "checks": [
+        "tests/test_curator_unit.py"
+      ],
+      "base_ref": "646e0fe",
+      "landed_ref": null,
+      "base_note": "not grounded: the brief names no commit, the box tree has no git metadata, and no archive log records the landing. The owner must supply the pre-slice checkout (or extend this corpus) before a real run.",
+      "note": "grounded by manager 2026-12-11: window mode landed 490cdbb, base is its parent 646e0fe (0.2.14)"
+    },
+    {
+      "id": "sedimentation",
+      "split": "heldout",
+      "brief_ref": "brief-box-sedimentation.md",
+      "goal": "Finish script sedimentation across the CLI, manual, and verification lifecycle.",
+      "checks": [
+        "tests/test_script_sedimentation.py"
+      ],
+      "base_ref": "5a2a149",
+      "landed_ref": "3065c47",
+      "base_note": "grounded in local git: the landing merge 3065c47 has first parent 5a2a149."
+    }
+  ]
+}
