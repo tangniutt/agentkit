@@ -99,6 +99,9 @@ SPEC: dict = {
                    "fx": ["tokens", "net"], "ex": "agentkit model test cheap"},
     "model remove": {"do": "remove model", "out": "removed,scope", "err": ["AK-MODEL-NONE"], "fx": ["state"],
                      "ex": "agentkit model remove cheap"},
+    "model-ledger": {"do": "record-only rates/costs; --human table",
+                     "out": "days,models[{model,pass_rate,per_pass}],totals,gateway,notes,table",
+                     "err": ["AK-USAGE"], "fx": ["ro"], "ex": "agentkit model-ledger --days 30"},
     # C-26 WP0: the gateway token NAME; the key never enters AgentKit.
     "task create": {"do": "dispatch",
                     "out": "id,status,deduped,budget,language,grants?,warnings?",
@@ -115,7 +118,7 @@ SPEC: dict = {
                     "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit task report t1"},
     "task resume": {"do": "resume; batch paused",
                     "out": "id,status,resumes,handoff?,models?",
-                    "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "net", "exec", "state"], "ex": "agentkit task resume t1"},
+                    "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "exec", "state"], "ex": "agentkit task resume t1"},
     "task handoff": {"do": "handoff; keep budgets",
                      "out": "id,status,resumes,from_model,to_model",
                      "err": ["AK-TASK-STATE", "AK-BUDGET"],

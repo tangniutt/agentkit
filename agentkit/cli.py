@@ -195,6 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
     mor = mos.add_parser("remove")
     mor.add_argument("name")
     mor.add_argument("--global", dest="global_config", action="store_true", help="remove from the user config")
+    ml = sub.add_parser("model-ledger",
+                        help="record-only per-model table: verified pass rate + measured tokens/pass (--human: table)")
+    ml.add_argument("--days", type=int, default=30, help="window: whole days back from now (default 30)")
 
     t = sub.add_parser("task", help="dispatch to a worker: create|status|wait|report|resume|handoff|cancel|clean")
     ts = t.add_subparsers(dest="task_cmd", parser_class=_Parser)
@@ -537,6 +540,7 @@ def _handlers():
         "rename": edit.cmd_rename, "run": run.cmd_run, "checkpoint": checkpoint.cmd_checkpoint,
         "verify": verify.cmd_verify, "memory": memory.cmd_memory, "doctor": doctor.cmd_doctor,
         "task": _task, "goal": _goal, "code": _code, "model": _model, "_task-run": _task_run,
+        "model-ledger": _model_ledger,
         "logs": _diag("cmd_logs"), "uninstall": _uninstall, "debug-bundle": _diag("cmd_debug_bundle"), "feedback": _diag("cmd_feedback"),
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
         "script": _script,
@@ -648,6 +652,12 @@ def _model(ctx, a):
     return models.cmd_model(ctx, a)
 
 
+def _model_ledger(ctx, a):
+    from . import model_ledger
+
+    return model_ledger.cmd_model_ledger(ctx, a)
+
+
 def _task_run(ctx, a):
     from . import tasks
 
@@ -743,7 +753,7 @@ def _normalize_search_args(argv: list) -> list:
 
 _READ_ONLY_COMMANDS = {
     "read", "search", "ls", "glob", "repo_map", "repo-map", "map",
-    "logs", "manual", "feedback", "debug-bundle", "mcp",
+    "logs", "manual", "feedback", "debug-bundle", "mcp", "model-ledger",
 }
 
 
@@ -822,6 +832,12 @@ def run_cli(argv: list, cwd=None, on_run_start=None) -> tuple[dict, int, bool]:
 
             return {"_text": manual.markdown(words=a.words or None) if (a.words or a.all or a.format == "md")
                     else manual.markdown_overview()}, 0, human
+        if a.cmd == "model-ledger" and human:
+            # the one human view: the table plus the window and the caveats, from the same data
+            from . import model_ledger
+
+            return {"_text": model_ledger.human_table(
+                model_ledger.collect(ctx.root, ctx.config, days=model_ledger.days_arg(a)))}, 0, human
         res: Result = _handlers()[a.cmd](ctx, a)
         env = envelope(True, res.data, None, res.truncated, res.next)
         if a.cmd not in ("logs", "_task-run", "feedback", "debug-bundle", "uninstall") and (ctx.root / ".agentkit").is_dir():

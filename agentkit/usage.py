@@ -38,6 +38,20 @@ def _cache_tokens(other) -> Optional[int]:
     None covers: no ``other``, invalid JSON, a non-object, a missing key and a non-numeric value.
     It is never treated as 0 on the way in: the caller counts it as ``cache_unknown_requests``.
     """
+    return _field_tokens(other, "cache_tokens")
+
+
+def _quota_value(other) -> Optional[int]:
+    """The ledger's own quota figure from a row's ``other`` JSON, or None when this row cannot say.
+
+    Read from ``other.quota`` (a few gateways bill quota units there); a missing key, invalid JSON
+    or a non-numeric value is None, never 0. ``task_usage`` also reads a ``quota`` COLUMN when the
+    ledger schema has one -- the two are alternatives, not summed together.
+    """
+    return _field_tokens(other, "quota")
+
+
+def _field_tokens(other, field: str) -> Optional[int]:
     if not isinstance(other, str) or not other.strip():
         return None
     try:
@@ -46,7 +60,7 @@ def _cache_tokens(other) -> Optional[int]:
         return None
     if not isinstance(data, dict):
         return None
-    value = data.get("cache_tokens")
+    value = data.get(field)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return int(value)
@@ -66,7 +80,11 @@ def task_usage(db_path, *, token_name: str, model_name: str,
 
     Returns ``{"source": "gateway", "token": ..., "model": ..., "window": {"start": S, "end": E},
     "requests": n, "prompt_tokens": n, "completion_tokens": n, "cache_read_tokens": n,
-    "cache_unknown_requests": n}`` or ``{"source": "unmeasured", "reason": "..."}``.
+    "cache_unknown_requests": n, "quota": n|None}`` or ``{"source": "unmeasured", "reason": "..."}``.
+
+    ``quota`` is the ledger's own quota figure for these rows, summed over the rows that report one
+    (``other.quota`` and then a ``quota`` column, when the schema has one). It is ``None`` when no
+    row of this set can report quota -- unmeasured, never 0, the same rule as cache reads.
     """
     token_name = str(token_name or "").strip()
     model_name = str(model_name or "").strip()
@@ -89,9 +107,11 @@ def task_usage(db_path, *, token_name: str, model_name: str,
     con = None
     try:
         con = _open_read_only(path)
+        columns = {row[1] for row in con.execute("PRAGMA table_info(logs)").fetchall()}
+        quota_col = "quota" if "quota" in columns else None
         rows = con.execute(
-            "SELECT prompt_tokens, completion_tokens, other FROM logs "
-            "WHERE token_name = ? AND model_name = ? AND created_at BETWEEN ? AND ?",
+            "SELECT prompt_tokens, completion_tokens, other" + (f", {quota_col}" if quota_col else "")
+            + " FROM logs WHERE token_name = ? AND model_name = ? AND created_at BETWEEN ? AND ?",
             (token_name, model_name, start, end),
         ).fetchall()
     except sqlite3.Error as e:
@@ -103,7 +123,10 @@ def task_usage(db_path, *, token_name: str, model_name: str,
             except sqlite3.Error:
                 pass
     prompt = completion = cache = unknown = 0
-    for prompt_tokens, completion_tokens, other in rows:
+    quota = 0
+    quota_known = True
+    for row in rows:
+        prompt_tokens, completion_tokens, other = row[0], row[1], row[2]
         prompt += int(prompt_tokens or 0)
         completion += int(completion_tokens or 0)
         value = _cache_tokens(other)
@@ -111,6 +134,18 @@ def task_usage(db_path, *, token_name: str, model_name: str,
             unknown += 1
         else:
             cache += value
+        if quota_col is not None and len(row) > 3 and row[3] is not None:
+            # the ledger's own column wins when it is present; a non-numeric value is unmeasured
+            try:
+                quota += int(row[3])
+            except (TypeError, ValueError):
+                quota_known = False
+        else:
+            value = _quota_value(other)
+            if value is None:
+                quota_known = False             # no row of this set can report quota: unmeasured
+            else:
+                quota += value
     return {
         "source": SOURCE,
         "token": token_name,
@@ -121,6 +156,7 @@ def task_usage(db_path, *, token_name: str, model_name: str,
         "completion_tokens": completion,
         "cache_read_tokens": cache,
         "cache_unknown_requests": unknown,
+        "quota": quota if quota_known else None,
     }
 
 

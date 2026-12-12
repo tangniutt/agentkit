@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1713 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4905 tokens).
+JSON form: `agentkit manual` (overview, ~1724 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4948 tokens).
 
 ## Quick start (supervisor)
 
@@ -515,6 +515,19 @@ remove model
 - **Side effects:** state
 - **Example:** `agentkit model remove cheap`
 
+### `agentkit model-ledger`
+
+record-only rates/costs; --human table
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `--days` | int | `30` | window: whole days back from now (default 30) |
+
+- **Output `data`:** `days,models[{model,pass_rate,per_pass}],totals,gateway,notes,table`
+- **Errors:** `AK-USAGE` (bad command line arguments)
+- **Side effects:** ro
+- **Example:** `agentkit model-ledger --days 30`
+
 ### `agentkit task create`
 
 dispatch
@@ -622,7 +635,7 @@ resume; batch paused
 
 - **Output `data`:** `id,status,resumes,handoff?,models?`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
-- **Side effects:** tokens, net, exec, state
+- **Side effects:** tokens, exec, state
 - **Example:** `agentkit task resume t1`
 
 ### `agentkit task handoff`
