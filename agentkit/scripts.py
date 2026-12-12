@@ -430,40 +430,34 @@ def _edit(ctx, a) -> Result:
                   True, f"agentkit script verify {name} --file {a.file}")
 
 
-def _run(ctx, a) -> Result:
-    name = check_name(a.name)
-    sd = script_dir(ctx.root, name)
-    meta = read_meta(ctx.root, name)
-    script_path = sd / "script.py"
-    if not script_path.exists():
-        raise AKError(f"script source missing: {name}", "the registry metadata exists but script.py does not",
-                      "agentkit script show " + name, code="AK-SCRIPT-META")
-    script = script_path.read_text(encoding="utf-8")
-    current = _sha(script)
+def _check_serviceable(root, name: str, meta: dict, source: Path) -> str:
+    """Refuse a stored script that is suspended or no longer matches its verification."""
+    current = _sha(source.read_text(encoding="utf-8"))
     if meta.get("status") == "suspended":
         raise AKError(f"script {name} is suspended: {meta.get('suspended_reason') or 'failed in production'}",
                       "a failed script is not silently retried; review it and re-verify before further use",
                       f"agentkit script verify {name}", code="AK-SCRIPT-SUSPENDED")
     if meta.get("status") != "verified" or meta.get("verified_sha") != current:
         meta["status"] = "unverified"
-        write_meta(ctx.root, name, meta)
+        write_meta(root, name, meta)
         raise AKError(f"script {name} changed since verification",
                       "any edit invalidates verification; run the fixtures again before use",
                       f"agentkit script verify {name}", code="AK-SCRIPT-UNVERIFIED")
-    raw = a.input if a.input is not None else "{}"
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as e:
-        raise AKError(f"invalid --input JSON: {e}", "pass a JSON object", f"agentkit script run {name} --input '{{}}'",
-                      code="AK-USAGE")
-    # Same minimal environment the fixtures ran in: production must not see what verification did not
-    # (proxies, tokens, tool config). Anything else the script needs comes through --input.
+    return current
+
+
+def _execute(root, name: str, meta: dict, source: Path, payload, cwd=None) -> dict:
+    """Run one stored script with a JSON payload; same minimal env the fixtures ran in.
+
+    Production must not see what verification did not (proxies, tokens, tool config).
+    Anything else the script needs comes through the payload."""
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONIOENCODING": "utf-8",
            "HOME": os.environ.get("HOME", ""), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
     started = time.time()
     try:
-        p = subprocess.run([sys.executable, str(script_path), json.dumps(payload)], capture_output=True, text=True,
-                           timeout=RUN_TIMEOUT, cwd=str(ctx.cwd), env=env, encoding="utf-8", errors="replace")
+        p = subprocess.run([sys.executable, str(source), json.dumps(payload)], capture_output=True, text=True,
+                           timeout=RUN_TIMEOUT, cwd=str(Path(cwd or root).resolve()), env=env, encoding="utf-8",
+                           errors="replace")
         code, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         code, out, err = -1, "", f"timed out after {RUN_TIMEOUT}s"
@@ -475,18 +469,38 @@ def _run(ctx, a) -> Result:
         meta["failures"] = int(meta.get("failures") or 0) + 1
         meta["status"] = "suspended"
         meta["suspended_reason"] = f"production failure: exit {code}"
-        write_meta(ctx.root, name, meta)
+        write_meta(root, name, meta)
         raise AKError(f"script {name} failed in production (exit {code}) and is now suspended",
                       (err.strip() or out.strip())[:300] or "no output",
                       f"agentkit script show {name} (review, then verify + resume)", code="AK-SCRIPT-FAILED")
-    write_meta(ctx.root, name, meta)
+    write_meta(root, name, meta)
     parsed = None
     try:
         parsed = json.loads(out) if out.strip() else None
     except json.JSONDecodeError:
         parsed = None
-    data = {"name": name, "exit": code, "elapsed_s": elapsed, "tokens": 0,
-            "output": parsed if parsed is not None else out[:4000]}
+    return {"name": name, "exit": code, "elapsed_s": elapsed, "tokens": 0,
+            "output": parsed if parsed is not None else out[:4000],
+            "stdout": out[:4000] if parsed is None else "", "stderr": err[:2000]}
+
+
+def _run(ctx, a) -> Result:
+    name = check_name(a.name)
+    sd = script_dir(ctx.root, name)
+    meta = read_meta(ctx.root, name)
+    script_path = sd / "script.py"
+    if not script_path.exists():
+        raise AKError(f"script source missing: {name}", "the registry metadata exists but script.py does not",
+                      "agentkit script show " + name, code="AK-SCRIPT-META")
+    _check_serviceable(ctx.root, name, meta, script_path)
+    raw = a.input if a.input is not None else "{}"
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise AKError(f"invalid --input JSON: {e}", "pass a JSON object", f"agentkit script run {name} --input '{{}}'",
+                      code="AK-USAGE")
+    data = _execute(ctx.root, name, meta, script_path, payload)
+    data = {k: v for k, v in data.items() if k not in ("stdout", "stderr")}
     return Result(data)
 
 
@@ -521,7 +535,10 @@ def _resume(ctx, a) -> Result:
 
 
 def dispatch_script_grants(cfg: dict, root, names: list) -> list:
-    """Validate --script names against the stored registry (verified only) and build grants."""
+    """Validate --script names against the stored registry (verified only) and build grants.
+
+    The grant pins the content hash of ``script.py`` at this moment: a script edited after
+    granting is refused at call time even though its metadata was not touched (C-26 WP2)."""
     if not names:
         return []
     grants, seen = [], set()
@@ -535,10 +552,83 @@ def dispatch_script_grants(cfg: dict, root, names: list) -> list:
             raise AKError(f"script {name!r} is {meta.get('status')}: only verified scripts can be granted",
                           "verify it first (agentkit script verify NAME) and re-store",
                           "agentkit script list", code="AK-SCRIPT-UNVERIFIED")
+        source = script_dir(root, name) / "script.py"
+        if not source.exists():
+            raise AKError(f"script source missing: {name}", "the registry metadata exists but script.py does not",
+                          "agentkit script show " + name, code="AK-SCRIPT-META")
         grants.append({"script": name, "granted_by": "dispatch", "granted_at": time.time(),
-                       "sha256": _sha((script_dir(root, name) / "script.py").read_text(encoding="utf-8"))})
+                       "sha256": _sha(source.read_text(encoding="utf-8"))})
     return grants
 
 
 def granted_scripts(t: dict) -> list:
     return [g for g in t.get("script_grants") or [] if isinstance(g, dict) and g.get("script")]
+
+
+def grant_for(t: dict, name: str) -> dict:
+    for grant in granted_scripts(t):
+        if str(grant.get("script")) == name:
+            return grant
+    return {}
+
+
+def check_grant(root, task: dict, name: str) -> dict:
+    """Refuse a script tool call unless it is granted, still verified, and unchanged.
+
+    Returns {"meta", "source", "sha256"} for the script to run. Raises AKError with a
+    stable code on any mismatch; the caller must not execute in that case."""
+    grant = grant_for(task, name)
+    if not grant:
+        raise AKError(f"script {name!r} is not granted to this task",
+                      "grant it at dispatch time: agentkit task create ... --script NAME",
+                      "agentkit script list", code="AK-SCRIPT-NOT-GRANTED")
+    meta = read_meta(root, name)
+    source = script_dir(root, name) / "script.py"
+    if not source.exists():
+        raise AKError(f"script source missing: {name}", "the registry metadata exists but script.py does not",
+                      "agentkit script show " + name, code="AK-SCRIPT-META")
+    if meta.get("status") != "verified":
+        raise AKError(f"script {name!r} is {meta.get('status')}: only verified scripts may run",
+                      "a granted script that lost verification is refused until it is verified again",
+                      f"agentkit script verify {name}", code="AK-SCRIPT-UNVERIFIED")
+    current = _sha(source.read_text(encoding="utf-8"))
+    if current != grant.get("sha256") or current != meta.get("verified_sha"):
+        raise AKError(f"script {name!r} changed since it was granted",
+                      "its content hash no longer matches the grant; verify it again and re-dispatch",
+                      f"agentkit script verify {name}", code="AK-SCRIPT-GRANT-MISMATCH")
+    return {"meta": meta, "source": source, "sha256": current}
+
+
+def run_granted(root, task: dict, name: str, payload, cwd=None) -> dict:
+    """Run a granted, verified, unchanged script. Shared by the builtin tool and the
+    script-mcp shim so both paths go through one check, one execution and one log.
+
+    ``cwd`` is the worker's worktree: the script runs where a shell run would, under the
+    same policy the worker already has. Every refusal and failure is logged as one event."""
+    root = Path(root)
+    entry = {"name": name, "ok": False, "exit": None}
+    try:
+        check_grant(root, task, name)
+        meta = read_meta(root, name)
+        source = script_dir(root, name) / "script.py"
+        data = _execute(root, name, meta, source, payload, cwd=cwd)
+        entry.update(exit=data["exit"], ok=data["exit"] == 0)
+    except AKError as e:
+        entry.update(error={"what": e.what, "code": e.code})
+        _log_script_call(root, task, entry)
+        raise
+    _log_script_call(root, task, entry)
+    return data
+
+
+def _log_script_call(root, task: dict, entry: dict) -> None:
+    """One redacted event per script tool call, in the task's log (never raises)."""
+    try:
+        from .events import EventLog
+
+        EventLog(Path(root), str(task.get("id") or "script"), "script").emit(
+            "script_call", step=int(task.get("rounds") or 0), component="script",
+            error_code=(entry.get("error") or {}).get("code"),
+            **{k: v for k, v in entry.items() if k in ("name", "ok", "exit")})
+    except Exception:
+        pass

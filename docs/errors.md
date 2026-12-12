@@ -68,6 +68,27 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-SCRIPT-UNVERIFIED` | script changed or failed verification since it was stored | agentkit script verify NAME, then re-store |
 | `AK-SCRIPT-SUSPENDED` | script is suspended after a production failure | review it; agentkit script verify NAME / resume |
 | `AK-SCRIPT-FAILED` | script exited non-zero in production; it was suspended | agentkit script show NAME to review the failure |
+| `AK-SCRIPT-NOT-GRANTED` | script was not granted to this task | grant it at dispatch: agentkit task create ... --script NAME |
+| `AK-SCRIPT-GRANT-MISMATCH` | script content changed since it was granted to the task | re-verify it (agentkit script verify NAME) and dispatch the task again |
+| `AK-TOOLCAT-HANDSHAKE` | MCP server did not handshake or answer tools/list | run the server by hand to see its error; agentkit tools refresh --server NAME |
+| `AK-MCP-TOOL-UNKNOWN` | tool name is not in the server's catalog tools/list | agentkit tools list --server NAME (names are case-sensitive) |
+| `AK-MCP-FILTER-DENIED` | mcp-filter refused a tool the packer did not select for this task | grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID |
+| `AK-MCP-FILTER-CALL` | the wrapped MCP server returned an error for a forwarded tool call | read the MCP error; fix the tool arguments or the server |
+| `AK-GROUP` | unknown or malformed group id / definition | agentkit group list |
+| `AK-GROUP-SCHEMA` | group.json is missing, unreadable or has a malformed field | fix the file against `agentkit manual group create` |
+| `AK-GROUP-SIZE` | a group declares more than 8 subtasks (or more than budget.max_tasks) | split the work into two groups |
+| `AK-GROUP-DUPLICATE` | two subtasks share an id | give every subtask a unique id |
+| `AK-GROUP-PARENT` | a subtask depends on an id that is not in the group | fix `after` or declare the missing subtask |
+| `AK-GROUP-CYCLE` | the `after` edges form a cycle | break the loop; dependencies must form a DAG |
+| `AK-GROUP-FANIN` | a subtask declares more than one parent; 0.3.0 allows single-parent dependencies | wait on one parent and join in a following subtask |
+| `AK-GROUP-BUDGET` | group budget is invalid or smaller than the group | fix `[budget]` in group.json |
+| `AK-GROUP-PATHS` | a write subtask declares no paths, or paths overlap and were auto-serialized | declare `paths` per subtask |
+| `AK-GROUP-STATE` | group state.json is missing, partial or corrupt | inspect the path in `why`, restore it, or re-create the group |
+| `AK-GROUP-PRESET` | a preset subtask (explore/review) has no parent or an incompatible role | add `after`, or use `kind: "write"` |
+| `AK-GROUP-REVIEW` | a review subtask has no write parent, or a branch already has a review | point `after` at one write subtask; one review per branch |
+| `AK-GROUP-EXPLORE` | an auto-inserted explore parent would exceed `budget.max_tasks` | split the group, pin 1-3 paths on the subtask, or set `[groups] explore_auto=false` |
+| `AK-GROUP-RESTART` | a subtask exhausted its restart cap (`RESTART_REQUESTED` consumed) | inspect the subtask's task and logs; re-create the group to retry |
+| `AK-GROUP-DECISION` | a decision seat recommendation was recorded but not applied (advisory; the deterministic rule stands) | set `[decision] explore_recommend_insert=true` to let a high-confidence recommendation insert an explore; the owner rule is always authoritative |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

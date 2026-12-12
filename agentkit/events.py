@@ -86,6 +86,53 @@ ERRORS: dict = {
     "AK-SCRIPT-UNVERIFIED": ("script changed or failed verification since it was stored", "agentkit script verify NAME, then re-store"),
     "AK-SCRIPT-SUSPENDED": ("script is suspended after a production failure", "review it; agentkit script verify NAME / resume"),
     "AK-SCRIPT-FAILED": ("script exited non-zero in production; it was suspended", "agentkit script show NAME to review the failure"),
+    "AK-SCRIPT-NOT-GRANTED": ("script was not granted to this task",
+                              "grant it at dispatch: agentkit task create ... --script NAME"),
+    "AK-SCRIPT-GRANT-MISMATCH": ("script content changed since it was granted to the task",
+                                 "re-verify it (agentkit script verify NAME) and dispatch the task again"),
+    # C-26 WP1 tools zone + mcp-filter
+    "AK-TOOLCAT-HANDSHAKE": ("MCP server did not handshake or answer tools/list",
+                             "run the server by hand to see its error; agentkit tools refresh --server NAME"),
+    "AK-MCP-TOOL-UNKNOWN": ("tool name is not in the server's catalog tools/list",
+                            "agentkit tools list --server NAME (names are case-sensitive)"),
+    "AK-MCP-FILTER-DENIED": ("mcp-filter refused a tool the packer did not select for this task",
+                             "grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID"),
+    "AK-MCP-FILTER-CALL": ("the wrapped MCP server returned an error for a forwarded tool call",
+                           "read the MCP error; fix the tool arguments or the server"),
+    # C-26 WP6 slice 2: task groups (schema, scheduling, state)
+    "AK-GROUP": ("unknown or malformed group id / definition", "agentkit group list"),
+    "AK-GROUP-SCHEMA": ("group.json is missing, unreadable or has a malformed field",
+                        "fix the file against agentkit manual group create; agentkit group create --file group.json"),
+    "AK-GROUP-SIZE": ("a group declares more subtasks than budget.max_tasks allows (max 8)",
+                      "split the work into two groups or lower the subtask count"),
+    "AK-GROUP-DUPLICATE": ("two subtasks share an id", "give every subtask a unique id"),
+    "AK-GROUP-PARENT": ("a subtask depends on an id that is not in the group",
+                        "fix 'after' or declare the missing subtask"),
+    "AK-GROUP-CYCLE": ("the 'after' edges form a cycle (including a subtask depending on itself)",
+                       "break the loop; dependencies must form a DAG"),
+    "AK-GROUP-FANIN": ("a subtask declares more than one parent; 0.3.0 allows single-parent dependencies",
+                       "wait on one parent and join in a following subtask"),
+    "AK-GROUP-BUDGET": ("group budget is invalid (max_parallel/token_budget) or smaller than the group",
+                        "fix group.json [budget]; agentkit manual group create"),
+    "AK-GROUP-PATHS": ("a write subtask declares no paths, or paths overlap and were auto-serialized",
+                       "declare paths per subtask so concurrent writes cannot collide"),
+    "AK-GROUP-STATE": ("group state.json is missing, partial or corrupt; scheduling cannot resume",
+                       "inspect the file path in why, restore it, or create the group again"),
+    # C-26 WP6 slice 4: readonly presets and evidence routing
+    "AK-GROUP-PRESET": ("a preset subtask's parent, paths or posture does not fit its role",
+                        "see agentkit manual group create; a review follows a write subtask"),
+    "AK-GROUP-REVIEW": ("a review subtask is not attached to one write branch, or a branch has two reviews",
+                        "point 'after' at exactly one write subtask; 0.3.0 allows one review per branch"),
+    # C-26 WP6 slice 5: explore auto-insertion cannot fit
+    "AK-GROUP-EXPLORE": ("an inserted explore parent would exceed budget.max_tasks",
+                         "split the group, pin 1-3 paths on the subtask, or set [groups] explore_auto=false"),
+    "AK-GROUP-RESTART": ("a subtask exhausted its restart cap (RESTART_REQUESTED consumed)",
+                         "inspect the subtask's task and logs; re-create the group to retry"),
+    # C-26 WP6 decision seat: an advisory recommendation that was recorded, not applied
+    "AK-GROUP-DECISION": ("a decision seat recommendation was recorded but not applied (advisory; "
+                          "the deterministic rule stands)",
+                          "set [decision] explore_recommend_insert=true to let a high-confidence "
+                          "recommendation insert an explore; the owner rule is always authoritative"),
 }
 
 _RULES = [

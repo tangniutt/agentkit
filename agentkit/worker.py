@@ -61,10 +61,25 @@ TOOLS_SPEC = [
      {"symbol": "string", "prefix": "string", "k": "integer", "kind": "string", "lang": "string"}, ["symbol"]),
     ("plan", "Record your numbered plan before working. On long tasks call this FIRST; it is kept for resumes.",
      {"plan": "string"}, ["plan"]),
-    ("finish", "Call when you believe the goal is met. Your claim is NOT trusted: the checks are re-run independently.",
+    ("finish", "Call when you believe the goal is met. Your claim is NOT trusted: the checks are re-run "
+               "independently. Optional labelled lines are read into the completion report: "
+               "changed_files, commands_run ('cmd -> exit'), dead_ends, open_questions, next_step.",
      {"summary": "string"}, ["summary"]),
 ]
 TOOL_NAMES = {t[0] for t in TOOLS_SPEC}
+SCRIPT_TOOL_PREFIX = "script__"   # granted sedimented scripts (C-26 WP2); same name the MCP shim serves
+
+
+def script_tool_schema(name: str, purpose: str = "") -> dict:
+    """One tool per granted script. The input is the script's JSON payload, verbatim."""
+    desc = f"Run the verified stored script '{name}'"
+    if purpose:
+        desc += f": {purpose[:110]}"
+    desc += ". Pass its JSON input as 'input'."
+    return {"type": "function", "function": {"name": SCRIPT_TOOL_PREFIX + name, "description": desc,
+                                              "parameters": {"type": "object", "properties": {
+                                                  "input": {"type": "object"}},
+                                                  "required": []}}}
 
 
 def tool_schemas(include_code: bool = False) -> list:
@@ -198,13 +213,16 @@ def repair_args(raw) -> Optional[dict]:
     return None
 
 
-def _norm_name(name: str) -> Optional[str]:
-    n = (name or "").strip()
-    n = n.split(".")[-1].split(":")[-1].strip().lower().replace("-", "_")
+def _norm_name(name: str, allowed: Optional[set] = None) -> Optional[str]:
+    raw = (name or "").strip()
+    known = TOOL_NAMES if allowed is None else allowed
+    if raw in known:
+        return raw  # an exact name always wins (granted script names keep their hyphens)
+    n = raw.split(".")[-1].split(":")[-1].strip().lower().replace("-", "_")
     alias = {"repomap": "repo_map", "read_file": "read", "write_file": "create", "bash": "run", "shell": "run",
              "submit": "finish", "done": "finish"}
     n = alias.get(n, n)
-    return n if n in TOOL_NAMES else None
+    return n if n in known else None
 
 
 def _text_tool_call(content: str):
@@ -278,6 +296,17 @@ class Worker:
         self.denied: list = []
         self.messages: list = []
         self.tools = tool_schemas(bool((cfg.get("codeintel") or {}).get("worker_tools", False)))
+        self.script_grants = {str(g.get("script")) for g in task.get("script_grants") or []
+                              if isinstance(g, dict) and g.get("script")}
+        if self.script_grants:
+            # C-26 WP2: a granted script becomes one more tool for this task (verified-only and
+            # hash-pinned at call time by scripts.run_granted; no extra capability beyond `run`).
+            from .scripts import list_scripts
+
+            purposes = {s.get("name"): str(s.get("purpose") or "") for s in list_scripts(self.main_root)}
+            for script_name in sorted(self.script_grants):
+                self.tools.append(script_tool_schema(script_name, purposes.get(script_name, "")))
+        self.tool_names = set(TOOL_NAMES) | {SCRIPT_TOOL_PREFIX + name for name in self.script_grants}
         from .context import TranscriptCompressor
 
         self.ccfg = dict(cfg.get("compress") or {})
@@ -467,6 +496,22 @@ class Worker:
                     return _err("plan needs the numbered plan")
                 self.plan_text = steps[:4000]
                 return {"ok": True, "data": "plan recorded", "error": None, "truncated": False, "next": None}
+            if name.startswith(SCRIPT_TOOL_PREFIX):
+                from .scripts import run_granted
+
+                script = name[len(SCRIPT_TOOL_PREFIX):]
+                payload = s("input", {})
+                if not isinstance(payload, dict):
+                    return _err("script input must be a JSON object")
+                try:
+                    data = run_granted(self.main_root, self.task, script, payload, cwd=self.wt)
+                except AKError as e:
+                    return {"ok": False, "data": None, "error": {"what": e.what, "why": e.why,
+                                                                 "next": e.next, "code": e.code},
+                            "truncated": False, "next": e.next}
+                return {"ok": True, "data": {k: data[k] for k in ("name", "exit", "elapsed_s", "tokens",
+                                                                  "output", "stderr") if k in data},
+                        "error": None, "truncated": False, "next": None}
         finally:
             for p in tmpfiles:
                 try:
@@ -668,7 +713,7 @@ class Worker:
                 fn = tc.get("function") or {}
                 if not tc.get("id"):
                     tc["id"] = f"call_{self.rounds}_{i}"
-                name = _norm_name(fn.get("name", ""))
+                name = _norm_name(fn.get("name", ""), self.tool_names)
                 raw = fn.get("arguments")
                 args = repair_args(raw)
                 ok_json = isinstance(raw, dict) or _is_json_obj(raw)
@@ -691,7 +736,7 @@ class Worker:
             for tc, why in bad:
                 self._add({"role": "tool", "tool_call_id": tc["id"], "content": dumps(
                     {"ok": False, "error": {"what": "malformed tool call", "why": why,
-                                            "next": "re-issue the call with valid JSON arguments; tools: " + ", ".join(sorted(TOOL_NAMES))}})})
+                                            "next": "re-issue the call with valid JSON arguments; tools: " + ", ".join(sorted(self.tool_names))}})})
             if bad and not prepared:
                 format_errors += 1
                 if format_errors >= self.max_format_errors:
@@ -906,7 +951,7 @@ def _required(name: str) -> list:
     for n, _d, _p, req in TOOLS_SPEC:
         if n == name:
             return req
-    return []
+    return []  # granted script tools require nothing (the input payload is optional)
 
 
 def _err(what: str) -> dict:

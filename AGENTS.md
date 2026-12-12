@@ -16,7 +16,7 @@ AgentKit：给 AI Agent 用的轻量编程工具。三种模式：直接模式�
 6. `docs/prd-v1.0.md` — 下一阶段目标需求：可信协议、Goal、沙箱验收、MCP、XERJ、模型接力与评测；`docs/prd-v0.3.md` 及更早版本作为历史存档
 
 ## 主管 AI 操作手册（C-09）
-- `agentkit manual`（总览 ≈1.9k token）/ `agentkit manual <命令>`（单个命令详情）/ `agentkit manual --all --budget 5000`（全部，约 4.8k token）；Markdown 版 `docs/agent-manual.md`。
+- `agentkit manual`（总览 ≈1.7k token）/ `agentkit manual <命令>`（单个命令详情）/ `agentkit manual --all --budget 5000`（全部，约 5k token）；Markdown 版 `docs/agent-manual.md`。
 - 手册由 `agentkit/cli.py` 的真实参数定义 + `agentkit/manual.py` 的 SPEC + 错误码登记表生成。**新增或修改命令时必须同步 SPEC 并重新生成**：`agentkit manual --format md > docs/agent-manual.md`（`tests/test_manual.py` 检查覆盖、示例可解析、错误码存在、文档无漂移、大小）。
 
 ## 硬规矩

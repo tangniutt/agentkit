@@ -34,11 +34,38 @@ from .core import Ctx, atomic_write, dumps
 from .tokens import estimate
 
 VERSION = 1
-ZONES = ("project", "skills", "docs", "decisions", "procedures", "memory", "resume")
+ZONES = ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")
 DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "procedures": 400, "memory": 800,
-                  "resume": 1500}
+                  "resume": 1500, "tools": 1500}
 REMINDER_TOKENS = 200
 EXTERNAL = ("codex", "opencode", "qoder", "cursor", "claude_code")
+# C-26 WP1 tools zone defaults (overridable under [pack], like every other zone's budget).
+TOOLS_TOP_K = 8
+TOOLS_DEFER_THRESHOLD = 2000
+# P2: an external CLI already has these abilities; paying for an MCP twin of them is waste.
+# Matched against a tool's name and its one-line description, case-insensitively.
+NATIVE_CLI_KEYWORDS = (
+    "read file", "read a file", "read the file", "read_file", "view file", "view a file", "cat file",
+    "file content", "file contents", "open file", "get file content",
+    "write file", "write a file", "write_file", "create file", "create a file", "save file", "overwrite file",
+    "list directory", "list a directory", "list files", "list_files", "list_dir", "directory listing", "ls dir",
+    "grep", "regex search", "search files", "search the repo", "search repository", "find in files",
+    "ripgrep", "code search in files",
+    "run shell", "run a shell", "run command", "run a command", "run_command", "execute command",
+    "execute a command", "shell command", "bash command", "exec command",
+)
+# A project may need one of those anyway: [pack] tools_native_keep = ["server:tool", ...]
+# (or "server:*" for a whole server) turns the exclusion off for exactly those entries.
+#
+# C-26 WP4 audit (2026-12-10): the must-inject path was audited with tests/test_must_inject.py
+# before anything was added. Verified in code and by test: (a) an anchor-hit or pinned decision and
+# the constraints/rejected pages always reach the brief even when decisions_tokens is exhausted;
+# (b) must items are never degraded L2->L0 and never dropped; (c) every kept row is marked
+# "must" and an item past the zone budget is flagged "over_budget". _fill reserves must items
+# BEFORE ranking any filler and then re-sorts survivors into source order, so selection priority is
+# the guarantee -- not render position. Only two things were genuinely missing and are added here:
+# the explicit must budget slot ([pack] must_tokens) and the manifest roll-up
+# (manifest["must_inject"]). Do not re-audit from zero; extend those tests instead.
 _MUST_HEAD = re.compile(r"(must|rules?|hard rules|constraints?|never|always|必须|约束|规则|硬规则|禁止)", re.I)
 _PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
 _TICK_RE = re.compile(r"`([^`\n]{1,120})`")
@@ -56,9 +83,26 @@ def settings(cfg: dict) -> dict:
             budget[z] = v
     enabled = raw.get("enabled", True)
     rr = raw.get("reminder_rounds")
+    top_k = raw.get("tools_top_k")
+    threshold = raw.get("tools_defer_threshold")
+    keep = raw.get("tools_native_keep")
+    must_tokens = raw.get("must_tokens")
     return {"enabled": enabled is not False, "budget": budget,
+            # C-26 WP4: the explicit slot the contract predicted. It is not a cap (must items are
+            # never refused); it reserves room inside the zone budget so filler cannot take the
+            # share binding items are expected to need, and it is recorded in the manifest so a
+            # reader can see which budget the must items were measured against.
+            "must_tokens": (must_tokens if isinstance(must_tokens, int) and not isinstance(must_tokens, bool)
+                            and must_tokens >= 0 else None),
             "skill_sections": raw.get("skill_sections", True) is not False,
-            "reminder_rounds": rr if isinstance(rr, list) and all(isinstance(x, int) for x in rr) else None}
+            "reminder_rounds": rr if isinstance(rr, list) and all(isinstance(x, int) for x in rr) else None,
+            # C-26 WP1 tools zone: top_k and the defer threshold are counts/limits, never budgets
+            "tools_top_k": top_k if isinstance(top_k, int) and not isinstance(top_k, bool) and top_k >= 0 else TOOLS_TOP_K,
+            "tools_defer_threshold": (threshold if isinstance(threshold, int) and not isinstance(threshold, bool)
+                                      and threshold >= 0 else TOOLS_DEFER_THRESHOLD),
+            "tools_native_keep": [str(x) for x in keep] if isinstance(keep, list) else [],
+            # Deferred loading (WP1 item 5) is off by default and switches independently of the zone.
+            "tools_deferred": raw.get("tools_deferred", False) is True}
 
 
 def enabled(cfg: dict) -> bool:
@@ -100,6 +144,11 @@ def legacy(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path) -> t
             from .worker import resume_context
 
             resume_txt = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")})
+    # C-26 WP6 slice 3: a group child's parent handover also reaches the legacy (pack off) resume
+    # text; a task without a seam context is byte-identical to 0.2.9.
+    seam_text = str(t.get("dispatch_context") or "")
+    if seam_text:
+        resume_txt = (resume_txt + "\n\n" if resume_txt else "") + seam_text
     return brief_txt, resume_txt
 
 
@@ -320,8 +369,14 @@ def goal_meta(t: dict) -> dict:
 # ---------------------------------------------------------------- budget fill
 
 
-def _fill(items: list, budget: int, manifest: dict) -> list:
-    """Keep must items whole; fill the rest by score, degrading L2 -> cheaper alts before dropping."""
+def _fill(items: list, budget: int, manifest: dict, reserve: int = 0) -> list:
+    """Keep must items whole; fill the rest by score, degrading L2 -> cheaper alts before dropping.
+
+    ``reserve`` (C-26 WP4, ``[pack] must_tokens``) is room held back for must items *before* any
+    filler is considered: filler may only use ``budget - reserve``. Must items still may not be
+    refused, so a reserve larger than the budget simply leaves filler nothing. The must rows keep
+    the same shape as before; whether they ended over the zone budget is reported per row
+    (``over_budget``) and rolled up by :func:`_must_rollup`."""
     kept, used = [], 0
     for it in [i for i in items if i.must]:
         kept.append(it)
@@ -330,12 +385,15 @@ def _fill(items: list, budget: int, manifest: dict) -> list:
         if used > budget:
             row["over_budget"] = True
         manifest["kept"].append(row)
+    # Filler may spend up to budget - reserve. Must items still may not be refused, so if they
+    # already went past that line, filler gets whatever is strictly left under the zone budget.
+    filler_ceiling = max(budget - max(0, reserve), min(used, budget))
     for it in sorted([i for i in items if not i.must], key=lambda i: -i.score):
         options = [(it.level, it.text)] + list(it.alt)
         placed = False
         for level, text in options:
             n = estimate(text)
-            if used + n <= budget:
+            if used + n <= filler_ceiling:
                 it.level, it.text = level, text
                 kept.append(it)
                 used += n
@@ -349,37 +407,392 @@ def _fill(items: list, budget: int, manifest: dict) -> list:
     return sorted(kept, key=lambda i: order[id(i)])
 
 
-# ---------------------------------------------------------------- resume
+def _must_rollup(manifest: dict, budget: dict, reserve) -> dict:
+    """C-26 WP4: one manifest-level answer to "did every hard constraint arrive?".
+
+    Built from the per-row ``must`` marks the audit proved are already written; it adds no new
+    routing, only a roll-up a reader (manager, duty officer, WP6) can trust without walking
+    ``kept``. ``over_budget`` is true when the must items alone cost more than their zone's
+    budget -- the same situation the per-row flag records, said once."""
+    rows = [k for k in manifest.get("kept") or [] if k.get("must")]
+    by_zone: dict = {}
+    for row in rows:
+        z = row.get("zone") or "?"
+        b = by_zone.setdefault(z, {"items": [], "tokens": 0, "budget": None, "over_budget": False})
+        b["items"].append(row.get("id"))
+        b["tokens"] += int(row.get("tokens") or 0)
+        if budget.get(z) is not None:
+            b["budget"] = budget[z]
+        if row.get("over_budget"):
+            b["over_budget"] = True
+    out = {"items": [r.get("id") for r in rows],
+           "tokens": sum(int(r.get("tokens") or 0) for r in rows),
+           "zones": by_zone,
+           "over_budget": any(r.get("over_budget") for r in rows)}
+    if reserve is not None:
+        out["reserve"] = reserve
+    return out
+
+
+# ---------------------------------------------------------------- tools (C-26 WP1)
+
+
+def _tools_config(cfg: dict) -> dict:
+    raw = (cfg or {}).get("pack") if isinstance((cfg or {}).get("pack"), dict) else {}
+    return raw
+
+
+def tools_zone_active(task: dict) -> bool:
+    """True when this task opted into the tools zone (C-26 WP1), i.e. it may pay for selection.
+
+    ``--mcp server`` keeps its pre-C-26 meaning (the whole service, a direct config entry) and
+    must stay byte-identical, so only these activate the zone:
+    - ``--mcp-auto`` (a grant with ``source: "auto"``), or
+    - ``--mcp server:tool`` (an explicit grant that names tools, not ``["*"]``).
+    Script grants alone do not activate it either: WP2 already serves them through the shim."""
+    for grant in task.get("mcp_grants") or []:
+        if not isinstance(grant, dict) or not grant.get("server"):
+            continue
+        tools = [str(x) for x in grant.get("tools") or []]
+        if str(grant.get("source") or "") == "auto":
+            return True
+        if tools and "*" not in tools:
+            return True
+    return False
+
+
+def tool_scope(task: dict) -> dict:
+    """Grants that the tools zone may draw from, per server.
+
+    ``{"server": {"mode": "*" | "explicit", "tools": [...], "source": "explicit"|"auto"}}``.
+    A whole-server grant (``"*"``) is the old ``--mcp NAME`` meaning: every tool the server
+    lists is in scope. A per-tool grant (``--mcp server:tool`` or an auto pick) is exact.
+    Grants without ``"source"`` predate C-26 and read as explicit."""
+    from .script_shim import SCRIPT_SERVER
+
+    scope: dict = {}
+    for grant in task.get("mcp_grants") or []:
+        if not isinstance(grant, dict):
+            continue
+        server = str(grant.get("server") or "")
+        tools = grant.get("tools")
+        if not server or not isinstance(tools, list) or not tools:
+            continue
+        whole = "*" in [str(x) for x in tools]
+        slot = scope.setdefault(server, {"mode": "*" if whole else "explicit", "tools": set(),
+                                         "source": str(grant.get("source") or "explicit")})
+        if whole:
+            slot["mode"] = "*"
+        else:
+            slot["tools"].update(str(x) for x in tools)
+    if task.get("script_grants"):
+        # C-26 WP2: the script shim is served by the same filter; its scope is the granted scripts.
+        scope[SCRIPT_SERVER] = {"mode": "explicit", "source": "explicit",
+                                "tools": {"script__" + str(g.get("script")) for g in task.get("script_grants") or []
+                                          if isinstance(g, dict) and g.get("script")}}
+    return scope
+
+
+def in_scope(task: dict, server: str, tool: str) -> bool:
+    slot = tool_scope(task).get(server)
+    if not slot:
+        return False
+    return slot["mode"] == "*" or tool in slot["tools"]
+
+
+def _native_duplicate(server: str, entry: dict, keep: list) -> bool:
+    """A tool whose name/description mirrors what the external CLI already does (P2)."""
+    for item in keep:
+        if item == f"{server}:*" or item == f"{server}:{entry.get('name')}":
+            return False
+    text = f"{entry.get('name', '')} {entry.get('description', '')}".lower()
+    return any(word in text for word in NATIVE_CLI_KEYWORDS)
+
+
+def _tool_doc(entry: dict) -> str:
+    return " ".join(str(entry.get(k) or "") for k in ("name", "description", "signature"))
+
+
+def selection_query(t: dict) -> str:
+    """Query text for the tools zone: the goal, the acceptance checks and the touched paths."""
+    parts = [str(t.get("goal_original") or t.get("goal") or ""), str(t.get("goal_summary_en") or "")]
+    parts += [str(c) for c in t.get("checks") or []]
+    parts += sorted(touched_paths(t))
+    return "\n".join(p for p in parts if p)
+
+
+def _tool_selection_seat(cfg: dict, task: dict, backend: str, mandatory: list, optional: list,
+                         transport=None) -> Optional[dict]:
+    """C-26 WP6 tool-selection seat: ADVISORY ranking of the BM25 candidate set.
+
+    Mandatory tools (named in the goal/checks, or explicitly granted) are kept unconditionally and
+    BM25 remains the baseline. An enabled seat may only RANK the ``optional`` candidates; its
+    ranking is recorded in the pack manifest as ``manifest["tools"]["decision"]`` (model, top
+    choice, confidence, applied or record-only). It is APPLIED only with
+    ``[decision] tool_rank_apply = true`` AND a confidence at/above the threshold, and even then
+    it can only reorder/select WITHIN the candidate set: a mandatory tool is never dropped and a
+    tool outside the catalog is never added.
+
+    Returns ``None`` when the seat is disabled (the default: byte-identical selection). Otherwise
+    ``{"model", "top", "confidence", "threshold", "action", "routed", "ranked"?}`` where
+    ``ranked`` is the applied key order (only when ``action == "applied"``). Never raises."""
+    from . import decision as D
+
+    s = D.decision_settings(cfg)
+    if not s.get("enabled"):
+        return None
+    cands = [k for k, _row in optional]
+    if not cands:
+        return None
+    labels = [f"{server}:{name}" for server, name in cands]
+    text = ("Rank the candidate tools for this task. Keep the order that best serves the goal; "
+            "this ranking is advisory only and can never add a tool or remove a mandatory one.\n\n"
+            f"goal:\n{str(task.get('goal_original') or task.get('goal') or '')[:1200]}\n\n"
+            "candidates:\n" + "\n".join(labels[:24]))
+    questions = {"tool": {"type": "choice",
+                          "instructions": "Which single candidate best serves the goal first?",
+                          "criteria": {label: "candidate" for label in labels[:24]}}}
+    result = D.decide(text, questions, cfg=cfg, settings=s, transport=transport)
+    rec = D.labelled(result)
+    rec["reason"] = "decision-tool-rank"
+    if result.get("status") != "answered":
+        rec["action"] = "escalated"
+        rec["routed"] = "BM25 baseline kept (no answer)"
+        return rec
+    ans = (result.get("answers") or {}).get("tool") or {}
+    rec["top"] = ans.get("top")
+    rec["confidence"] = ans.get("confidence")
+    if not D.confident(result):
+        rec["action"] = "escalated"
+        rec["routed"] = "BM25 baseline kept (confidence below threshold)"
+        return rec
+    top_label = str(ans.get("top") or "")
+    top_key = next((k for k in cands if f"{k[0]}:{k[1]}" == top_label), None)
+    if top_key is None:  # the answer named a tool outside the candidate set: refuse to apply
+        rec["action"] = "record"
+        rec["routed"] = "BM25 baseline kept (answer names a tool outside the candidate set)"
+        return rec
+    if not s.get("tool_rank_apply"):
+        rec["action"] = "record"
+        rec["routed"] = ("recommended a top tool; not applied (record-only: set [decision] "
+                         "tool_rank_apply=true)")
+        return rec
+    # Apply WITHIN the candidate set: the chosen candidate moves to the front of the optional
+    # order; mandatory tools keep their (earlier) slots and nothing else is touched.
+    ranked = [top_key] + [k for k in cands if k != top_key]
+    rec["action"] = "applied"
+    rec["routed"] = "candidate order re-ranked (mandatory tools untouched)"
+    rec["ranked"] = [f"{s_}:{n}" for s_, n in ranked]
+    return rec
+
+
+def select_tools(cfg: dict, task: dict, backend: str = "", root=None, decision_transport=None) -> dict:
+    """Choose the tools a task needs (C-26 WP1). Pure given (cfg, task, catalog, backend).
+
+    Mandatory: tools named directly in the goal/checks, and tools the task was explicitly
+    granted (``--mcp server:tool``). Everything else in scope ranks by BM25 over
+    name+description+parameter names and fills the tools budget up to ``top_k``. Tools that
+    duplicate the external CLI's own abilities are dropped for external backends (P2) unless
+    the override table keeps them. When the whole in-scope schema is below the defer
+    threshold every in-scope tool is given directly (no deferred round). Ungranted tools
+    never enter the result."""
+    from . import toolcat
+
+    st = settings(cfg)
+    budget = int(st["budget"].get("tools", DEFAULT_BUDGET["tools"]))
+    top_k = int(st["tools_top_k"])
+    threshold = int(st["tools_defer_threshold"])
+    keep = [str(x) for x in st["tools_native_keep"]]
+    external = bool(backend) and backend in EXTERNAL
+    scope = tool_scope(task)
+    query = selection_query(task)
+
+    catalog: dict = {}          # (server, tool) -> entry, in-scope only
+    order: list = []            # deterministic iteration order (server, then tool name)
+    for server in sorted(scope):
+        if server == "agentkit_scripts":
+            entries = toolcat.script_entries(root) if root is not None else []
+        elif root is not None:
+            entries = (toolcat.read_cache(root, server) or {}).get("tools") or []
+            if not entries:  # cache missing/stale: one handshake, then a loud failure
+                entries = toolcat.server_entry(root, cfg, server).get("tools") or []
+        else:
+            entries = []
+        for entry in entries:
+            name = str(entry.get("name") or "")
+            if not name or not in_scope(task, server, name):
+                continue
+            catalog[(server, name)] = entry
+            order.append((server, name))
+
+    docs = [_tool_doc(catalog[k]) for k in order]
+    scores = dict(zip(order, bm25_scores(query, docs))) if order else {}
+    goal_texts = " ".join([str(task.get("goal_original") or task.get("goal") or ""),
+                           str(task.get("goal_summary_en") or ""), *[str(c) for c in task.get("checks") or []]]
+                          ).lower()
+    # "named" = the tool (or server:tool) appears verbatim; short generic names ("get", "run")
+    # would otherwise match inside ordinary words, so only names of 3+ chars count as named.
+    named_cache = {(s, n): (len(n) >= 3 and (n.lower() in goal_texts or f"{s}:{n}".lower() in goal_texts))
+                   for s, n in order}
+    try:
+        min_score = float(_tools_config(cfg).get("tools_min_score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        min_score = 0.0
+
+    selected, dropped = [], []
+    total_in_scope = sum(int(catalog[k].get("schema_tokens") or 0) for k in order)
+    # P2 scope filter: an external CLI already reads/writes/lists/greps/runs; exclude its MCP
+    # twins BEFORE the defer decision, unless the task needs one by name or an explicit grant,
+    # so "everything fits the threshold" cannot smuggle a native duplicate back in.
+    native_keys = {k for k in order if external and _native_duplicate(k[0], catalog[k], keep)
+                   and not named_cache.get(k, False)
+                   and not (scope[k[0]]["mode"] == "explicit" and k[1] in scope[k[0]]["tools"])}
+    effective = [k for k in order if k not in native_keys]
+    for key in order:
+        if key in native_keys:
+            dropped.append({"server": key[0], "tool": key[1], "score": round(float(scores.get(key) or 0.0), 4),
+                            "tokens": int(catalog[key].get("schema_tokens") or 0), "reason": "native"})
+    if effective and sum(int(catalog[k].get("schema_tokens") or 0) for k in effective) <= threshold:
+        selected = list(effective)
+        mode = "all"
+    else:
+        mode = "select"
+        mandatory, optional = [], []
+        for key in effective:
+            server, name = key
+            entry = catalog[key]
+            score = float(scores.get(key) or 0.0)
+            slot = scope[server]
+            explicit = slot["mode"] == "explicit" and name in slot["tools"]
+            named = named_cache.get(key, False)
+            row = {"server": server, "tool": name, "score": round(score, 4),
+                   "tokens": int(entry.get("schema_tokens") or 0), "why": []}
+            if explicit or named:
+                row["why"].append("explicit" if explicit else "named")
+                mandatory.append((key, row))
+            else:
+                optional.append((key, row))
+        # C-26 WP6 tool-selection seat: ADVISORY ranking of the BM25 candidate set. Disabled (the
+        # default) returns None and the order below is exactly the BM25 baseline. Applied only with
+        # the opt-in AND a high-confidence answer, and only within the candidate set.
+        seat = _tool_selection_seat(cfg, task, backend, mandatory, optional,
+                                    transport=decision_transport)
+        if seat is not None and seat.get("action") == "applied" and seat.get("ranked"):
+            rank = {label: i for i, label in enumerate(seat["ranked"])}
+            opt_order = sorted(optional,
+                               key=lambda kr: (rank.get(f"{kr[0][0]}:{kr[0][1]}", len(rank)),
+                                               kr[0][0], kr[0][1]))
+        else:
+            opt_order = sorted(optional, key=lambda o: (-o[1]["score"], o[0][0], o[0][1]))
+        used = 0
+        for key, row in sorted(mandatory, key=lambda kr: (kr[0][0], kr[0][1])):
+            selected.append(key)
+            used += row["tokens"]
+        picked = 0
+        for key, row in opt_order:
+            if picked >= top_k:
+                dropped.append({**{k: v for k, v in row.items() if k != "why"}, "reason": "top_k"})
+                continue
+            if row["score"] < min_score:
+                dropped.append({**{k: v for k, v in row.items() if k != "why"}, "reason": "low_score"})
+                continue
+            if used + row["tokens"] > budget:
+                dropped.append({**{k: v for k, v in row.items() if k != "why"}, "reason": "budget"})
+                continue
+            selected.append(key)
+            picked += 1
+            used += row["tokens"]
+        for key, row in mandatory:
+            if used > budget:
+                # a mandatory tool is never dropped; the overrun is recorded instead
+                row["over_budget"] = True
+
+    selected_tokens = sum(int(catalog[k].get("schema_tokens") or 0) for k in selected)
+    by_server: dict = {}
+    for server, name in selected:
+        by_server.setdefault(server, []).append(name)
+    rows = []
+    for server, name in selected:
+        entry = catalog[(server, name)]
+        rows.append({"server": server, "tool": name, "score": round(float(scores.get((server, name)) or 0.0), 4),
+                     **({"signature": entry.get("signature")} if entry.get("signature") else {}),
+                     "tokens": int(entry.get("schema_tokens") or 0)})
+    out = {"selected": [{"server": r["server"], "tool": r["tool"], "score": r["score"],
+                          "tokens": r["tokens"], **({"signature": r["signature"]} if r.get("signature") else {})}
+                         for r in rows],
+            "by_server": by_server, "scores": scores, "selected_tokens": selected_tokens,
+            "in_scope_tokens": total_in_scope, "saved_tokens": max(0, total_in_scope - selected_tokens),
+            "dropped": dropped, "mode": mode, "budget": budget, "top_k": top_k,
+            "defer_threshold": threshold, "native_excluded": external,
+            "backend": backend or None, "query_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest()[:16]}
+    if mode == "select" and seat is not None:
+        # Recorded only when the seat was enabled (byte-identical selection otherwise). Never
+        # binding: `selected`/`dropped` above are the effective answer.
+        out["decision"] = seat
+    return out
+
+
+def tool_directory(cfg: dict, task: dict, root) -> str:
+    """The ``server: N tools, e.g. a, b, c`` lines for tools that are authorized but deferred."""
+    from . import toolcat
+
+    scope = tool_scope(task)
+    lines = []
+    for server in sorted(scope):
+        if server == "agentkit_scripts":
+            names = [e["name"] for e in toolcat.script_entries(root)] if root is not None else []
+        else:
+            try:
+                names = [str(t.get("name")) for t in (toolcat.read_cache(root, server) or {}).get("tools") or []]
+            except Exception:
+                names = []
+        names = [n for n in names if n and in_scope(task, server, n)]
+        if names:
+            sample = ", ".join(names[:3])
+            lines.append(f"- {server}: {len(names)} tools, e.g. {sample}")
+    return "\n".join(lines)
 
 
 def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest: dict) -> tuple:
-    if not t.get("resumes"):
+    # C-26 WP6 slice 3: a dispatch context prepared by the seam (the parent's handover) is context
+    # for a FRESH group child too, so it is checked before the resume-only early return. With no
+    # seam context this function is byte-for-byte what it was before the slice.
+    seam_text = str(t.get("dispatch_context") or "")
+    if not t.get("resumes") and not seam_text:
         return None, ""
-    head = "Continue from the existing worktree and current diff. Do not repeat completed work.\n"
-    if backend in EXTERNAL:
-        diff = _external_diff(wt, t["base"])
-        from .compress import compress
+    head, body, diff, rp = "", "", "", ""
+    if t.get("resumes"):
+        head = "Continue from the existing worktree and current diff. Do not repeat completed work.\n"
+        if backend in EXTERNAL:
+            diff = _external_diff(wt, t["base"])
+            from .compress import compress
 
-        filtered, info = compress("git diff", diff)
-        body = filtered
-        manifest["resume"] = {"source": "git diff", "raw_tokens": estimate(diff), "filter": info.get("filter"),
-                              "filtered": bool(info.get("applied"))}
-    else:
-        from .worker import resume_context
+            filtered, info = compress("git diff", diff)
+            body = filtered
+            manifest["resume"] = {"source": "git diff", "raw_tokens": estimate(diff), "filter": info.get("filter"),
+                                  "filtered": bool(info.get("applied"))}
+        else:
+            from .worker import resume_context
 
-        diff = ""
-        body = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")},
-                              max_chars=max(6000, budget * 4))
-        head = ""
-        manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
-    from .resumepack import render
+            body = resume_context(d / "transcript.jsonl", wt, t["base"], {**t, "reason": t.get("resumed_from")},
+                                  max_chars=max(6000, budget * 4))
+            head = ""
+            manifest["resume"] = {"source": "resume_context", "raw_tokens": estimate(body)}
+        from .resumepack import render
 
-    rp = render(t.get("resume_state"))
-    if rp:
-        manifest["resume"]["resume_pack"] = True
-    text = (rp + "\n\n" if rp else "") + head + body
+        rp = render(t.get("resume_state"))
+        if rp:
+            manifest["resume"]["resume_pack"] = True
+    if seam_text:
+        # the seam's own text is budgeted here like everything else; never a must-inject zone.
+        # A resumed task already has a richer manifest["resume"]; a fresh child gets a minimal one.
+        if not isinstance(manifest.get("resume"), dict):
+            manifest["resume"] = {"source": "dispatch_context"}
+        manifest["resume"]["dispatch_context"] = estimate(seam_text)
+    text = (rp + "\n\n" if rp else "") + (seam_text + "\n\n" if seam_text else "") + head + body
     if estimate(text) > budget:
-        note = f"\n(truncated by the resume budget; full diff: git diff {t['base']})"
+        note = "\n(truncated by the resume budget" + (f"; full diff: git diff {t['base']}" if t.get("resumes")
+                                                      else "") + ")"
         cut = len(text)
         while cut > 0 and estimate(text[:cut]) + estimate(note) > budget:
             cut = int(cut * 0.9)
@@ -393,7 +806,7 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
 
 
 def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
-          force: Optional[bool] = None) -> Packed:
+          force: Optional[bool] = None, decision_transport=None) -> Packed:
     """Assemble the worker context for this task. force=True/False overrides [pack] enabled."""
     from . import memory
 
@@ -401,7 +814,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     on = st["enabled"] if force is None else bool(force)
     from .config import language_settings
 
-    manifest: dict = {"version": VERSION, "backend": backend, "enabled": on, "budget": st["budget"],
+    # The manifest budget lists the zones this task actually packs: a task without a tools
+    # zone omits it, so pre-C-26 manifests stay byte-identical even with pack enabled.
+    budget_shown = {z: v for z, v in st["budget"].items() if z != "tools" or tools_zone_active(t)}
+    manifest: dict = {"version": VERSION, "backend": backend, "enabled": on, "budget": budget_shown,
                       "language": {**language_settings(cfg), **goal_meta(t)},
                       "tokens": {"total": 0, "by_zone": {}}, "kept": [], "dropped": [], "fallback": None}
     if not on:
@@ -500,7 +916,8 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
                                False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
         used_ids.add(m["id"])
-    zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest)
+    zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest,
+                               reserve=st["must_tokens"] or 0)
     zones["procedures"] = _fill(dedup(proc_items), budget["procedures"], manifest)
     zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
     rest = [m for m in mems if m["id"] not in used_ids]
@@ -517,12 +934,41 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         zones["memory"].append(Item("memory", "index", hint + "\n" + "\n".join(lines) +
                                     (f"\n(+{cut} more: agentkit memory list)" if cut else ""), must=True, level="L0"))
 
+    # C-26 WP1: the tools zone. Only tasks with a tool-scoped grant get one, so every task that
+    # does not use the new flags packs exactly as before (P5 byte-identical invariant).
+    tools_sel = None
+    if tools_zone_active(t):
+        try:
+            tools_sel = select_tools(cfg, t, backend, root, decision_transport=decision_transport)
+        except Exception as e:  # a broken catalog must not block the task: record, then continue
+            manifest["tools"] = {"error": str(e)[:200]}
+    else:
+        zones["tools"] = []
+    if tools_sel is not None:
+        zones["tools"] = _tools_items(cfg, t, tools_sel, root, backend)
+        manifest["tools"] = {"selected": tools_sel["selected"], "dropped": tools_sel["dropped"],
+                             "selected_tokens": tools_sel["selected_tokens"],
+                             "in_scope_tokens": tools_sel["in_scope_tokens"],
+                             "saved_tokens": tools_sel["saved_tokens"], "mode": tools_sel["mode"],
+                             "budget": tools_sel["budget"], "top_k": tools_sel["top_k"],
+                             "defer_threshold": tools_sel["defer_threshold"],
+                             "native_excluded": tools_sel["native_excluded"],
+                             "backend": tools_sel["backend"], "query_sha256": tools_sel["query_sha256"]}
+        if tools_sel.get("decision"):
+            # C-26 WP6: an enabled decision seat's advisory ranking, recorded in the manifest with
+            # what it measured and whether it was applied. Never part of `selected`.
+            manifest["tools"]["decision"] = tools_sel["decision"]
+        if settings(cfg).get("tools_deferred") and tools_sel["mode"] != "all":
+            manifest["tools"]["deferred"] = True
+            manifest["tools"]["directory"] = tool_directory(cfg, t, root)
+
     # render: stable zones first (cache-friendly), volatile last; goal/checks live in the backend frame
     titles = {"project": "PROJECT RULES", "skills": "MOUNTED SKILLS (binding for this task)",
               "docs": "MOUNTED DOCS", "decisions": "DECISIONS (binding; rejected options stay rejected)",
-              "procedures": "PROCEDURES (proven steps for this kind of task)", "memory": "PROJECT MEMORY"}
+              "procedures": "PROCEDURES (proven steps for this kind of task)", "memory": "PROJECT MEMORY",
+              "tools": "TOOLS FOR THIS TASK (MCP; call only these)"}
     parts = []
-    for z in ("project", "skills", "docs", "decisions", "procedures", "memory"):
+    for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "tools"):
         its = zones.get(z) or []
         if not its:
             continue
@@ -548,10 +994,39 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     manifest["tokens"]["total"] = estimate(brief_txt) + estimate(resume_txt)
     legacy_brief, _ = legacy(root, cfg, {**t, "resumes": 0}, backend, wt, d)
     manifest["tokens"]["legacy_brief"] = estimate(legacy_brief)
+    # C-26 WP4: the manifest-level must-inject marking. Same rows the audit proved are already
+    # written per item; this only rolls them up so a reader sees it without walking `kept`.
+    manifest["must_inject"] = _must_rollup(manifest, budget, st["must_tokens"])
     reminder = _reminder(zones)
     if reminder:
         manifest["reminder_tokens"] = estimate(reminder)
     return Packed(brief_txt, resume_txt, manifest, reminder)
+
+
+def _tools_items(cfg: dict, task: dict, selection: dict, root, backend: str = "") -> list:
+    """Render the selected tools as one must-keep item (compact signatures, never full schemas).
+
+    The brief tells the worker which tools exist and how to call them; the complete JSON
+    schema is served by ``agentkit mcp-filter``, so it never enters the prompt. The builtin
+    worker has no MCP client of its own (it reaches scripts through its script tools and an
+    MCP server only through the supervisor's ``mcp_request`` grant), so for it the section
+    names the selection without claiming the tools are directly callable."""
+    lines = []
+    for row in selection.get("selected") or []:
+        sig = row.get("signature") or f"{row.get('tool')}(...)"
+        lines.append(f"- {row['server']}: {sig}")
+    if not lines:
+        return []
+    text = "\n".join(lines)
+    if backend and backend not in EXTERNAL:
+        text += ("\n(These MCP tools are not directly callable from this worker; "
+                 "use the supervisor's mcp_request flow to reach a server.)")
+    from .script_shim import SCRIPT_SERVER
+
+    if any(r["server"] == SCRIPT_SERVER for r in selection.get("selected") or []):
+        text += "\n- script__NAME tools run a verified stored script; pass {'input': {...}}"
+    item = Item("tools", "tools", text, 1.0, True, "L0")
+    return [item]
 
 
 def _reminder(zones: dict) -> str:

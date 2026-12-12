@@ -96,6 +96,33 @@ allow_unsandboxed = false  # test-only escape hatch; keep false in production
 mode = "auto"          # auto | required: fail closed without bubblewrap; policy: explicit no process jail; off: test-only
 network = true         # false = no network; ["api.openai.com"] = domain allowlist via isolated proxy
 
+[groups]               # C-26 WP6: resource envelope for parallel group workers (not enforced yet)
+reserve_mib = 1843     # memory kept for OS + local gateway + duty officer (~1.8 GiB)
+write_worker_mib = 2048
+write_worker_cpus = 1.5
+write_worker_pids = 256
+readonly_mib = 768
+readonly_cpus = 0.5
+readonly_pids = 128
+max_parallel = 2
+handover_tokens = 900  # cap of the parent report a group child gets in its resume zone (0 = header only)
+# C-26 WP6 slice 5: perform the explore insertion at create; spread subtasks over >=2 HEALTHY
+# supplier aliases (health measured from the [usage] gateway ledger; never invented). With no
+# aliases listed the default path pins each subtask's declared alias, exactly as before.
+explore_auto = true
+supplier_aliases = []  # e.g. ["DeepSeek-V4.1-Flash-TR", "DeepSeek-V4.1-Flash"]
+alias_window_s = 21600  # health window (6 h) of gateway-measured requests per alias
+alias_min_requests = 5  # fewer measured requests -> declared-healthy, and the record says so
+alias_min_success = 0.9  # measured success ratio at or above this counts as healthy
+restart_cap = 2        # reserve funded restarts per subtask (RESTART_REQUESTED)
+# C-26 WP6 slice 5, item 4: reserve split and per-subtask weight shares of the token budget.
+budget_reserve_pct = 15.0   # share of budget.token_budget held for restart caps
+budget_alarm_pct = 80.0     # crossing this records an ALARM event; never a stop
+weight_explore = 0.5        # readonly helpers: explore/review/readonly share
+weight_write = 1.0
+weight_multifile = 1.5      # a write touching more than weight_multifile_paths paths
+weight_multifile_paths = 3
+
 [codeintel]
 backend = "auto"        # auto | builtin | xerj
 xerj_path = ""          # optional absolute path; otherwise PATH
@@ -125,6 +152,34 @@ style_after_chars = 4000  # auto: transcript size (beyond system + task) that tr
 chat = "auto"          # auto = the user's language; or a tag like "en", "zh"
 brief = "en"           # language of the final instruction and worker notes
 records = "en"         # language of model-written records (memory, decisions, pages, plans, proposals)
+
+[mcp_server]           # C-26 WP3 (0.3.0): manager-side schema budget
+profile = "full"       # full | core; core keeps ~10 common tools resident and lists the rest in one line each
+
+[usage]                # C-26 WP0: per-task usage read from the local gateway log (read-only)
+enabled = false        # true only when gateway_db points at the new-api SQLite file
+gateway_db = ""        # absolute path to the new-api database; never a key
+
+# C-26 WP6 decision seats: optional structured decision questions (probability per option).
+# OFF BY DEFAULT. Disabled or absent = every seat keeps today's behaviour, byte-for-byte.
+#
+# FREE-TIER DATA WARNING: a free tier may use submitted content to improve the provider's
+# products. Point this ONLY at PUBLIC project content. Never send private repository content,
+# credentials, customer data or anything under NDA to a free-tier decision endpoint.
+#
+# The seat is advisory: it may record, escalate or (with an explicit opt-in below) RECOMMEND.
+# It never accepts a task, never overrides the deterministic owner rules, never blocks a job.
+# The reference configuration is a Gemini Decision 1 endpoint; any endpoint with the same
+# request shape works (`{"model", "input": [{"type": "text", "text"}], "questions": ...}`).
+[decision]
+enabled = false        # master switch; false = byte-identical behaviour everywhere
+endpoint = ""          # e.g. "https://generativelanguage.googleapis.com/v1beta/decisions"
+model = ""             # e.g. "gemini-decision-1"; must be set for the seat to answer
+key_env = ""           # the ENV VAR NAME holding the key; never the key itself
+timeout_s = 30.0
+confidence_threshold = 0.8   # below this a seat escalates to the existing path, never acts
+explore_recommend_insert = false  # true = a high-confidence recommendation may INSERT an explore
+tool_rank_apply = false       # true = a high-confidence ranking may reorder within the candidate set
 """
 
 
@@ -134,6 +189,10 @@ MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MCP_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # C-23: "auto" (follow the user) or a short BCP-47-style tag ("en", "zh", "pt-BR").
 _LANG_TAG_RE = re.compile(r"^(auto|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$")
+
+# C-26 WP3: manager-side MCP schema profiles. "full" exposes all 39 tools with full schemas (the
+# pre-0.3.0 behavior); "core" keeps a resident set and defers the rest to agentkit_tool_search.
+MCP_PROFILES = ("full", "core")
 
 
 def mcp_servers(cfg: dict) -> dict:
@@ -215,10 +274,48 @@ _RULES = {
     "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
+    # C-26 WP6: resource envelope for parallel group workers. Validation only; enforcement
+    # lands with group core, so a config without [groups] keeps behaving exactly as before.
+    "groups": {"reserve_mib": ("nonnegative_int", "an integer >= 0"),
+               "write_worker_mib": ("positive_int", "a positive integer"),
+               "write_worker_cpus": ("positive_number", "a positive number"),
+               "write_worker_pids": ("positive_int", "a positive integer"),
+               "readonly_mib": ("positive_int", "a positive integer"),
+               "readonly_cpus": ("positive_number", "a positive number"),
+               "readonly_pids": ("positive_int", "a positive integer"),
+               "max_parallel": ("positive_int", "an integer >= 1"),
+               # C-26 WP6 slice 3: cap of the parent-handover section in a child's resume zone.
+               "handover_tokens": ("nonnegative_int", "an integer >= 0"),
+               # C-26 WP6 slice 4: routed evidence-pack cap and the explore trigger's path limit.
+               "evidence_tokens": ("nonnegative_int", "an integer >= 0"),
+               "explore_path_limit": ("nonnegative_int", "an integer >= 0"),
+               # C-26 WP6 slice 5: auto-insert an explore parent at create, supplier alias
+               # spreading (round-robin only with >=2 healthy aliases) and restart caps.
+               "explore_auto": ("bool", "a boolean"),
+               "supplier_aliases": ("str_list", "a list of non-empty strings"),
+               "alias_window_s": ("positive_int", "a positive integer"),
+               "alias_min_requests": ("nonnegative_int", "an integer >= 0"),
+               "alias_min_success": ("nonnegative_number", "a number >= 0"),
+               "restart_cap": ("nonnegative_int", "an integer >= 0"),
+               # C-26 WP6 slice 5, item 4: group token reserve and per-subtask weight shares.
+               "budget_reserve_pct": ("nonnegative_number", "a number >= 0"),
+               "budget_alarm_pct": ("nonnegative_number", "a number >= 0"),
+               "weight_explore": ("nonnegative_number", "a number >= 0"),
+               "weight_write": ("nonnegative_number", "a number >= 0"),
+               "weight_multifile": ("nonnegative_number", "a number >= 0"),
+               "weight_multifile_paths": ("nonnegative_int", "an integer >= 0")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
-                for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume")},
-             "reminder_rounds": ("int_list", "a list of positive integers")},
+                for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
+             "reminder_rounds": ("int_list", "a list of positive integers"),
+             # C-26 WP1 tools zone: top_k / defer threshold are counts, the override table is a list.
+             "tools_top_k": ("nonnegative_int", "an integer >= 0"),
+             "tools_min_score": ("nonnegative_number", "a number >= 0"),
+             "tools_defer_threshold": ("nonnegative_int", "an integer >= 0"),
+             "tools_native_keep": ("str_list", "a list of strings"),
+             "tools_deferred": ("bool", "a boolean"),
+             # C-26 WP4: room held for must-inject content inside the decisions zone budget.
+             "must_tokens": ("nonnegative_int", "an integer >= 0")},
     "compress": {"enabled": ("bool", "a boolean"),
                  "run_filters": ("bool", "a boolean"),
                  "dedup": ("bool", "a boolean"),
@@ -231,6 +328,24 @@ _RULES = {
     "language": {"chat": ("language_tag", '"auto" or a language tag such as "en", "zh"'),
                  "brief": ("language_tag", 'a language tag such as "en" or "zh"'),
                  "records": ("language_tag", 'a language tag such as "en" or "zh"')},
+    # C-26 WP3: manager-side MCP server schema profile. "full" is the pre-0.3.0 behavior.
+    "mcp_server": {"profile": ("mcp_profile", 'one of full|core')},
+    # C-26 WP0: per-task gateway accounting. Off by default; the DB is opened read-only, never created.
+    "usage": {"enabled": ("bool", "a boolean"),
+              "gateway_db": ("string", "a string (path to the new-api SQLite database)")},
+    # C-26 WP6 decision seats: optional, off by default. key_env is a NAME, never a value;
+    # the free-tier data warning lives beside the table (this module's EXAMPLE and the docs).
+    "decision": {"enabled": ("bool", "a boolean"),
+                 "endpoint": ("string", "a string (the decision endpoint URL)"),
+                 "model": ("string", "a string (the decision model id)"),
+                 "key_env": ("env_name", "an environment variable NAME such as DECISION_API_KEY, "
+                             "never a key value"),
+                 "auth_header": ("string", "a string (the request header that carries the key)"),
+                 "auth_scheme": ("string", 'a string (the auth scheme, e.g. "Bearer")'),
+                 "timeout_s": ("positive_number", "a positive number"),
+                 "confidence_threshold": ("threshold", "a number between 0 and 1"),
+                 "explore_recommend_insert": ("bool", "a boolean"),
+                 "tool_rank_apply": ("bool", "a boolean")},
 }
 
 # C-23 defaults: no fixed conversation language, English final instructions and records.
@@ -246,6 +361,8 @@ def _valid(kind: str, value) -> bool:
         return value in ("warn", "refuse", "off")
     if kind == "int_list":
         return isinstance(value, list) and all(_is_int(v) and v > 0 for v in value)
+    if kind == "str_list":
+        return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
     if kind in ("positive_int", "nonnegative_int"):
         return _is_int(value) and (value > 0 if kind == "positive_int" else value >= 0)
     if kind in ("positive_number", "nonnegative_number"):
@@ -263,6 +380,17 @@ def _valid(kind: str, value) -> bool:
         return isinstance(value, str) and value in ("auto", "terse", "normal")
     if kind == "language_tag":
         return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
+    if kind == "mcp_profile":
+        return isinstance(value, str) and value in MCP_PROFILES
+    if kind == "threshold":
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and 0.0 <= float(value) <= 1.0)
+    if kind == "env_name":
+        # A config carries the NAME of the variable; a value here is a leaked credential. An empty
+        # string is the documented "no key configured" default.
+        return value == "" or (isinstance(value, str) and bool(MCP_ENV_RE.match(value)))
+    if kind == "string":
+        return isinstance(value, str)
     return False
 
 
@@ -391,6 +519,84 @@ def model_configured(cfg: dict) -> bool:
         return True
     m = cfg.get("model") or {}
     return bool(m.get("base_url") or m.get("name") or os.environ.get("AGENTKIT_MODEL"))
+
+
+# C-26 WP0: gateway usage accounting is opt-in; an invalid value falls back to disabled.
+USAGE_DEFAULTS = {"enabled": False, "gateway_db": ""}
+
+
+def usage_settings(cfg: dict) -> dict:
+    """[usage] in effect: presence + read-only path of the gateway log. Never reads the file."""
+    raw = (cfg or {}).get("usage")
+    raw = raw if isinstance(raw, dict) else {}
+    enabled, path = raw.get("enabled"), raw.get("gateway_db")
+    return {"enabled": enabled is True,
+            "gateway_db": path if isinstance(path, str) else USAGE_DEFAULTS["gateway_db"]}
+
+
+# C-26 WP6: parallel-group resource envelope. Version 0.3.0 defaults: about 1.8 GiB
+# reserved for OS + local gateway + duty officer, then one write and one readonly worker
+# at the concurrency limit. Pure defaults; nothing is enforced until group core lands.
+GROUP_DEFAULTS = {
+    "handover_tokens": 900,
+    # C-26 WP6 slice 4: cap of a routed evidence pack in a child's resume zone, and the
+    # owner-approved explore trigger ("no evidence, paths empty or more than this many").
+    "evidence_tokens": 600,
+    "explore_path_limit": 3,
+    # C-26 WP6 slice 5: perform the explore insertion at create (owner rule; switchable off),
+    # supplier spreading only with >=2 healthy aliases, and the restart cap drawn from reserve.
+    "explore_auto": True,
+    "supplier_aliases": [],
+    "alias_window_s": 6 * 3600,
+    "alias_min_requests": 5,
+    "alias_min_success": 0.9,
+    "restart_cap": 2,
+    # C-26 WP6 slice 5, item 4: the group token budget splits this share into RESERVE (restart
+    # caps draw from it); per-subtask caps come from weight shares of the non-reserve pool.
+    "budget_reserve_pct": 15.0,
+    "budget_alarm_pct": 80.0,
+    "weight_explore": 0.5,
+    "weight_write": 1.0,
+    "weight_multifile": 1.5,
+    "weight_multifile_paths": 3,
+    "reserve_mib": 1843,
+    "write_worker_mib": 2048,
+    "write_worker_cpus": 1.5,
+    "write_worker_pids": 256,
+    "readonly_mib": 768,
+    "readonly_cpus": 0.5,
+    "readonly_pids": 128,
+    "max_parallel": 2,
+}
+
+
+def group_settings(cfg: dict) -> dict:
+    """[groups] in effect: defaults, overridden by valid values. Invalid values keep the default
+    (validation still reports them through config_problems) so diagnostics never crash."""
+    raw = (cfg or {}).get("groups")
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(GROUP_DEFAULTS)
+    for key, default in GROUP_DEFAULTS.items():
+        value = raw.get(key)
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                out[key] = value
+            continue
+        if isinstance(default, str):
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
+            continue
+        if isinstance(default, list):
+            # C-26 WP6 slice 5: supplier aliases are names; an empty or malformed list keeps []
+            # so the default path (pin each subtask's declared alias, or no alias at all) holds.
+            if isinstance(value, list) and all(isinstance(x, str) and x.strip() for x in value):
+                out[key] = [x.strip() for x in value]
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value > 0 or (key in ("reserve_mib", "handover_tokens") and value == 0):
+            out[key] = value
+    return out
 
 
 def repo_config_path(root: Path) -> Path:

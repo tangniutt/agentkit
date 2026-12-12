@@ -394,6 +394,9 @@ def schedule(root: Path) -> None:
                         backend_paths = cursor_state_paths(cfg, root) if cursor_config(cfg).get("config_dir") else []
                     for path in state_dirs + [git_dir / "worktrees"] + backend_paths:
                         path.mkdir(parents=True, exist_ok=True)
+                    extra_ro, extra_writable = _script_sandbox_flags(cfg, t, root / t["worktree"])
+                    for path in extra_ro:
+                        path.mkdir(parents=True, exist_ok=True)
                     sandbox_environment(env, d, t.get("backend", "builtin"), backend_paths, host_home, host_xdg)
                     net_dir = None
                     if domains is not None:
@@ -403,9 +406,9 @@ def schedule(root: Path) -> None:
                         ready_file = net_dir / "ready"
                         env["AGENTKIT_NET_PROXY_SOCKET"] = str(socket_path)
                     command = S.wrap(command, root / t["worktree"], d, root / ".agentkit" / "logs",
-                                     network=network, ro_paths=ro_paths, masked_paths=masked_paths,
+                                     network=network, ro_paths=ro_paths + extra_ro, masked_paths=masked_paths,
                                      writable_paths=[lock_path, git_dir / "worktrees", *state_dirs, *backend_paths,
-                                                     *([net_dir] if net_dir else [])])
+                                                     *extra_writable, *([net_dir] if net_dir else [])])
                     sandboxed = True
                     if domains is not None:
                         proxy_args = [sys.executable, "-I", "-B", "-u", "-m", "agentkit.netproxy", "host", "--socket", str(socket_path),
@@ -636,26 +639,96 @@ def content_hash(goal, checks, allow, model, tier, budget, base, baseline_must_f
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def dispatch_mcp_grants(cfg: dict, names: list) -> list:
-    """Validate --mcp names against the project registry and build dispatch grants."""
+def parse_mcp_spec(name: str) -> tuple:
+    """``server`` / ``server:tool`` -> (server, tool-or-None). Tool names are case-sensitive."""
+    text = str(name or "").strip()
+    if ":" not in text:
+        return text, None
+    server, _, tool = text.partition(":")
+    return server.strip(), tool.strip() or None
+
+
+def dispatch_mcp_grants(cfg: dict, names: list, root=None) -> list:
+    """Validate --mcp names against the project registry and build dispatch grants.
+
+    ``server`` keeps the pre-C-26 meaning (the whole service, ``tools: ["*"]``).
+    ``server:tool`` is an exact per-tool grant; an unknown tool fails here, at create time,
+    against the tool catalog (refreshing a stale cache once before refusing)."""
     registry = mcp_servers(cfg)
     if not names:
         return []
-    unknown = [n for n in names if n not in registry]
-    if unknown:
-        raise AKError(
-            f"MCP server {unknown[0]!r} is not in the project registry",
-            "register it under [mcp_servers.<name>] in .agentkit/config.toml first "
-            "(command, args, env variable names only)",
-            "add [mcp_servers.NAME] to .agentkit/config.toml, then agentkit task create ... --mcp NAME",
-            code="AK-MCP-UNKNOWN",
-        )
+    servers, tools = [], {}
+    for raw in names:
+        server, tool = parse_mcp_spec(raw)
+        if not server:
+            raise AKError(f"bad --mcp value {raw!r}", "use NAME or NAME:TOOL",
+                          "agentkit task create ... --mcp server[:tool]", code="AK-USAGE")
+        if server not in registry:
+            raise AKError(
+                f"MCP server {server!r} is not in the project registry",
+                "register it under [mcp_servers.<name>] in .agentkit/config.toml first "
+                "(command, args, env variable names only)",
+                "add [mcp_servers.NAME] to .agentkit/config.toml, then agentkit task create ... --mcp NAME",
+                code="AK-MCP-UNKNOWN",
+            )
+        if tool is None:
+            servers.append(server)
+        else:
+            tools.setdefault(server, []).append(tool)
     grants, seen = [], set()
-    for name in names:
+    for name in servers:
         if name in seen:
             continue
         seen.add(name)
-        grants.append({"server": name, "tools": ["*"], "granted_by": "dispatch", "granted_at": time.time()})
+        grants.append({"server": name, "tools": ["*"], "source": "explicit",
+                       "granted_by": "dispatch", "granted_at": time.time()})
+    for name in sorted(tools):
+        if name in seen:
+            continue  # a whole-server grant already covers every tool
+        seen.add(name)
+        grants.append({"server": name, "tools": _validate_tools(cfg, name, tools[name], root), "source": "explicit",
+                       "granted_by": "dispatch", "granted_at": time.time()})
+    return grants
+
+
+def _validate_tools(cfg: dict, server: str, tools: list, root=None) -> list:
+    """Keep only tool names the catalog knows; an unknown one is refused, never guessed."""
+    from . import toolcat
+
+    try:
+        known = set(toolcat.tool_names(root if root is not None else Path.cwd(), cfg, server))
+    except AKError:
+        # The server cannot hand shake right now: keep the names and let mcp-filter refuse
+        # at call time (recorded as an event) instead of blocking dispatch on a flaky server.
+        return sorted(set(tools))
+    unknown = [tool for tool in tools if tool not in known]
+    if unknown:
+        raise AKError(f"tool {unknown[0]!r} is not served by MCP server {server!r}",
+                      "the catalog's tools/list does not contain that name (case-sensitive)",
+                      f"agentkit tools list --server {server}", code="AK-MCP-TOOL-UNKNOWN")
+    return sorted(set(tools))
+
+
+def dispatch_auto_grants(cfg: dict, allow: list | None, root) -> list:
+    """``--mcp-auto``: the manager declares a scope; the packer picks tools per task.
+
+    The grant records every allowed server with ``tools: ["*"]`` (whole service = the scope)
+    and ``source: "auto"``, so the packer may select any tool inside it, while the filter
+    still serves ONLY what the selection picked. ``allow`` narrows the registry."""
+    from . import toolcat
+
+    registry = mcp_servers(cfg)
+    names = [n for n in (allow or []) if n] or sorted(registry)
+    unknown = [n for n in names if n not in registry]
+    if unknown:
+        raise AKError(f"MCP server {unknown[0]!r} is not in the project registry",
+                      "--mcp-allow names servers from [mcp_servers]",
+                      "agentkit tools list", code="AK-MCP-UNKNOWN")
+    grants = []
+    for name in names:
+        toolcat.server_entry(root, cfg, name)  # prove it hands shakes now, not at call time
+        grants.append({"server": name, "tools": ["*"], "source": "auto",
+                       "granted_by": "dispatch", "granted_at": time.time()})
     return grants
 
 
@@ -668,14 +741,29 @@ def grant_tools(t: dict, server: str) -> list:
     return tools
 
 
+def grant_covers(t: dict, server: str, tool: str | None = None) -> bool:
+    """Tool-level coverage: a whole-server grant covers every tool; a per-tool grant is exact."""
+    granted = grant_tools(t, server)
+    if not granted:
+        return False
+    if "*" in granted:
+        return True
+    return tool is not None and tool in granted
+
+
 def mcp_denial(t: dict, enabled: list) -> str:
-    """Policy message when enabled MCP servers are not fully covered by grants, else ''."""
+    """Policy message when enabled MCP servers are not fully covered by grants, else ''.
+
+    ``enabled`` is a list of server names or ``server:tool`` pairs (C-26 WP1); a server entry
+    needs a whole-server grant, a tool entry needs that tool."""
     enabled = sorted({str(x) for x in enabled if str(x)})
-    uncovered = [name for name in enabled if not grant_tools(t, name)]
-    if not uncovered:
-        return ""
-    return (f"MCP server {uncovered[0]!r} is enabled without a task grant; "
-            "every enabled MCP server must be granted (task create --mcp NAME)")
+    for entry in enabled:
+        server, tool = parse_mcp_spec(entry)
+        if not grant_covers(t, server, tool):
+            what = f"MCP server {server!r}" if tool is None else f"MCP tool {server}:{tool}"
+            return (f"{what} is enabled without a task grant; "
+                    "every enabled MCP server/tool must be granted (task create --mcp server[:tool])")
+    return ""
 
 
 def task_type(goal: str) -> str:
@@ -686,6 +774,24 @@ def task_type(goal: str) -> str:
         if any(w in g for w in words):
             return typ
     return "other"
+
+
+def _script_sandbox_flags(cfg: dict, task: dict, worktree: Path) -> tuple:
+    """Sandbox extras so the script shim can read this task's record from inside the worker.
+
+    A granted script that is ungranted, unverified or edited after the grant is refused at
+    call time; that needs .agentkit/scripts and .agentkit/tasks/<id>/task.json to be
+    visible, writable only for the script track record (C-26 WP2)."""
+    from .scripts import granted_scripts
+
+    if not granted_scripts(task):
+        return [], []
+    root = Path(worktree).parent.parent.parent  # <root>/.agentkit/worktrees/<id> -> <root>
+    if not re.match(r"^t[0-9a-f]{6,12}$", str(task.get("id") or "")):
+        return [], []  # not a dispatched task record: nothing to expose
+    scripts = root / ".agentkit" / "scripts"
+    record = root / ".agentkit" / "tasks" / str(task.get("id"))
+    return [scripts, record], [scripts]
 
 
 def _check_backend_config_dir(path: Path, root: Path, backend: str, allowed: bool) -> None:
@@ -1089,8 +1195,18 @@ def dispatch_lint(cfg: dict, a, goal_text: str) -> list:
     return out
 
 
-def create(ctx: Ctx, a) -> dict:
+def create(ctx: Ctx, a, **extra) -> dict:
+    """Create one task. ``extra`` lets the dispatch seam hand context (slice 3) to the record
+    without a second task engine: ``dispatch_context`` text and/or its labelled estimate. Keys
+    are whitelisted here so a typo cannot silently land in task.json."""
     from . import images as I, models as M
+
+    allowed = {"dispatch_context", "dispatch_estimate"}
+    unknown = sorted(set(extra) - allowed)
+    if unknown:
+        raise AKError(f"unknown create field(s): {', '.join(unknown)}", f"allowed: {', '.join(sorted(allowed))}",
+                      "agentkit task create --help", code="AK-USAGE")
+    extra = {k: v for k, v in extra.items() if v not in (None, "")}
 
     cfg = ctx.config
     backend = getattr(a, "backend", "builtin") or "builtin"
@@ -1115,7 +1231,19 @@ def create(ctx: Ctx, a) -> dict:
     goal_original = goal_text
     goal_summary_en = _goal_summary(a)
     root = ctx.root
-    mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []))
+    mcp_grants = dispatch_mcp_grants(cfg, list(getattr(a, "mcp", None) or []), root)
+    if getattr(a, "mcp_auto", False):
+        # C-26 WP1: the manager hands over the scope; the packer picks tools per task.
+        auto = dispatch_auto_grants(cfg, list(getattr(a, "mcp_allow", None) or []), root)
+        covered = {g["server"] for g in mcp_grants}
+        mcp_grants += [g for g in auto if g["server"] not in covered]
+    for name in getattr(a, "script", None) or []:
+        from .scripts import check_name
+
+        check_name(name)
+    from .scripts import dispatch_script_grants
+
+    script_grants = dispatch_script_grants(cfg, root, list(getattr(a, "script", None) or []))
     if not ctx.is_git or not shutil.which("git"):
         raise AKError("not a git repository", "dispatch mode isolates each worker in a git worktree (M-14)",
                       "git init && git add -A && git commit -m init   (direct-mode tools work without git)")
@@ -1289,6 +1417,17 @@ def create(ctx: Ctx, a) -> dict:
             t["memory_pack"] = memory_pack
         if mcp_grants:
             t["mcp_grants"] = mcp_grants
+        if script_grants:
+            t["script_grants"] = script_grants
+        # C-26 WP0: only the gateway token NAME; the key never enters AgentKit.
+        if str(getattr(a, "usage_token", "") or "").strip():
+            t["usage_token"] = str(a.usage_token).strip()
+        # C-26 WP6 slice 3: the dispatch seam's prepared context rides the record (the pack reads
+        # it into the budgeted resume zone); the estimate is stored labelled, never as a measurement.
+        if extra.get("dispatch_context"):
+            t["dispatch_context"] = str(extra["dispatch_context"])[:20000]
+        if isinstance(extra.get("dispatch_estimate"), dict):
+            t["dispatch_estimate"] = dict(extra["dispatch_estimate"])
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -1317,7 +1456,9 @@ def create(ctx: Ctx, a) -> dict:
         out["backend"] = backend
     if mcp_grants:
         out["mcp_grants"] = [grant["server"] for grant in mcp_grants]
-    elif a.model is None and len(M.all_models(cfg)) > 1:
+    if script_grants:
+        out["script_grants"] = [grant["script"] for grant in script_grants]
+    if not mcp_grants and not script_grants and a.model is None and len(M.all_models(cfg)) > 1:
         out["model"] = spec.name
     if warnings:
         out["warnings"] = warnings
@@ -1518,7 +1659,7 @@ def run_task(root: Path, tid: str) -> None:
         cls = (CodexBackend if backend == "codex" else OpenCodeBackend if backend == "opencode"
                else QoderBackend if backend == "qoder" else
                ClaudeCodeBackend if backend == "claude_code" else CursorBackend)
-        backend_options = {"root": root} if backend in ("qoder", "cursor") else {}
+        backend_options = {"root": root}
         if credential_value:
             backend_options.update(credential_env=credential_env, credential_value=credential_value)
         worker = cls(cfg, t, wt, d, **backend_options, on_progress=progress, check_stop=lambda: state["stop"],
@@ -1841,6 +1982,160 @@ def _write_evidence(root: Path, t: dict, wt: Path, changes: dict, checks: list, 
     return report, json.loads(retro_path.read_text(encoding="utf-8"))
 
 
+def transcript_commands(transcript: Path) -> list:
+    """C-26 WP4: the builtin worker's ``run`` calls and their exit codes, in order.
+
+    The transcript is the authoritative record (each ``run`` tool call is followed by its tool
+    result); this is *input* to :func:`agentkit.report.parse`, not a second report definition."""
+    out: list = []
+    if not transcript or not transcript.exists():
+        return out
+    pending: dict = {}
+    for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") == "run":
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        args = {}
+                    pending[tc.get("id")] = str((args or {}).get("command") or "")
+        elif msg.get("role") == "tool" and msg.get("tool_call_id") in pending:
+            cmd = pending.pop(msg["tool_call_id"])
+            try:
+                env = json.loads(msg.get("content") or "{}")
+            except ValueError:
+                env = {}
+            data = env.get("data") if isinstance(env, dict) else None
+            code = data.get("exit_code") if isinstance(data, dict) else None
+            if code is None and isinstance(env, dict) and env.get("error"):
+                code = None  # denied / failed to start: an explicit "no exit code", never a guess
+            out.append({"cmd": cmd, "exit": code if isinstance(code, int) else None})
+    return out
+
+
+def _handover(root: Path, t: dict, verdict: str, changes: dict, checks: list) -> dict:
+    """C-26 WP4: the seven-field completion report for this task, read from stored facts only.
+
+    One definition (``agentkit.report``); here we only gather. Nothing is established that the
+    task record does not already hold: the worker's text is parsed for dead_ends/open_questions/
+    next_step, and anything unparsed stays in ``raw`` for the reader."""
+    from . import report as R
+
+    d = tpath(root, t["id"])
+    claim = str(t.get("claim") or "")
+    cmds = transcript_commands(d / "transcript.jsonl")
+    parsed = R.parse(claim, transcript_commands=cmds)
+    changed = [rel if st == "M" else f"{st} {rel}" for rel, st in sorted(changes.items())]
+    status = t.get("worker_status") or t.get("status") or verdict
+    # The verifier's verdict is the outcome the manager acts on; the worker status is context.
+    out = R.structure(status=str(status), changed_files=changed or parsed["changed_files"],
+                      commands_run=parsed["commands_run"] or cmds, checks=checks,
+                      dead_ends=parsed["dead_ends"], open_questions=parsed["open_questions"],
+                      next_step=parsed["next_step"] or _default_next(verdict, t),
+                      raw=parsed.get("raw"), degraded=parsed.get("degraded"))
+    out["verdict"] = verdict
+    # C-26 WP6 slice 4: an explore/review preset's structured deliverable travels INSIDE this
+    # report object (siblings of the seven fields), never as an eighth field: it is read by the
+    # group, not by the report's consumers.
+    out.update(R.parse_transport(claim))
+    q = t.get("question")
+    if isinstance(q, dict) and q.get("question"):
+        out["open_questions"] = [f"worker asked: {q['question']}"] + out["open_questions"]
+    return out
+
+
+def _default_next(verdict: str, t: dict) -> str:
+    """A next step stated by the verifier's own outcome, not by the worker. Empty is a real answer."""
+    if verdict == "pass":
+        return ""
+    if t.get("stopped") == "budget":
+        return "resume with a larger budget (agentkit task resume ID --budget-*)"
+    if t.get("status") in ("paused", "interrupted", "stopped"):
+        return "resume the task in its worktree (agentkit task resume ID)"
+    if verdict == "invalid":
+        return "fix the acceptance check command, then create a new task"
+    return "inspect the failing checks (agentkit logs ID --errors)"
+
+
+def _gateway_models(cfg: dict, t: dict):
+    """Every model id this task's requests could have carried, current first; None if unknowable.
+
+    For the builtin backend the task record holds an AgentKit *alias*, while ``models.py`` sends
+    ``spec.model_id``; the gateway only knows the id. The alias itself is never queried (that could
+    match another model's rows), and when the alias no longer resolves there is no honest id to
+    use, so this returns None. External CLI backends send their own model id, which the record
+    holds verbatim.
+
+    A handoff changes ``model`` but the token is per task, so rows from an earlier segment are
+    still this task's (same token, same window). Enumerating the names the record itself
+    remembers keeps that window exact instead of silently under-counting."""
+    names = [t.get("model")]
+    for entry in t.get("model_history") or []:
+        if isinstance(entry, dict):
+            names.extend([entry.get("from"), entry.get("to")])
+    ordered: list = []
+    for name in names:
+        name = str(name or "").strip()
+        if name and name not in ordered:
+            ordered.append(name)
+    if (t.get("backend") or "builtin") != "builtin":
+        return ordered or None
+    resolved: list = []
+    try:
+        from . import models as M
+
+        for name in ordered:
+            model_id = M.pick(cfg, name).model_id
+            if model_id not in resolved:
+                resolved.append(model_id)
+    except Exception:  # the model was removed/reconfigured: the gateway id is unknowable now
+        return None
+    return resolved or None
+
+
+def _task_usage(cfg: dict, t: dict, usage_cfg: dict, *, end_epoch: float) -> dict:
+    """C-26 WP0: aggregate this task's gateway rows, or ``unmeasured`` with a factual reason.
+
+    Attribution is token name + model name + the task's window. Never raises into verify and never
+    estimates: a missing token, model or window is an explicit ``unmeasured``."""
+    from . import usage as U
+
+    token = str(t.get("usage_token") or "")
+    if not token:
+        return {"source": "unmeasured", "reason": "no --usage-token recorded for this task"}
+    start, end = U.task_window(t, end_epoch=end_epoch)
+    if start is None:
+        return {"source": "unmeasured", "reason": "task start time is unknown"}
+    models = _gateway_models(cfg, t)
+    if not models:
+        return {"source": "unmeasured", "reason": "the gateway model id for this task is unknown"}
+    try:
+        parts = [U.task_usage(usage_cfg.get("gateway_db") or "", token_name=token,
+                              model_name=model, start_epoch=start, end_epoch=end)
+                 for model in models]
+    except Exception as e:  # accounting must never break verification; say why instead
+        return {"source": "unmeasured", "reason": f"gateway aggregation failed ({type(e).__name__})"}
+    for part in parts:
+        if part.get("source") != "gateway":
+            return part  # one unreadable ledger is unmeasured, never partially guessed
+    first = dict(parts[0])
+    for part in parts[1:]:
+        for key in ("requests", "prompt_tokens", "completion_tokens", "cache_read_tokens",
+                    "cache_unknown_requests"):
+            first[key] += part.get(key, 0)
+    if len(parts) > 1:  # a handoff: say which ids were summed, never present one as the whole story
+        first["models"] = [part["model"] for part in parts]
+    return first
+
+
 def verify_task(root: Path, tid: str) -> dict:
     """Independent verification: copy the worker's diff onto a fresh worktree at the base commit
     and re-run the checks there. The worker's own claim is never consulted."""
@@ -1959,6 +2254,14 @@ def verify_task(root: Path, tid: str) -> dict:
         report["memory_pin_suggested"] = t["memory_pin_suggested"]
     if t.get("mcp_grants"):
         report["mcp_grants"] = t["mcp_grants"]
+    if t.get("script_grants"):
+        report["script_grants"] = [g["script"] for g in t["script_grants"] if isinstance(g, dict)]
+        from .events import read_events
+
+        calls = [e for e in read_events(root, tid) if e.get("event") == "script_call"]
+        if calls:  # evidence the granted scripts ran, and how they exited
+            report["script_calls"] = [{k: e.get(k) for k in ("name", "ok", "exit", "error_code")
+                                       if e.get(k) is not None} for e in calls[-5:]]
     if t.get("mcp_applications"):
         report["mcp_applications"] = t["mcp_applications"]
     if t.get("question"):
@@ -1970,6 +2273,20 @@ def verify_task(root: Path, tid: str) -> dict:
                            "step": t.get("last_step", t.get("rounds", 0)), "log": f"agentkit logs {tid} --errors"}
         if t.get("resets_at"):
             report["error"]["resets_at"] = t["resets_at"]
+    report["handover"] = _handover(root, t, verdict, changes, checks)
+    # C-26 WP0: read the gateway ledger for this task, or say honestly that it cannot be measured.
+    # Disabled [usage] adds no key at all (report.json stays byte-identical to pre-WP0).
+    from .config import usage_settings
+
+    usage_cfg = usage_settings(cfg)
+    if usage_cfg["enabled"]:
+        report["usage"] = _task_usage(cfg, t, usage_cfg, end_epoch=time.time())
+        # C-26 WP6 slice 3: reconcile the dispatch seam's labelled estimate against this reading,
+        # both sides labelled. ``unmeasured`` stays unmeasured (the estimate is not backfilled).
+        if isinstance(t.get("dispatch_estimate"), dict):
+            from . import dispatch as dispatch_seam
+
+            report["usage_estimate"] = dispatch_seam.reconcile(t["dispatch_estimate"], report["usage"])
     report, _retrospective = _write_evidence(root, t, wt, changes, checks, verdict, flags, report, artifacts)
     atomic_write(tpath(root, tid) / "report.json", json.dumps(redact(report), ensure_ascii=False, indent=1).encode("utf-8"))
     return report
@@ -2109,6 +2426,8 @@ def compact_status(root: Path, t: dict) -> dict:
         s["question"] = t["question"]["question"][:120]
     if t.get("mcp_grants"):
         s["mcp_grants"] = [str(g.get("server")) for g in t["mcp_grants"] if isinstance(g, dict)]
+    if t.get("script_grants"):
+        s["script_grants"] = [str(g.get("script")) for g in t["script_grants"] if isinstance(g, dict)]
     if t.get("mcp_applications"):
         s["mcp_applications"] = [{"server": a.get("server"), "outcome": a.get("outcome")}
                                  for a in t["mcp_applications"][-3:] if isinstance(a, dict)]
@@ -2132,10 +2451,28 @@ def compact_status(root: Path, t: dict) -> dict:
     return s
 
 
+def _usage_line(usage: dict) -> dict:
+    """C-26 WP0: the compact form of ``report["usage"]`` — numbers only if they were measured."""
+    if usage.get("source") != "gateway":
+        return {"source": "unmeasured", "reason": str(usage.get("reason") or "not measured")[:120]}
+    return {"source": "gateway", "requests": int(usage.get("requests") or 0),
+            "prompt": int(usage.get("prompt_tokens") or 0),
+            "completion": int(usage.get("completion_tokens") or 0),
+            "cache_read": int(usage.get("cache_read_tokens") or 0),
+            "cache_unknown": int(usage.get("cache_unknown_requests") or 0)}
+
+
 def compact_report(rep: dict) -> tuple:
     """≤300 tokens. C-06 trims what the host already knows: the check command and log id of a
     passing check (its index is its identity), the constant env, the task branch (always
-    agentkit/<id>) and the worker's claim when the verifier confirmed a pass."""
+    agentkit/<id>) and the worker's claim when the verifier confirmed a pass.
+
+    C-26 WP4: the seven-field completion report (``rep["handover"]``) is rendered here too.
+    Every one of the seven keys is kept; when room runs out each is *trimmed* (shorter lists,
+    clipped strings, then ``report.compact``'s second pass), never dropped. The raw text behind
+    it is left out of the short view entirely -- ``report.json`` and ``agentkit logs`` hold it."""
+    from . import report as R
+
     checks = []
     for c in rep.get("checks") or []:
         c = dict(c)
@@ -2159,9 +2496,26 @@ def compact_report(rep: dict) -> tuple:
         tail["question"] = rep["question"]
     if rep.get("mcp_applications"):
         tail["mcp_applications"] = rep["mcp_applications"][-3:]
+    if rep.get("script_grants"):
+        head["script_grants"] = rep["script_grants"]
+    if rep.get("script_calls"):
+        tail["script_calls"] = rep["script_calls"][-3:]
+    # C-26 WP0: one line of measured usage (or ``unmeasured``); absent when [usage] is off.
+    if isinstance(rep.get("usage"), dict):
+        tail["usage"] = _usage_line(rep["usage"])
+    # C-26 WP4: the seven-field structure goes in a stable place before the budget is measured.
+    # Its size is subtracted from the room the legacy base gets; the seven keys are never evicted.
+    structure = rep.get("handover")
     room = REPORT_CHARS - 200 - len(dumps(head)) - len(dumps(tail))
-    comp, trunc = V._compact(base, room)
-    return {**head, **comp, **tail}, trunc
+    if structure is not None:
+        fixed = {**head, **tail}
+        structure = R.fits(structure, max(0, room - len(dumps(fixed))), size=lambda d: len(dumps(d)) + 1)
+        room -= len(dumps(structure)) + 1
+    comp, trunc = V._compact(base, max(80, room))
+    out = {**head, **comp, **tail}
+    if structure is not None:
+        out["handover"] = structure
+    return out, trunc
 
 
 def report_view(ctx: Ctx, tid: str) -> tuple:

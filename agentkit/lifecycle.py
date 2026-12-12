@@ -225,7 +225,12 @@ def cmd_uninstall(ctx: Ctx, a) -> Result:
         if r not in repos and (p / ".agentkit").is_dir():
             repos.append(r)
     plans = [_repo_plan(Path(r)) for r in repos]
-    user_paths = [str(p) for p in (config_dir(), data_dir()) if p.exists()]
+    from .groups import home as groups_home
+
+    # C-26 WP6: task groups live under $AGENTKIT_HOME/groups. Only that subdirectory is ours;
+    # the home itself may be the agent's working directory and is never offered for deletion.
+    group_home = groups_home() / "groups"
+    user_paths = [str(p) for p in (config_dir(), data_dir(), group_home) if p.exists()]
     keep_pkg = a.keep_package or a.this_repo
     package = None if keep_pkg else f"{sys.executable} -I -m pip uninstall -y agentkit"
     branches = sum(len(p["branches"]) for p in plans)

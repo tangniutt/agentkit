@@ -40,6 +40,16 @@ temp directory that a machine restart wipes.
   before dispatching: if it passes, it proves nothing and the task's verdict will
   be invalid. When no existing check fails, prescribe a not-yet-existing test or
   artifact as the check.
+- **The acceptance command must resolve in the baseline.** Extract the exact path
+  or node id from the acceptance command and run it in the unmodified baseline
+  with the same interpreter/venv: it must fail on assertion/behaviour, not on
+  collection (`file or directory not found`). If it cannot resolve, repair the
+  brief before dispatch — point it at an existing file, or make creating that
+  file an explicit deliverable. Four dispatches burned rounds on unresolvable
+  acceptance commands and landed `changed: (none)`; that is a dispatch fault.
+- **Cite task verdicts by segment, never by task id alone.** One task id can
+  carry several segments with different verdicts; check which segment a verdict
+  belongs to before treating it as evidence.
 - Only independent verification counts as success. A worker's self-report, a
   summary, or a green-looking log is a claim, not evidence. The manager re-runs
   the checks, reads the diff, and spot-reads the code before accepting.
