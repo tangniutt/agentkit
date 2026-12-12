@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1689 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4822 tokens).
+JSON form: `agentkit manual` (overview, ~1713 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4905 tokens).
 
 ## Quick start (supervisor)
 
@@ -1075,6 +1075,36 @@ remove all; dry run default
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** destructive
 - **Example:** `agentkit uninstall --this-repo`
+
+### `agentkit evidence export`
+
+findings corpus
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `--group` | str |  | export this group's scratchpad entries |
+| `--task` | str |  | export this task's evidence-pack findings |
+| `--out` | str |  | write the corpus here (default: print it) |
+
+- **Output `data`:** `source,entries,stale_at_export,out? | corpus`
+- **Errors:** `AK-EVIDENCE` (an evidence corpus could not be read, is not a corpus, or has no findings), `AK-GROUP-STATE` (group state.json is missing, partial or corrupt; scheduling cannot resume), `AK-TASK-UNKNOWN` (unknown or invalid task id)
+- **Side effects:** ro
+- **Example:** `agentkit evidence export --group g1a2b3c --out facts.json`
+
+### `agentkit evidence import`
+
+carry facts; stale refused
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `file` | str |  | corpus written by `agentkit evidence export` |
+| `--into` | str |  | required; group:GID to append into its scratchpad, or task:TID (needs --doc) |
+| `--doc` | str |  | with --into task:TID: write a mountable doc here |
+
+- **Output `data`:** `into,added,deduped,entries | findings,doc`
+- **Errors:** `AK-EVIDENCE-STALE` (an evidence corpus cites files that changed in this tree; the import was refused), `AK-USAGE` (bad command line arguments)
+- **Side effects:** state
+- **Example:** `agentkit evidence import facts.json --into group:g1a2b3c`
 
 ### `agentkit manual`
 

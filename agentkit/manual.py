@@ -170,6 +170,12 @@ SPEC: dict = {
                    "err": ["AK-GROUP", "AK-GROUP-STATE"], "fx": ["state"], "ex": "agentkit group wait g1a2b3c --timeout 60"},
     "group list": {"do": "groups + counts", "out": "total,groups[{id,status,counts}]", "err": [], "fx": ["ro"],
                    "ex": "agentkit group list"},
+    "evidence export": {"do": "findings corpus", "out": "source,entries,stale_at_export,out? | corpus",
+                        "err": ["AK-EVIDENCE", "AK-GROUP-STATE", "AK-TASK-UNKNOWN"],
+                        "fx": ["ro"], "ex": "agentkit evidence export --group g1a2b3c --out facts.json"},
+    "evidence import": {"do": "carry facts; stale refused", "out": "into,added,deduped,entries | findings,doc",
+                        "err": ["AK-EVIDENCE-STALE", "AK-USAGE"],
+                        "fx": ["state"], "ex": "agentkit evidence import facts.json --into group:g1a2b3c"},
     "pack": {"do": "task context | code evidence", "out": "task,enabled,tokens,goal,brief,resume? | manifest",
              "err": ["AK-TASK-UNKNOWN"], "fx": ["ro"], "ex": "agentkit pack --task t1"},
     "tools refresh": {"do": "cache tool catalog", "out": "servers,refreshed,failed",
@@ -405,7 +411,7 @@ def compact_detail(path: str, entry) -> dict:
     # it inside the hard 5000-token cap (the full key list stays in `agentkit manual <cmd>`).
     # WP6 decision seats cost the manual ~10 tokens; clipping to 32 pays for them without raising
     # either cap (full < 5000, overview < 1900) -- trim, never raise.
-    d["out"] = short(d["out"], 32)
+    d["out"] = short(d["out"], 30)
     args = [compact_arg(x) for x in d["args"]]
     # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
     # its 5000-token cap; the compact row names the count and the detail views list them all.

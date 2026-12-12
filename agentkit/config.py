@@ -32,6 +32,7 @@ retain_days = 7        # .agentkit/logs older than this are deleted automaticall
 [tasks]
 concurrency = 2        # global worker limit
 max_handoffs = 2       # model switches per task
+snapshot_tokens = 600  # cap of the compact retry snapshot a retried/resumed task gets (0 = off)
 
 [worker]
 supervisor_enabled = true  # external stall detection: a segment with no growth at 2x its expected time is killed and resumed (max 2)
@@ -122,6 +123,7 @@ weight_explore = 0.5        # readonly helpers: explore/review/readonly share
 weight_write = 1.0
 weight_multifile = 1.5      # a write touching more than weight_multifile_paths paths
 weight_multifile_paths = 3
+scratchpad_tokens = 800     # cap of the group known-findings scratchpad fed to dispatches (0 = off)
 
 [codeintel]
 backend = "auto"        # auto | builtin | xerj
@@ -269,6 +271,8 @@ _RULES = {
     "tasks": {"lint": ("lint_mode", '"warn", "refuse" or "off"'), "lint_goal_tokens": ("positive_int", "an integer >= 1"),
               "concurrency": ("positive_int", "an integer >= 1"),
               "max_handoffs": ("nonnegative_int", "an integer >= 0"),
+              # Post-0.3.0 batch 1: cap of the compact retry snapshot; 0 disables it entirely.
+              "snapshot_tokens": ("nonnegative_int", "an integer >= 0"),
               "min_free_mb": ("nonnegative_int", "an integer >= 0")},
     "worker": {"supervisor_enabled": ("bool", "a boolean")},
     "worktree": {"link": ("regex_list", "a list of strings")},
@@ -303,7 +307,9 @@ _RULES = {
                "weight_explore": ("nonnegative_number", "a number >= 0"),
                "weight_write": ("nonnegative_number", "a number >= 0"),
                "weight_multifile": ("nonnegative_number", "a number >= 0"),
-               "weight_multifile_paths": ("nonnegative_int", "an integer >= 0")},
+               "weight_multifile_paths": ("nonnegative_int", "an integer >= 0"),
+               # Post-0.3.0 batch 1: cap of the group known-findings scratchpad (0 = off).
+               "scratchpad_tokens": ("nonnegative_int", "an integer >= 0")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
                 for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
@@ -559,6 +565,9 @@ GROUP_DEFAULTS = {
     "weight_write": 1.0,
     "weight_multifile": 1.5,
     "weight_multifile_paths": 3,
+    # Post-0.3.0 batch 1: the group known-findings scratchpad, bounded like every other zone.
+    # 0 disables it and restores byte-identical behaviour (no scratchpad.json is written).
+    "scratchpad_tokens": 800,
     "reserve_mib": 1843,
     "write_worker_mib": 2048,
     "write_worker_cpus": 1.5,
@@ -594,13 +603,27 @@ def group_settings(cfg: dict) -> dict:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        if value > 0 or (key in ("reserve_mib", "handover_tokens") and value == 0):
+        if value > 0 or (key in ("reserve_mib", "handover_tokens", "scratchpad_tokens") and value == 0):
             out[key] = value
     return out
 
 
 def repo_config_path(root: Path) -> Path:
     return root / ".agentkit" / "config.toml"
+
+
+TASK_DEFAULTS = {"snapshot_tokens": 600}
+
+
+def task_settings(cfg: dict) -> dict:
+    """[tasks] in effect: the retry-snapshot cap (default 600; 0 disables the feature)."""
+    raw = (cfg or {}).get("tasks")
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(TASK_DEFAULTS)
+    value = raw.get("snapshot_tokens")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        out["snapshot_tokens"] = value
+    return out
 
 
 def _toml_value(v) -> str:

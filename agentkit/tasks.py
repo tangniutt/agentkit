@@ -1503,6 +1503,11 @@ def run_task(root: Path, tid: str) -> None:
     if not os.environ.get("AGENTKIT_SANDBOX"):
         running["pid"] = os.getpid()
     t = update(root, tid, **running)
+    # A fresh dispatch gets NO snapshot: clear any stale file from a previous attempt (this path
+    # only runs a queued task, so a first dispatch has nothing to purge).
+    from . import snapshot as _snapshot
+
+    _snapshot.purge(tpath(root, tid))
     events = EventLog(root, tid, "task")
     events.emit("started", step=0, pid=t.get("pid"))
     d = tpath(root, tid)
@@ -1760,6 +1765,15 @@ def run_task(root: Path, tid: str) -> None:
                                           d / "transcript.jsonl" if backend == "builtin" else None, st["rounds"])
     except Exception:
         resume_state = None
+    snapshot = None
+    try:  # Post-0.3.0 batch 1 (A): the compact retry snapshot for the attempt that just ended
+        from .config import task_settings
+
+        cap = int(task_settings(cfg)["snapshot_tokens"])
+        cur = load(root, tid)
+        snapshot = resumepack.retry_snapshot({**cur, "reason": reason, "auto_retries": auto_retries}, wt, d, cap)
+    except Exception:
+        snapshot = None
     fields = dict(status="verifying", worker_status=status, reason=reason, stopped=stopped, claim=claim,
                   resume_state=resume_state,
                   rounds=st["rounds"], tokens=st["tokens_in"] + st["tokens_out"], tokens_in=st["tokens_in"],
@@ -1787,6 +1801,8 @@ def run_task(root: Path, tid: str) -> None:
     if state["stop_at"]:
         fields["stopped_at"] = time.time()
         fields["stop_requested_at"] = state["stop_at"]
+    if snapshot:
+        fields["snapshot_tokens"] = int(snapshot.get("tokens") or 0)
     update(root, tid, **fields)
     _strip_worker_credentials(cfg, backend, t.get("model", ""), root)
     final = "done" if status == "submitted" else status
@@ -1800,6 +1816,14 @@ def run_task(root: Path, tid: str) -> None:
             events.emit("verified", component="verifier", duration=time.monotonic() - tv, error_code=vcode, verdict=rep["verdict"])
             if code is None and vcode:
                 final_fields.update(error_code=vcode, component="verifier")
+            try:  # Post-0.3.0 batch 1 (A): rebuild the retry snapshot with the verifier's outcome
+                from .config import task_settings
+                from . import resumepack
+
+                cap = int(task_settings(cfg)["snapshot_tokens"])
+                resumepack.retry_snapshot(load(root, tid), wt, d, cap)
+            except Exception:
+                pass
         else:
             final_fields = dict(status=final, ended=time.time())
     except Exception as e:
@@ -3154,8 +3178,22 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
         if target_backend == "builtin":
             _require_builtin_sandbox(ctx.config)
         prev = t.get("reason") or t["status"]
+        # Batch 1 (A): the segment-boundary hook. The attempt that is ending gets one last
+        # snapshot, built BEFORE its report.json is removed below, so a resume (or a
+        # restart-through-seam dispatch) is fed the verdict and failing checks, not just the diff.
+        # A cap of 0 writes nothing (byte-identical behaviour).
+        try:
+            from .config import task_settings
+            from . import resumepack
+
+            wt = root / t["worktree"]
+            if wt.exists():
+                resumepack.retry_snapshot({**t, "resumed_from": prev}, wt, tpath(root, tid),
+                                          int(task_settings(ctx.config)["snapshot_tokens"]))
+        except Exception:
+            pass
         for k in ("verdict", "ended", "error_code", "component", "stopped", "claim", "worker_status", "pid", "started",
-                  "stopped_at", "stop_requested_at", "last_step"):
+                  "stopped_at", "stop_requested_at", "last_step", "snapshot_tokens"):
             t.pop(k, None)
         t.update(status="queued", budget=budget, prior=prior, resumes=int(t.get("resumes") or 0) + 1,
                  resumed_from=prev, reason=None)

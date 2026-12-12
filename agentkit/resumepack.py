@@ -17,6 +17,8 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+from .tokens import estimate
+
 _STEP_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•]|\[[ xX]\])\s*(.+)$")
 _FAIL_RE = re.compile(r"(error|failed|failure|traceback|assert|exit [1-9]|exit_code\"?: ?[1-9])", re.I)
 
@@ -129,3 +131,58 @@ def render(state: Optional[dict], handover: Optional[dict] = None, *, max_tokens
         lines.append(f"- stopped because: {state['stopped_because']}")
     lines.append("Start with the current step: edit first, re-read only the lines you change.")
     return "\n".join(lines)
+
+
+def retry_snapshot(t: dict, wt: Path, d: Path, cap: int) -> Optional[dict]:
+    """Batch 1 feature A: build, persist and return the compact retry snapshot for one attempt.
+
+    Called at a segment boundary (worker end, auto-retry, manual resume) BEFORE ``resume_state``
+    is recomputed, so it describes the attempt that just ended: its report.json (if this attempt
+    already verified), its pack.json counts, its changed files and its verifier verdict. Returns
+    ``None`` when the cap is 0 (feature off) or there is nothing factual to record, so callers can
+    treat ``None`` as "no snapshot" and leave every existing behaviour byte-identical.
+
+    Exactly one snapshot file per task: each attempt overwrites ``snapshot.json``, so what a retry
+    is fed and what a manager reads are always the same attempt. Never a model call."""
+    from . import snapshot as S
+
+    if int(cap or 0) <= 0:
+        return None
+    report = None
+    try:
+        import json as _json
+
+        report = _json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        report = None
+    manifest = None
+    try:
+        import json as _json
+
+        manifest = _json.loads((Path(d) / "pack.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+    snap = S.build(t, worktree=Path(wt), report=report, manifest=manifest, max_tokens=int(cap))
+    if not snap.get("text"):
+        return None
+    S.write(Path(d), snap)
+    return snap
+
+
+def render_snapshot(snapshot: Optional[dict], *, max_tokens: int = 0) -> str:
+    """The resume-zone text for a stored snapshot; capped (chars/4) when ``max_tokens`` > 0.
+
+    A cap here is the LAST resort: ``snapshot.retry_snapshot`` already caps at
+    ``[tasks] snapshot_tokens``, so a second cap only fires when the zone is tighter than the
+    feature cap, and the truncation is the caller's (pack's) to record."""
+    text = (snapshot or {}).get("text") or ""
+    if not text:
+        return ""
+    if int(max_tokens or 0) <= 0:
+        return text
+    if estimate(text) <= int(max_tokens):
+        return text
+    cut = len(text)
+    while cut > 0 and estimate(text[:cut]) > int(max_tokens):
+        cut = int(cut * 0.9)
+    return text[:cut].rsplit("\n", 1)[0] + "\n(retry snapshot truncated by the resume budget)"

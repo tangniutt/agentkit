@@ -147,6 +147,11 @@ def legacy(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path) -> t
     # C-26 WP6 slice 3: a group child's parent handover also reaches the legacy (pack off) resume
     # text; a task without a seam context is byte-identical to 0.2.9.
     seam_text = str(t.get("dispatch_context") or "")
+    # Batch 1 (A): a retried task's compact snapshot joins the legacy resume text too. A fresh
+    # task never has one, so nothing changes when the feature is unused.
+    snap = _retry_snapshot_text(t, d, 10 ** 6)
+    if snap:
+        resume_txt = (resume_txt + "\n\n" if resume_txt else "") + snap
     if seam_text:
         resume_txt = (resume_txt + "\n\n" if resume_txt else "") + seam_text
     return brief_txt, resume_txt
@@ -758,9 +763,14 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
     # for a FRESH group child too, so it is checked before the resume-only early return. With no
     # seam context this function is byte-for-byte what it was before the slice.
     seam_text = str(t.get("dispatch_context") or "")
-    if not t.get("resumes") and not seam_text:
+    # Batch 1 (A): the compact retry snapshot. Only a retried/resumed task has one; a fresh task
+    # never does, so the "no resumes and no seam text" early return keeps its old output exactly.
+    snap = _retry_snapshot_text(t, d, budget)
+    if not t.get("resumes") and not seam_text and not snap:
         return None, ""
     head, body, diff, rp = "", "", "", ""
+    if not isinstance(manifest.get("resume"), dict):
+        manifest["resume"] = {}
     if t.get("resumes"):
         head = "Continue from the existing worktree and current diff. Do not repeat completed work.\n"
         if backend in EXTERNAL:
@@ -789,7 +799,8 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
         if not isinstance(manifest.get("resume"), dict):
             manifest["resume"] = {"source": "dispatch_context"}
         manifest["resume"]["dispatch_context"] = estimate(seam_text)
-    text = (rp + "\n\n" if rp else "") + (seam_text + "\n\n" if seam_text else "") + head + body
+    text = (rp + "\n\n" if rp else "") + (snap + "\n\n" if snap else "") + \
+        (seam_text + "\n\n" if seam_text else "") + head + body
     if estimate(text) > budget:
         note = "\n(truncated by the resume budget" + (f"; full diff: git diff {t['base']}" if t.get("resumes")
                                                       else "") + ")"
@@ -800,6 +811,22 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
         manifest["resume"]["truncated"] = True
     manifest["resume"]["tokens"] = estimate(text)
     return text, diff
+
+
+def _retry_snapshot_text(t: dict, d: Path, budget: int) -> str:
+    """The stored retry snapshot's text, or "" when there is none (fresh task / cap 0)."""
+    try:
+        from . import snapshot as S
+        from .resumepack import render_snapshot
+
+        snap = S.read(d)
+        if not snap:
+            return ""
+        # the snapshot was already capped at [tasks] snapshot_tokens; this only guards against a
+        # resume zone tighter than that, and only fires for THAT case.
+        return render_snapshot(snap, max_tokens=budget)
+    except Exception:  # noqa: BLE001 -- a snapshot must never break context assembly
+        return ""
 
 
 # ---------------------------------------------------------------- build
@@ -1083,7 +1110,11 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
     backend = t.get("backend") or "builtin"
     p = build(ctx.root, ctx.config, t, backend, wt, d, force=False if a.raw else None)
     if a.manifest:
-        return Result({"task": t["id"], "manifest": p.manifest})
+        data = {"task": t["id"], "manifest": p.manifest}
+        snap = _snapshot_view(ctx.root, t)
+        if snap:  # Post-0.3.0 batch 1 (A): what a retry was fed, inspectable from disk
+            data["retry_snapshot"] = snap
+        return Result(data)
     data = {"task": t["id"], "backend": backend, "enabled": p.manifest["enabled"],
             "tokens": p.manifest["tokens"], "goal": goal_text(t), "brief": p.brief}
     if p.resume:
@@ -1091,6 +1122,21 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
     if p.manifest.get("fallback"):
         data["fallback"] = p.manifest["fallback"]
     return Result(data)
+
+
+def _snapshot_view(root: Path, t: dict) -> Optional[dict]:
+    """A compact view of the stored retry snapshot for ``pack --manifest``; None when there is
+    none (a fresh task, or the feature is off), so the output shape stays unchanged."""
+    try:
+        from . import snapshot as S
+        from .tasks import tpath
+
+        snap = S.read(tpath(root, t["id"]))
+    except Exception:  # noqa: BLE001
+        return None
+    if not snap:
+        return None
+    return {k: snap.get(k) for k in ("tokens", "cap", "dropped") if k in snap}
 
 
 __all__ = ["build", "legacy", "settings", "enabled", "write_manifest", "cmd_pack", "Packed", "Item",

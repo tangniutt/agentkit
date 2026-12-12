@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-12 交接（0.3.0 之后批次 1）**：`agentkit/snapshot.py` 重试快照（`[tasks] snapshot_tokens`，默认 600，0 关闭；重试/续跑时把上一段的事实快照（状态、七字段报告、pack 计数、改动文件、验收结论与失败检查）放进 resume 分区，标为上下文而不是指令，截断有记录，落盘为 `snapshot.json`；首次派发无快照、输出逐字节不变）与 `agentkit/scratchpad.py` 组内已知事实板（`[groups] scratchpad_tokens`，默认 800，0 关闭；仅验收通过的子任务贡献 {file,line,claim}，去重、最旧先逐出并记事件、读取时拒绝过期、派发时按路径重叠+现有 BM25 选择注入 resume 分区；`group status` 显示大小）；`agentkit evidence export|import` 一条命令跨任务复用证据，导入按当前树查新鲜度，过期整体拒绝并报 `AK-EVIDENCE-STALE`。全程无模型调用。测试：`test_retry_snapshot.py`、`test_group_scratchpad.py`（在 0.3.0 原始树上失败）。
+
 **2026-12-09 交接（0.2.10 发布链）**：接手先读 `docs/HANDOVER-0.2.10.md`——链条状态、各分支内容、第 3 步（脚本沉淀，分支 `feat/script-sedimentation`）的未完成清单与验收口径都在里面；第 3–5 步合同在 `docs/chain/`；C-22 文档登记在分支 `docs/c22-registration`。
 
 更新：2026-11-23 夜（M2 补完 + C-08 上下文压缩 + C-09 主管操作手册 + C-10：第 3 家 NVIDIA NIM、真实压缩 A/B、小任务开销修正 + C-11：第 4、5 家 Agnes AI、AMD Token Factory 中国站）；2026-11-24：C-12 AI 反馈进化回路、C-14 PRD v0.3；2026-11-25：C-15 至 C-20 目标需求批准，P0 可信基座与 Goal/MCP v1 已落地；2026-11-26：XERJ 截断后真实回归、pi v1.6.1 专项核验、Windows UTF-8 测试可移植性修复、C-21 多工具接力与 HandoffPacket、OpenCode v1.19.6 与 Qoder CLI 1.1.98 适配器；2026-11-27：Cursor/OpenCode V2、发布签名、离线评测与保存登录态用户级授权；2026-11-28：Muse 两轮反馈修复、运行时/沙箱/凭证契约与 v0.2.2；2026-11-29：图片附件、视觉证据、v0.2.3 与 #10/#11 修复/v0.2.4，详见 `docs/prd-v1.0.md`

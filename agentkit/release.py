@@ -29,12 +29,12 @@ _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-
 _REQUIRED_MODULES = (
     "__init__.py", "__main__.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py",
     "config.py", "context.py", "core.py", "credentials.py", "curator.py", "decision.py", "diag.py",
-    "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py",
+    "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py",
     "fsutil.py",
     "goals.py", "groups.py", "images.py", "isolation.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "toolcat.py",
     "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "read.py", "redact.py", "release.py", "repomap.py", "report.py", "resumepack.py",
-    "run.py", "router.py", "sandbox.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "usage.py", "verify.py", "worker.py",
+    "run.py", "router.py", "sandbox.py", "scratchpad.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "snapshot.py", "state.py", "supervisor.py", "symbols.py", "tasks.py", "tokens.py", "usage.py", "verify.py", "worker.py",
 )
 _REQUIRED_FILTERS = (
     "cargo-test.json", "eslint.json", "generic.json", "git-diff.json", "git-log.json", "git-status.json",

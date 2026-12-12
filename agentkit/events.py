@@ -133,6 +133,11 @@ ERRORS: dict = {
                           "the deterministic rule stands)",
                           "set [decision] explore_recommend_insert=true to let a high-confidence "
                           "recommendation insert an explore; the owner rule is always authoritative"),
+    # Post-0.3.0 batch 1 (B): cross-task evidence reuse.
+    "AK-EVIDENCE": ("an evidence corpus could not be read, is not a corpus, or has no findings",
+                    "agentkit evidence export --group GID (or --task TID)"),
+    "AK-EVIDENCE-STALE": ("an evidence corpus cites files that changed in this tree; the import was refused",
+                           "re-export from the current tree, or re-run the explore that produced it"),
 }
 
 _RULES = [

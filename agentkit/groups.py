@@ -1008,14 +1008,17 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
         argv += ["--model", alias]
     args = build_parser().parse_args(argv)
     packs, stale = _routed_evidence(state, sid, ctx.root, gdir, settings)
+    scratch, scratch_stale = _scratchpad_for(state, sid, goal, ctx.root, gdir, settings)
     dctx = D.context(subtask_id=sid, attempt=int(sub.get("attempts") or 0) + 1, role=sub.get("role") or "write",
                      declared_paths=sub.get("paths") or [],
                      upstream_handovers=[(parent, handover)] if handover else [],
-                     evidence_packs=packs,
+                     evidence_packs=packs, scratchpad=scratch,
+                     retry_snapshot=sub.get("restart_snapshot") if sub.get("restarts_used") else None,
                      pinned_channel=sub.get("model") or "", supplier_alias=alias or "",
                      hard_token_cap=int(settings["handover_tokens"]),
                      required=("commands_run", "checks") if handover else ())
-    pack = D.prepare_dispatch(dctx, evidence_cap=int(settings["evidence_tokens"]))
+    pack = D.prepare_dispatch(dctx, evidence_cap=int(settings["evidence_tokens"]),
+                              scratchpad_cap=int(settings["scratchpad_tokens"]))
     applied = {}
     if pack["text"]:
         applied = {"dispatch_context": pack["text"],
@@ -1028,7 +1031,14 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
                            "stale": [s["source"] for s in stale],
                            "tokens": sum(int(e.get("tokens") or 0) for e in pack.get("evidence") or []),
                            "cap": int(settings["evidence_tokens"])}
-    if pack["handovers"] or pack["dropped_items"] or pack.get("evidence"):
+    if pack.get("scratchpad") or scratch_stale:
+        # Batch 1 (B): what the pad fed this dispatch (size only) and what it refused as stale.
+        sub["scratchpad"] = {"fed": bool(pack.get("scratchpad")),
+                             "findings": int((pack.get("scratchpad") or {}).get("findings") or 0),
+                             "tokens": int((pack.get("scratchpad") or {}).get("tokens") or 0),
+                             "cap": int(settings["scratchpad_tokens"]),
+                             "stale": len(scratch_stale) or None}
+    if pack["handovers"] or pack["dropped_items"] or pack.get("evidence") or pack.get("scratchpad"):
         sub["dispatch"] = {**D.estimate_record(pack, task_id=out["id"]), "dropped": pack["dropped_items"][:8]}
     if _family(sub) == "readonly":
         # HONEST record, same rule as the isolation tiers: 0.3.0 does not pin a helper's worktree,
@@ -1045,6 +1055,62 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
            context_tokens=pack["input_tokens_estimate"] if pack["text"] else None,
            evidence=[e["source"] for e in pack.get("evidence") or []] or None)
     return out
+
+
+def _scratchpad_for(state: dict, sid: str, goal: str, root: Path, gdir: Path, settings: dict) -> tuple:
+    """Batch 1 (B): the fresh, relevant slice of the group scratchpad a dispatch may receive.
+
+    Selected by path overlap then the existing evidence ranker (``scratchpad.select``); stale
+    entries are refused at read time and returned separately so ``_dispatch`` records why they
+    were not fed. ``[groups] scratchpad_tokens = 0`` reads nothing (byte-identical)."""
+    from . import scratchpad as S
+
+    cap = int(settings["scratchpad_tokens"])
+    if cap <= 0:
+        return None, []
+    sub = state["subtasks"][sid]
+    pack, stale = S.select(gdir, root, goal, sub.get("paths") or [], cap=cap)
+    if stale:
+        _event(gdir, "scratchpad_stale", subtask=sid, refused=len(stale),
+               files=sorted({s["file"] for s in stale})[:6])
+    return pack, stale
+
+
+def _absorb_scratchpad(state: dict, sid: str, root: Path, gdir: Path, settings: dict) -> Optional[dict]:
+    """Batch 1 (B): take this ACCEPTED subtask's findings into the group scratchpad.
+
+    Only called from the accept branch of ``step`` -- a running, rejected or failed subtask never
+    contributes. Sources, in order: an explore/review preset's evidence pack (its exact
+    ``{file, line, claim}`` facts), else the accepted report's advisory ``findings`` list (a
+    review's notes), else nothing. ``scratchpad_tokens = 0`` touches nothing."""
+    from . import scratchpad as S
+
+    cap = int(settings["scratchpad_tokens"])
+    if cap <= 0:
+        return None
+    rows: list = []
+    pack = _evidence_pack(state["subtasks"][sid], sid, root, gdir)
+    if pack:
+        rows = list(pack.get("findings") or [])
+    if not rows:
+        try:
+            raw = json.loads((gdir / "handovers" / f"{sid}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        hand = raw.get("handover") if isinstance(raw, dict) and isinstance(raw.get("handover"), dict) else raw
+        notes = hand.get("findings") if isinstance(hand, dict) else None
+        if isinstance(notes, list):
+            from . import evidence as E
+
+            rows, _dropped = E.normalize_findings(notes)
+    if not rows:
+        return None
+    res = S.absorb(gdir, rows, cap=cap, root=root, source=sid)
+    if res.get("added") or res.get("evicted"):
+        state["subtasks"][sid]["scratchpad"] = {**res, "cap": cap}
+        _event(gdir, "scratchpad_absorbed", subtask=sid, added=res.get("added"),
+               entries=res.get("entries"), tokens=res.get("tokens"))
+    return res
 
 
 def _routed_evidence(state: dict, sid: str, root: Path, gdir: Path, settings: dict) -> tuple:
@@ -1204,13 +1270,19 @@ def request_restart(state: dict, sid: str, *, reason: str = "", settings: Option
     return entry
 
 
-def consume_restart(state: dict, sid: str, settings: Optional[dict] = None) -> dict:
+def consume_restart(state: dict, sid: str, settings: Optional[dict] = None,
+                    root: Optional[Path] = None) -> dict:
     """Consume one RESTART_REQUESTED at a dispatch boundary (scheduler side).
 
     Under the cap: clears the dead attempt's task id and status so the next round re-dispatches
     through the seam (``attempts + 1``), counts the restart. At/over the cap: the subtask is
     marked failed with a named reason -- never a silent relaunch, never an endless cap. Returns
-    the applied record; mutates ``state`` only."""
+    the applied record; mutates ``state`` only.
+
+    Batch 1 (A): when ``root`` is given, the dead attempt's retry snapshot is carried onto the
+    subtask (``restart_snapshot``) BEFORE its task id is cleared, so the next dispatch through the
+    seam is fed where the previous attempt got to -- the same fact base a resumed task gets. A
+    missing snapshot (cap 0, cleaned task dir, or nothing factual) leaves the record untouched."""
     s = dict(group_settings({})) if settings is None else settings
     sub = state["subtasks"][sid]
     req = sub.get("restart_requested") if isinstance(sub.get("restart_requested"), dict) else None
@@ -1225,12 +1297,50 @@ def consume_restart(state: dict, sid: str, settings: Optional[dict] = None) -> d
         return {"subtask": sid, "applied": False, "why": f"restart cap reached ({used}/{cap})",
                 "status": "failed"}
     sub["restarts_used"] = used + 1
+    if root is not None:
+        snap = _attempt_snapshot(sub, root)
+        if snap:
+            sub["restart_snapshot"] = snap
     # Drop the dead attempt so next_actions sees a fresh pending subtask. The parent chain and
     # the recorded alias assignment stay untouched: a restart replays the schedule, not rerolls it.
     sub.update(status="pending", task_id=None, ended=None, verdict=None,
                reason=f"redispatch after restart {used + 1}/{cap}")
     return {"subtask": sid, "applied": True, "restart": used + 1, "cap": cap,
             "attempt": req.get("attempt"), "reason": req.get("reason")}
+
+
+def _attempt_snapshot(sub: dict, root: Path) -> Optional[dict]:
+    """The compact retry snapshot of a subtask's dead attempt, or None (batch 1, feature A).
+
+    Reads the stored ``snapshot.json`` of the attempt being restarted; when the task dir never
+    wrote one (its worker died before the segment boundary), it builds one from the task record
+    that still exists on disk. Never a model call; a task dir that is gone yields None."""
+    from . import snapshot as S, tasks
+
+    tid = sub.get("task_id")
+    if not tid:
+        return None
+    try:
+        d = tasks.tpath(root, tid)
+    except AKError:
+        return None
+    snap = S.read(d)
+    if snap:
+        return {"text": snap["text"], "tokens": int(snap.get("tokens") or 0), "cap": snap.get("cap")}
+    try:
+        t = tasks.load(root, tid)
+    except AKError:
+        return None
+    from .config import task_settings
+
+    cap = int(task_settings({})["snapshot_tokens"])
+    if cap <= 0:
+        return None
+    wt = root / t["worktree"] if t.get("worktree") else None
+    snap = S.build(t, worktree=wt if wt and wt.is_dir() else None, max_tokens=cap)
+    if not snap.get("text"):
+        return None
+    return {"text": snap["text"], "tokens": int(snap.get("tokens") or 0), "cap": cap}
 
 
 def _store_handover(state: dict, sid: str, root: Path, gdir: Path) -> Optional[dict]:
@@ -1304,7 +1414,7 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
         # Slice 5: consume RESTART_REQUESTED entries first -- the officer never relaunches a raw
         # command, it asks the scheduler to re-prepare through the seam with a fresh attempt.
         for sid in restart_requests(state):
-            res = consume_restart(state, sid, settings)
+            res = consume_restart(state, sid, settings, root=ctx.root)
             applied.append({"action": "restart", **res})
             _event(gdir, "restart_consumed", subtask=sid, applied=res.get("applied"),
                    attempt=res.get("attempt"), why=res.get("why"))
@@ -1350,6 +1460,19 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                     # a review may pre-screen this branch later, possibly after the worktree is
                     # cleaned: keep the exact accepted diff on the group record.
                     _store_diff(state, sid, ctx.root, gdir)
+                # Batch 1 (B): ONLY accepted work contributes findings to the group scratchpad.
+                # The handover copy is written here (before the store below) so a review's/explore's
+                # report is available in handovers/<sid>.json when it is read. Skipped entirely
+                # when the pad is off (cap 0), so an unused group writes exactly what it did before.
+                if int(settings["scratchpad_tokens"]) > 0:
+                    try:
+                        _store_handover(state, sid, ctx.root, gdir)
+                        _absorb_scratchpad(state, sid, ctx.root, gdir, settings)
+                    except Exception:  # noqa: BLE001 -- advisory context must never break an accept
+                        pass
+                    pad = _pad_summary(state, cap=int(settings["scratchpad_tokens"]))
+                    if pad:
+                        state["scratchpad"] = pad
                 save_state(gdir, state)
                 applied.append({"action": "accepted", "subtask": sid, "task": action["task"]})
         # This round's outcomes are recorded from the round-start decision; the fresh decision
@@ -1836,6 +1959,19 @@ def status(gid: str, *, base: Optional[Path] = None, budget_tokens: int = 1500) 
     return data
 
 
+def _pad_summary(state: dict, cap: Optional[int] = None) -> Optional[dict]:
+    """The group's live scratchpad summary, or None when the pad was never used.
+
+    ``None`` when the feature is off (cap 0) or ``scratchpad.json`` was never written, so
+    ``group status`` stays byte-identical on a group that does not use the pad."""
+    from . import scratchpad as S
+
+    cap = int(group_settings({})["scratchpad_tokens"] if cap is None else cap)
+    if cap <= 0:
+        return None
+    return S.summary(group_dir(state.get("id") or ""), cap=cap)
+
+
 def _status_view(state: dict, gid: str) -> dict:
     order = [s for s in (state.get("order") or []) if s in state["subtasks"]] or list(state["subtasks"])
     rows = []
@@ -1887,6 +2023,12 @@ def _status_view(state: dict, gid: str) -> dict:
     if state.get("aliases"):
         a = state["aliases"]
         out["aliases"] = {k: a[k] for k in ("source", "mode", "healthy", "why") if a.get(k) is not None}
+    if state.get("scratchpad"):
+        # Batch 1 (B): the pad's live size inside its cap (measured chars/4). None when the pad
+        # vanished, and then the key is simply absent (status of an unused group is unchanged).
+        summ = _pad_summary(state)
+        if summ:
+            out["scratchpad"] = summ
     if state.get("inserted_explores"):
         out["inserted_explores"] = [i["explore"] for i in state["inserted_explores"]]
     if state.get("decision_seats"):

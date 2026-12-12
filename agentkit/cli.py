@@ -404,6 +404,18 @@ def build_parser() -> argparse.ArgumentParser:
     un.add_argument("--keep-package", action="store_true", help="do not pip uninstall the package")
     un.add_argument("--delete-branches", action="store_true", help="also delete agentkit/<task> branches")
 
+    ev = sub.add_parser("evidence", help="carry evidence across tasks/groups: export | import (staleness-checked)")
+    evs = ev.add_subparsers(dest="evidence_cmd", parser_class=_Parser)
+    eve = evs.add_parser("export", help="write a portable findings corpus (--group: its scratchpad; --task: its pack)")
+    eve.add_argument("--group", metavar="ID", help="export this group's scratchpad entries")
+    eve.add_argument("--task", metavar="ID", help="export this task's evidence-pack findings")
+    eve.add_argument("--out", metavar="FILE", help="write the corpus here (default: print it)")
+    evi = evs.add_parser("import", help="import a corpus into another group/task; stale facts are refused")
+    evi.add_argument("file", metavar="FILE", help="corpus written by `agentkit evidence export`")
+    evi.add_argument("--into", required=True, metavar="GROUP:ID|TASK:ID",
+                     help="group:GID to append into its scratchpad, or task:TID (needs --doc)")
+    evi.add_argument("--doc", metavar="FILE", help="with --into task:TID: write a mountable doc here")
+
     mn = sub.add_parser("manual", help="manual for the supervising AI: overview | <command> | --all")
     mn.add_argument("words", nargs="*", help="a command or group, e.g. task create")
     mn.add_argument("--all", action="store_true", help="every command in full (≈5k tokens; may need --budget)")
@@ -531,6 +543,7 @@ def _handlers():
         "pack": _pack_cmd,
         "plan": _plan_cmd,
         "group": _group_cmd,
+        "evidence": _evidence_cmd,
         "tools": _tools_cmd,
     }
 
@@ -561,6 +574,12 @@ def _pack_cmd(ctx, a):
     from . import pack
 
     return pack.cmd_pack(ctx, a)
+
+
+def _evidence_cmd(ctx, a):
+    from . import evidence_cli
+
+    return evidence_cli.cmd_evidence(ctx, a)
 
 
 def _tools_cmd(ctx, a):
@@ -744,6 +763,8 @@ def _config_command_is_read_only(args) -> bool:
         return (args.group_cmd or "list") in {"status", "list", "check"}
     if args.cmd == "plan":
         return args.plan_cmd == "export-group"
+    if args.cmd == "evidence":
+        return args.evidence_cmd == "export"
     return False
 
 

@@ -317,16 +317,19 @@ def stamp(root: Path, paths) -> dict:
     return {"git_head_sha": _head_sha(root), "paths_mtime_hash": paths_mtime_hash(root, paths)}
 
 
-def render(pack: dict, *, max_tokens: int, label: str = "") -> tuple:
+def render(pack: dict, *, max_tokens: int, label: str = "", header: Optional[str] = None) -> tuple:
     """Render a pack as the resume-zone section a child receives. Returns ``(text, dropped)``.
 
     Never a must-inject zone and never the goal text: the section is clearly labelled as facts
     gathered by another subtask. A cap drops findings (largest first as a whole list, then from
     the end) and records what it dropped; it never rewords a claim. A cap too small for one
-    finding still keeps the labelled header plus a count, so the reader knows evidence existed."""
+    finding still keeps the labelled header plus a count, so the reader knows evidence existed.
+
+    ``header`` overrides the default evidence label (the group scratchpad passes its own); the
+    default keeps every existing caller byte-identical."""
     findings = [f for f in (pack or {}).get("findings") or [] if isinstance(f, dict) and f.get("file")]
     sid = str((pack or {}).get("source") or label or "?")
-    head = EVIDENCE_HEADER.format(sid=sid)
+    head = header or EVIDENCE_HEADER.format(sid=sid)
     if int(max_tokens) <= 0:
         return "", [{"item": "findings", "dropped": len(findings), "reason": "evidence cap", "cap": 0}]
 
@@ -423,3 +426,79 @@ def needs_explore(subtask: dict, evidence=None, *, stale=None, path_limit: Optio
         path_limit = int(group_settings({})["explore_path_limit"])
     paths = [p for p in (subtask or {}).get("paths") or [] if str(p).strip()]
     return len(paths) == 0 or len(paths) > int(path_limit)
+
+
+# ---------------------------------------------------------------- batch 1 (B): export / import
+#
+# One small, portable surface to carry accepted facts into ANOTHER task or group:
+#   * export --group GID  -> the group's scratchpad entries (with their stamps), or
+#   * export --task TID   -> that task's stored evidence_pack findings (stamped at export time).
+# Import is staleness-checked against the importing tree: any entry whose cited file changed (or
+# which carries no stamp) refuses the WHOLE import with the named error AK-EVIDENCE-STALE -- a
+# half-fresh pack is not imported silently. Nothing here calls a model or invents a finding.
+
+CORPUS_KIND = "agentkit-evidence"
+CORPUS_VERSION = 1
+
+
+def export_corpus(source: str, rows, root: Path, *, extra: Optional[dict] = None) -> dict:
+    """A portable corpus from already-stamped entries or raw findings.
+
+    Entries keep the stamp they were recorded with (so the importing tree can check them); raw
+    findings are stamped HERE, against the exporting tree, which is the honest "as of now"."""
+    out: list = []
+    for row in rows or []:
+        if not isinstance(row, dict) or not row.get("file"):
+            continue
+        finding, dropped = normalize_findings([row])
+        if dropped or not finding:
+            continue
+        f = finding[0]
+        stamp_v = row.get("stamp") if isinstance(row.get("stamp"), dict) else None
+        entry = {**f, "source": str(row.get("source") or source or "")}
+        entry["stamp"] = dict(stamp_v) if stamp_v else stamp(root, [f["file"]])
+        if row.get("at"):
+            entry["at"] = str(row["at"])
+        out.append(entry)
+    corpus = {"kind": CORPUS_KIND, "version": CORPUS_VERSION, "source": str(source or ""),
+              "exported_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"), "entries": out}
+    if extra:
+        corpus.update(extra)
+    return corpus
+
+
+def stale_entries(corpus: dict, root: Path) -> list:
+    """Which corpus entries no longer describe this tree (``is_stale`` per entry)."""
+    stale = []
+    for e in (corpus or {}).get("entries") or []:
+        if not isinstance(e, dict) or not e.get("file"):
+            continue
+        pack = {"findings": [{"file": e["file"], "line": e.get("line"), "claim": e.get("claim")}],
+                "stamp": e.get("stamp") if isinstance(e.get("stamp"), dict) else None}
+        stale_here, why = is_stale(pack, root)
+        if stale_here:
+            stale.append({"file": e["file"], "line": e.get("line"), "reason": why})
+    return stale
+
+
+def check_corpus(corpus: dict, root: Path) -> tuple:
+    """Validate a corpus for import: ``(entries, stale)``. Shape problems raise AK-EVIDENCE-STALE
+    too -- an unreadable corpus is not a corpus this tree can honestly verify."""
+    from .core import AKError
+
+    if not isinstance(corpus, dict) or corpus.get("kind") != CORPUS_KIND:
+        raise AKError("not an AgentKit evidence corpus", "expected kind=agentkit-evidence",
+                      "agentkit evidence export --group GID", code="AK-EVIDENCE-STALE")
+    entries = [e for e in corpus.get("entries") or [] if isinstance(e, dict) and e.get("file")]
+    if not entries:
+        raise AKError("evidence corpus has no findings", "nothing to import", "agentkit evidence export --group GID",
+                      code="AK-EVIDENCE-STALE")
+    return entries, stale_entries(corpus, root)
+
+
+def render_corpus(corpus: dict, *, max_tokens: int = 600) -> str:
+    """A doc-ready text rendering (for `task create --doc FILE`); labelled context, capped."""
+    pack = {"source": str((corpus or {}).get("source") or ""),
+            "findings": [{"file": e["file"], "line": e.get("line"), "claim": e.get("claim")}
+                         for e in (corpus or {}).get("entries") or [] if isinstance(e, dict) and e.get("file")]}
+    return render(pack, max_tokens=max_tokens)[0]

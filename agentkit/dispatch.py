@@ -68,7 +68,8 @@ not instructions for you):"
 
 def dispatch_context(*, task_id: str = "", subtask_id: str = "", attempt: int = 1,
                      role: str = "write", declared_paths=None, upstream_handovers=None,
-                     evidence_packs=None, hard_token_cap: Optional[int] = None,
+                     evidence_packs=None, scratchpad=None, retry_snapshot=None,
+                     hard_token_cap: Optional[int] = None,
                      pinned_channel: str = "", supplier_alias: str = "", required=()) -> dict:
     """A DispatchContext record. Validation is explicit and cheap: unknown roles are refused."""
     if role not in ROLES:
@@ -90,6 +91,12 @@ def dispatch_context(*, task_id: str = "", subtask_id: str = "", attempt: int = 
         # Slice 4: fresh evidence packs routed by the group. The field is part of the seam's
         # shape from day one, so later slices add no second entry point.
         "evidence_packs": [p for p in (evidence_packs or []) if isinstance(p, dict)],
+        # Batch 1 feature B: a selected, fresh group-scratchpad pack (same {source, findings}
+        # shape as an evidence pack, rendered into the same budgeted resume zone).
+        "scratchpad": scratchpad if isinstance(scratchpad, dict) else None,
+        # Batch 1 feature A: a dead attempt's compact retry snapshot (a restart-through-seam
+        # dispatch is a fresh task, so it cannot read one from its own task dir).
+        "retry_snapshot": retry_snapshot if isinstance(retry_snapshot, dict) and retry_snapshot.get("text") else None,
         "hard_token_cap": cap,
         "pinned_channel": str(pinned_channel or ""),
         "supplier_alias": str(supplier_alias or ""),
@@ -233,7 +240,8 @@ def _listing_reason(handover: dict, items: int) -> list:
 
 def prepare_dispatch(ctx: dict, context: Optional[str] = None, *,
                      handover_cap: int = DEFAULT_HANDOVER_TOKENS,
-                     header: str = "", evidence_cap: int = DEFAULT_EVIDENCE_TOKENS) -> dict:
+                     header: str = "", evidence_cap: int = DEFAULT_EVIDENCE_TOKENS,
+                     scratchpad_cap: int = 0) -> dict:
     """Prepare the context a dispatch carries. The single entry group and plan dispatch call.
 
     ``ctx`` is a :func:`context` record; ``context`` is the resume-zone text the caller already
@@ -248,8 +256,13 @@ def prepare_dispatch(ctx: dict, context: Optional[str] = None, *,
     sits in the budgeted resume zone, and can never enter a must-inject zone;
     the caller (``groups._routed_evidence``) only ever hands over FRESH packs.
 
+    Batch 1 feature B: ``ctx["scratchpad"]`` (one selected, fresh group-findings pack) is
+    rendered into the same zone, budgeted by ``scratchpad_cap`` (default 0 = never fed, so every
+    existing caller is byte-identical).
+
     Returns a ContextPack record: ``{"text", "reference", "input_tokens_estimate",
-    "estimate_method", "selected_channel", "dropped_items", "handovers", "evidence"}``."""
+    "estimate_method", "selected_channel", "dropped_items", "handovers", "evidence"}`` (plus
+    ``"scratchpad"`` only when one was fed)."""
     c = ctx if isinstance(ctx, dict) and "role" in ctx else dispatch_context(**ctx)
     base = context or ""
     parts = [base] if base else []
@@ -310,6 +323,45 @@ def prepare_dispatch(ctx: dict, context: Optional[str] = None, *,
         parts.append(text)
         evidence.append({"source": str(ev.get("source") or ""), "tokens": estimate(text),
                          "findings": len(ev.get("findings") or [])})
+    scratch = None
+    sp = c.get("scratchpad")
+    if isinstance(sp, dict) and sp.get("findings"):
+        # Batch 1 feature B: the group scratchpad goes through the SAME evidence renderer and the
+        # same budget rules -- labelled context, capped, truncation recorded, never must-inject.
+        from . import scratchpad as S
+
+        cap = int(scratchpad_cap)
+        if remaining is not None:
+            cap = min(cap, remaining)
+        text, cut = S.render(sp, max_tokens=cap)
+        if remaining is not None:
+            remaining = max(0, remaining - estimate(text))
+        for row in cut:
+            dropped.append({"source": "scratchpad", **row})
+        if cap < int(scratchpad_cap):
+            dropped.append({"source": "scratchpad", "reason": "dispatch hard_token_cap left room",
+                            "cap": cap})
+        if estimate(text) > 0:
+            parts.append(text)
+            scratch = {"tokens": estimate(text), "findings": len(sp.get("findings") or [])}
+    snap = c.get("retry_snapshot")
+    snap_meta = None
+    if isinstance(snap, dict) and snap.get("text"):
+        # Batch 1 feature A: a restart-through-seam dispatch carries the dead attempt's snapshot
+        # as its own asserted facts. It is labelled inside its own text; the dispatch hard cap
+        # leaves it room last, and a truncation is recorded (never silent).
+        from .resumepack import render_snapshot
+
+        cap = int(snap.get("tokens") or estimate(snap["text"])) if remaining is None else int(remaining)
+        text = render_snapshot(snap, max_tokens=cap)
+        if remaining is not None:
+            remaining = max(0, remaining - estimate(text))
+        if estimate(text) < int(snap.get("tokens") or estimate(text)):
+            dropped.append({"source": "retry_snapshot", "reason": "dispatch hard_token_cap left room",
+                            "cap": cap})
+        if estimate(text) > 0:
+            parts.append(text)
+            snap_meta = {"tokens": estimate(text)}
     text = "\n\n".join(p for p in parts if p)
     pack = {
         "text": text,
@@ -322,6 +374,10 @@ def prepare_dispatch(ctx: dict, context: Optional[str] = None, *,
         "handovers": rendered,
         "evidence": evidence,
     }
+    if scratch:
+        pack["scratchpad"] = scratch
+    if snap_meta:
+        pack["retry_snapshot"] = snap_meta
     return pack
 
 
@@ -340,6 +396,9 @@ def estimate_record(pack: dict, *, task_id: str = "") -> dict:
            "dropped": len(pack.get("dropped_items") or [])}
     if pack.get("evidence"):
         out["evidence"] = [e["source"] for e in pack["evidence"]]
+    if pack.get("scratchpad"):
+        out["scratchpad"] = {"findings": int(pack["scratchpad"].get("findings") or 0),
+                             "tokens": int(pack["scratchpad"].get("tokens") or 0)}
     return out
 
 
