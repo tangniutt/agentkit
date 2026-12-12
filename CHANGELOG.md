@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-12-13
 
 Post-0.3.1 batch 2: a rolling per-model feedback table, RECORD ONLY (owner decision 2026-12-11: the filtered borrow list's item ③ is downgraded to a ledger the manager reads — personal-scale data is too small for auto-cooling or auto-routing statistics).
 
