@@ -192,7 +192,7 @@ class _FakeTasks:
             raise AKError(f"unknown task '{tid}'", "", None, code="AK-TASK-UNKNOWN")
         return dict(self.records[tid])
 
-    def decide(self, root, tid, accept, reason="", force=False):
+    def decide(self, root, tid, accept, reason="", force=False, actor="human"):
         self.decided.append((tid, accept, force))
         self.records[tid].update(accepted=accept)
         return {"id": tid, "accepted": accept}

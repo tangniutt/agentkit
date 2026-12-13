@@ -1508,10 +1508,10 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                         applied.append({"action": "readonly_violation", "subtask": sid})
                         continue
                 try:
-                    # S1: a clean pass only -- never `--force`. A needs_review record went to
-                    # `awaiting_decision` instead of an accept action, and a race here must fail
-                    # closed rather than force-accept through the group.
-                    tasks.decide(ctx.root, action["task"], True)
+                    # S1: a clean pass only -- the scheduler acts as `system`, so the state
+                    # machine refuses a needs_review record by structure (human-only edge). A
+                    # race here fails closed instead of force-accepting through the group.
+                    tasks.decide(ctx.root, action["task"], True, actor="system")
                 except AKError as e:
                     _event(gdir, "accept_failed", subtask=sid, error_code=e.code)
                     # The record was not a clean pass after all: expose it for a manager instead
