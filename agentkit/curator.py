@@ -568,7 +568,7 @@ def _page_lines(entries: list, pick, limit_tokens: int) -> tuple:
 
 def build_pages(ctx: Ctx) -> list:
     """Deterministic page drafts from the current entries; every line cites its source memory id."""
-    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by")]
+    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m)]
     dec = [m for m in mems if m.get("category") == "decisions" or m.get("kind") == "decision"]
     conv = [m for m in mems if m.get("category") in ("conventions", "lessons")]
     info = [m for m in mems if m.get("category") in ("project-info", "tools-models")]

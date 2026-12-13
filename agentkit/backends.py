@@ -149,6 +149,63 @@ def claude_code_config(cfg: dict) -> dict:
     return ((cfg or {}).get("workers") or {}).get("claude_code") or {}
 
 
+def claude_settings() -> dict:
+    """The explicit settings Claude Code gets (S4), never ambient project/local settings.
+
+    ``--setting-sources user`` keeps Claude from loading project/local settings; ``--settings``
+    supplies this explicit document. It denies reads/edits of credential files and turns off
+    project MCP discovery, so a worker cannot widen its own surface through a repo file."""
+    deny = ["Read(.env*)", "Read(**/.env*)", "Read(**/.ssh/**)", "Read(**/.aws/**)",
+            "Read(**/.gnupg/**)", "Write(.env*)", "Write(**/.env*)",
+            "Write(**/.ssh/**)", "Write(**/.aws/**)", "Write(.git/**)", "Write(.agentkit/**)"]
+    return {
+        "permissions": {"deny": deny},
+        "enableAllProjectMcpServers": False,
+        "enableProjectMcpServers": False,
+    }
+
+
+def resolve_mcp_env(servers: dict) -> dict:
+    """S7: copy an MCP config with ``${NAME}`` env references resolved from this process.
+
+    Used only at the point where a value must be handed to a server: a mode-0600 file in the
+    task dir, or an in-process SDK call. It is never used for an argv, an event, a report or
+    group status. A name missing from the environment stays a literal reference."""
+    out: dict = {}
+    for name, entry in (servers or {}).items():
+        item = {k: v for k, v in entry.items() if k != "env"}
+        env = entry.get("env") or {}
+        if isinstance(env, dict):
+            item["env"] = {key: (os.environ[val[2:-1]]
+                                 if isinstance(val, str) and val.startswith("${") and val.endswith("}")
+                                 and val[2:-1] in os.environ else val)
+                           for key, val in env.items()}
+        out[name] = item
+    return out
+
+
+def _private_json(path: Path, data: dict) -> Path:
+    """Write JSON readable by the owning user only (S7: server config, never world-readable)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, separators=(",", ":")))
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def claude_mcp_config(task_dir: Path, servers: dict) -> Path:
+    """The private ``--mcp-config`` file for Claude Code (S7).
+
+    It is mode 0600 in the task dir, readable by this user and the CLI it launches; env entries
+    stay ``${NAME}`` references, so the value comes from the worker's own environment and is
+    never written to disk or placed in an argv, an event or a report."""
+    return _private_json(Path(task_dir) / "claude-mcp.json", {"mcpServers": servers})
+
+
 def mcp_allow_tools(cfg: dict, task: dict) -> list[str]:
     """MCP tools to allow for a task, tool-level where the task has a selection (C-26 WP1).
 
@@ -304,7 +361,7 @@ def cursor_settings(mcp_servers: Optional[dict] = None, allow: Optional[list] = 
         if allow:
             settings["permissions"]["allow"] += [rule for rule in allow if rule not in settings["permissions"]["allow"]]
         settings["permissions"]["deny"] = deny
-        settings["mcpServers"] = mcp_servers
+        settings["mcpServers"] = resolve_mcp_env(mcp_servers)
     return settings
 
 
@@ -630,11 +687,13 @@ def worker_mcp_config(cfg: dict, task: dict, root=None) -> dict:
             out[name] = zoned[name]
             continue
         spec = mcp_server_spec(cfg, name)
-        argv = [*spec["command"], *spec["args"]]
-        env = {key: os.environ[key] for key in spec["env"] if os.environ.get(key)}
-        entry = {"command": argv[0], "args": argv[1:]}
-        if env:
-            entry["env"] = env
+        # S7: the registry names the env vars the server needs; the worker process supplies the
+        # values from its own environment. Never copy a value into the generated config.
+        entry = {"command": [*spec["command"], *spec["args"]][0],
+                 "args": [*spec["command"], *spec["args"]][1:]}
+        env_names = [key for key in spec["env"] if os.environ.get(key)]
+        if env_names:
+            entry["env"] = {key: "${" + key + "}" for key in env_names}
         out[name] = entry
     out.update(script_mcp_server(cfg, task, root))
     return out
@@ -1413,9 +1472,7 @@ class QoderBackend:
             raise ValueError("workers.qoder.max_retries must be between 0 and 10")
         config_dir = qoder_config_dir({"workers": {"qoder": self.cfg}}, self.root)
         config_dir.mkdir(parents=True, exist_ok=True)
-        mcp_config = self.task_dir / "qoder-mcp.json"
-        mcp_config.write_text(json.dumps({"mcpServers": self.mcp_servers}, separators=(",", ":")),
-                              encoding="utf-8")
+        mcp_config = _private_json(self.task_dir / "qoder-mcp.json", {"mcpServers": self.mcp_servers})
         settings = json.dumps(qoder_settings(), separators=(",", ":"))
         tools = "Read,Edit,Write,Grep,Glob"
         denied = "Bash,WebFetch,WebSearch,Agent,mcp__*"
@@ -1687,9 +1744,15 @@ class ClaudeCodeBackend:
             args += ["--allowedTools", allowed]
         if model:
             args += ["--model", model]
+        # S4: load ONLY user settings plus this explicit document -- never a repo's project or
+        # local settings (a worker-writable .claude/settings.json must not steer the CLI).
+        settings_doc = claude_settings()
+        args += ["--setting-sources", "user", "--settings", json.dumps(settings_doc, separators=(",", ":"))]
         if self.mcp_servers:
-            # Grants only: a task without grants keeps today's byte-identical invocation.
-            args += ["--mcp-config", json.dumps({"mcpServers": self.mcp_servers}, separators=(",", ":"))]
+            # S7: values live in a mode-0600 file (readable by this user/server only), never in
+            # the argv; env entries remain ${NAME} references resolved by the CLI itself.
+            mcp_config = claude_mcp_config(self.task_dir, self.mcp_servers)
+            args += ["--strict-mcp-config", "--mcp-config", str(mcp_config)]
         elif "mcp" in self.allowed_tools.lower():
             args += ["--strict-mcp-config"]
         if self.session_id and self.task.get("resumes"):
@@ -1902,8 +1965,8 @@ class CursorBackend:
             return Outcome("failed", "cursor-sdk is not installed", code="AK-CONFIG")
         config_dir = cursor_config_dir({"workers": {"cursor": self.cfg}}, self.root)
         (config_dir / ".cursor").mkdir(parents=True, exist_ok=True)
-        (config_dir / ".cursor" / "cli-config.json").write_text(
-            json.dumps(cursor_settings(self.mcp_servers, self.mcp_allow_rules), separators=(",", ":")), encoding="utf-8")
+        _private_json(config_dir / ".cursor" / "cli-config.json",
+                      cursor_settings(self.mcp_servers, self.mcp_allow_rules))
         env = _inject_credential(dict(os.environ), "CURSOR_API_KEY", self.credential_value)
         for key in tuple(env):
             if key.startswith("CURSOR_") and key != "CURSOR_API_KEY":
@@ -2019,8 +2082,8 @@ class CursorBackend:
         command = _command(self.cfg, "cursor", "agent")
         config_dir = cursor_config_dir({"workers": {"cursor": self.cfg}}, self.root)
         (config_dir / ".cursor").mkdir(parents=True, exist_ok=True)
-        (config_dir / ".cursor" / "cli-config.json").write_text(
-            json.dumps(cursor_settings(self.mcp_servers, self.mcp_allow_rules), separators=(",", ":")), encoding="utf-8")
+        _private_json(config_dir / ".cursor" / "cli-config.json",
+                      cursor_settings(self.mcp_servers, self.mcp_allow_rules))
         model = str(self.task.get("model") or self.cfg.get("model") or "").strip()
         args = [*command, "--print", "--output-format", "stream-json", "--workspace", str(self.worktree)]
         if model:

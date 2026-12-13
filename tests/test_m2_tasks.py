@@ -657,12 +657,19 @@ def test_auto_memory_records_results(ak, repo, fake):
     fake.add("[MEMFAIL]", [{"call": "finish", "args": {"summary": "all good"}}])
     t1 = create(ak, "fix add [MEMPASS]")
     wait(ak, t1)
+    # S5: auto memory is learned on ACCEPT, not when the worker finishes. Until then the run
+    # contributes nothing (and a rejected/unaccepted run never contributes at all).
+    assert not ak("memory", "show", "model-stats")["ok"]
+    ak("task", "accept", t1)
+    stats = ak("memory", "show", "model-stats")["data"]["body"]
+    assert "fake | bugfix: 1 pass / 0 fail" in stats
     t2 = create(ak, "fix add [MEMFAIL]")
     assert wait(ak, t2)["verdict"] == "fail"
+    ak("task", "reject", t2, "checks failed")
+    # a rejected run is never promoted into memory
     stats = ak("memory", "show", "model-stats")["data"]["body"]
-    assert "fake | bugfix: 1 pass / 1 fail" in stats
-    fails = ak("memory", "show", "task-failures")["data"]["body"]
-    assert "check failed" in fails
+    assert "fake | bugfix: 1 pass / 0 fail" in stats
+    assert not ak("memory", "show", f"outcome-{t2}")["ok"]
 
 
 @pytest.mark.requires_bwrap
@@ -671,6 +678,8 @@ def test_learn_writes_outcome_entry(ak, repo, fake):
     fake.add("[OUTCOME]", FIX)
     tid = create(ak, "fix add [OUTCOME]")
     assert wait(ak, tid)["verdict"] == "pass"
+    assert not ak("memory", "show", f"outcome-{tid}")["ok"]   # S5: not before acceptance
+    ak("task", "accept", tid)
     m = ak("memory", "show", f"outcome-{tid}")
     assert m["ok"], m
     assert m["data"]["category"] == "project-info"

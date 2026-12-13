@@ -295,6 +295,30 @@ def _stop_proxy(proc) -> None:
         proc.wait(timeout=2)
 
 
+def _worker_mcp_env(cfg: dict, t: dict, env: dict) -> dict:
+    """S7: hand the worker the MCP env VALUES by NAME, never by a generated config or argv.
+
+    The registry lists env variable NAMES per server. The worker process gets those variables
+    from the manager environment only when the task has a grant for that server (so an
+    ungranted server's secrets never enter the worker at all); the generated MCP config keeps
+    ``${NAME}`` references, and the CLI expands them from this environment. Values are
+    registered with the redactor so they cannot reach logs or a report."""
+    from .config import mcp_server_spec
+
+    grants = {str(g.get("server")) for g in t.get("mcp_grants") or [] if isinstance(g, dict)}
+    if not grants:
+        return env
+    out = dict(env)
+    for name in sorted(grants):
+        spec = mcp_server_spec(cfg, name) or {}
+        for key in spec.get("env") or []:
+            value = os.environ.get(key)
+            if value:
+                register_secret(value)
+                out[key] = value
+    return out
+
+
 def schedule(root: Path) -> None:
     cfg = load_config(root)
     require_config(cfg)
@@ -319,6 +343,7 @@ def schedule(root: Path) -> None:
             logf = open(d / "worker.log", "ab")
             env = selected_worker_env(cfg, t.get("backend", "builtin"), t.get("model", ""),
                                       include_secret=os.name != "posix")
+            env = _worker_mcp_env(cfg, t, env)
             env["PYTHONUNBUFFERED"] = "1"
             env.update(guard_env(root))
             command = [sys.executable, "-I", "-B", "-u", "-m", "agentkit", "--root", str(root), "_task-run", t["id"]]
@@ -1590,6 +1615,9 @@ def run_task(root: Path, tid: str) -> None:
         clean = scrubbed_env(cfg)
         if spec.key_env and credential_value and credential_env == spec.key_env:
             spec.key = lambda: credential_value  # type: ignore[method-assign]
+    # S7: granted MCP servers' env NAMES are kept in the worker environment; the generated
+    # config references them, so values never need to appear in a config file or an argv.
+    clean = _worker_mcp_env(cfg, t, clean)
     for k in list(os.environ):
         if k not in clean:
             os.environ.pop(k, None)
@@ -1832,11 +1860,8 @@ def run_task(root: Path, tid: str) -> None:
     sandbox_state = ("completed" if final == "done" else "cancelled" if final == "cancelled" else
                      "paused" if final in ("paused", "stopped", "interrupted") else "failed")
     _set_sandbox_state(root, tid, sandbox_state)
-    if not os.environ.get("AGENTKIT_SANDBOX"):
-        try:
-            learn(root, load(root, tid))
-        except Exception:
-            pass
+    # S5: no learning at finish. Auto memory (outcome, model stats, usage attribution) waits for
+    # ``decide(accept=True)``; until then the task's work is unaccepted and must not shape prompts.
     try:
         schedule(root)
     except Exception:
@@ -2160,6 +2185,63 @@ def _task_usage(cfg: dict, t: dict, usage_cfg: dict, *, end_epoch: float) -> dic
     return first
 
 
+def _verify_jail_prefix(cfg: dict, root: Path, t: dict, worktree: Path) -> Optional[list]:
+    """S2: the bubblewrap prefix that re-enters the worker's jail for a lazy re-verify, or None.
+
+    A task from ``_task-run`` carries ``sandbox: "bwrap"`` when its worker ran inside bubblewrap.
+    Lazy verification (``task report`` after a killed run) must not silently execute those same
+    check commands naked in the manager process. When bwrap is available and we are not already
+    inside a jail, rebuild it around the clean verification tree: same network policy, the same
+    masked host home, and only the verify tree, its temp dir and the log dir writable.
+
+    ``None`` means "no jail needed or possible": the caller must then either rely on the reduced
+    policy environment (non-bwrap tasks) or refuse (a bwrap task whose jail is now unavailable)."""
+    from . import sandbox as S
+
+    if t.get("sandbox") != "bwrap" or os.environ.get("AGENTKIT_SANDBOX") or not S.available():
+        return None
+    try:
+        import agentkit
+
+        pkg_root = Path(agentkit.__file__).resolve().parent.parent
+        host_home = Path.home()
+        host_xdg = {
+            "XDG_CONFIG_HOME": Path(os.environ.get("XDG_CONFIG_HOME") or host_home / ".config").resolve(),
+            "XDG_DATA_HOME": Path(os.environ.get("XDG_DATA_HOME") or host_home / ".local" / "share").resolve(),
+            "XDG_CACHE_HOME": Path(os.environ.get("XDG_CACHE_HOME") or host_home / ".cache").resolve(),
+            "XDG_STATE_HOME": Path(os.environ.get("XDG_STATE_HOME") or host_home / ".local" / "state").resolve(),
+            "XDG_RUNTIME_DIR": Path(os.environ.get("XDG_RUNTIME_DIR") or host_home / ".runtime").resolve(),
+        }
+        log_dir = root / ".agentkit" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        # No netproxy is running for a lazy verify, so an allowlist degrades to isolated rather
+        # than silently granting shared network.
+        network = S.network_enabled(cfg) and S.network_domains(cfg) is None
+        prefix = S.command_prefix(worktree, worktree, log_dir, network=network,
+                                  ro_paths=[pkg_root, root], masked_paths=[host_home, *host_xdg.values()])
+        # The verify tree lives under /tmp, which command_prefix replaces with a fresh tmpfs.
+        # Create its parent chain inside that tmpfs so the later bind has a destination.
+        try:
+            tmpfs_at = prefix.index("/tmp") + 1       # right after the "--tmpfs /tmp" pair
+        except ValueError:
+            tmpfs_at = -1
+        if tmpfs_at >= 0:
+            parents, p = [], worktree.resolve().parent
+            while p != Path(p.anchor):
+                parents.append(p)
+                if p == Path("/tmp"):
+                    break
+                p = p.parent
+            for parent in sorted(parents, key=lambda q: len(q.parts)):
+                if parent == Path("/tmp"):
+                    continue          # the tmpfs itself already exists
+                prefix[tmpfs_at:tmpfs_at] = ["--dir", str(parent)]
+                tmpfs_at += 2
+        return prefix
+    except (OSError, S.SandboxUnavailable, ValueError):
+        return None
+
+
 def verify_task(root: Path, tid: str) -> dict:
     """Independent verification: copy the worker's diff onto a fresh worktree at the base commit
     and re-run the checks there. The worker's own claim is never consulted."""
@@ -2187,59 +2269,94 @@ def verify_task(root: Path, tid: str) -> dict:
     clean = tmp / "wt"
     artifacts = []
     timeout = float((cfg.get("run") or {}).get("timeout", 120))
+    from . import sandbox as SB
+
+    # S2: use the mode the task actually ran under when it is recorded; otherwise the config.
+    recorded = str(t.get("sandbox") or "")
+    smode = recorded if recorded in ("bwrap", "policy", "off") else SB.mode(cfg)
+    check_env, check_home = V.policy_check_env(smode, scrubbed_env(cfg))
+    if check_env is None:
+        check_env = scrubbed_env(cfg)
+    # S2: re-enter the same jail the worker had when it is available; otherwise run with the
+    # reduced policy environment above. Never the manager's full host environment silently.
+    jail = _verify_jail_prefix(cfg, root, t, clean)
+    # S3: sensitive change set, computed before any command runs.
+    static_flags = V.sensitive_flag(changes)
+    checks = []
+    baseline_checks = []
+    baseline_required = bool((t.get("acceptance") or {}).get("baseline_must_fail", True))
     try:
-        _git(root, "worktree", "add", "-q", "--detach", "--force", str(clean), base)
-        # dependency detection on the pristine tree (before the worker's changes are applied)
-        deps_snapshot = {c: V._check_paths(c, clean) for c in t.get("checks") or []}
-        log_dir = root / ".agentkit" / "logs"
-        env = scrubbed_env(cfg)
-        acceptance = t.get("acceptance") or {}
-        baseline_required = bool(acceptance.get("baseline_must_fail", True))
-        baseline_checks = []
-        if baseline_required and t.get("checks"):
-            V.link_declared(root, clean, declared)  # baseline must resolve dependencies too
-            baseline_checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env)
-            _git(clean, "reset", "--hard", base)
-            _git(clean, "clean", "-fdx")
-        for rel, st in changes.items():
-            src, dst = wt / rel, clean / rel
-            if st == "D":
-                if dst.exists() or dst.is_symlink():
-                    dst.unlink()
-            elif src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists() or dst.is_symlink():
-                    dst.unlink()
-                shutil.copy2(src, dst)
-        V.link_declared(root, clean, declared)  # environment only: never part of `changes`
-        artifacts = I.scan_artifacts(clean)
-        checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env) if t.get("checks") else []
+        if static_flags:
+            # A path that can alter how checks are interpreted changed: refuse to execute the
+            # (possibly rewritten) checks. The report is needs_review on the static evidence.
+            pass
+        elif (t.get("sandbox") == "bwrap" and jail is None
+              and not os.environ.get("AGENTKIT_SANDBOX")):
+            # S2: this worker ran jailed, and this verification process is NOT inside that jail
+            # (a lazy re-verify from `task report`). Re-running its checks naked would widen the
+            # exposure silently. Refuse with a clear, actionable error instead. Inside the jail
+            # (`AGENTKIT_SANDBOX=1`, the normal end-of-run verify) no prefix is needed or wanted.
+            raise AKError("cannot re-enter the worker's sandbox for verification",
+                          "this task was dispatched inside bubblewrap, but bubblewrap is unavailable "
+                          "now (or this process is already inside another jail)",
+                          "agentkit doctor; install bubblewrap, or re-dispatch the task", code="AK-SANDBOX-UNAVAILABLE")
+        else:
+            _git(root, "worktree", "add", "-q", "--detach", "--force", str(clean), base)
+            # dependency detection on the pristine tree (before the worker's changes are applied)
+            deps_snapshot = {c: V._check_paths(c, clean) for c in t.get("checks") or []}
+            log_dir = root / ".agentkit" / "logs"
+            env = check_env
+            if baseline_required and t.get("checks"):
+                V.link_declared(root, clean, declared)  # baseline must resolve dependencies too
+                baseline_checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env,
+                                               prefix=jail)
+                _git(clean, "reset", "--hard", base)
+                _git(clean, "clean", "-fdx")
+            for rel, st in changes.items():
+                src, dst = wt / rel, clean / rel
+                if st == "D":
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                elif src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    shutil.copy2(src, dst)
+            V.link_declared(root, clean, declared)  # environment only: never part of `changes`
+            artifacts = I.scan_artifacts(clean)
+            checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env,
+                                  prefix=jail) if t.get("checks") else []
     finally:
         subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(clean)], capture_output=True)
         subprocess.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
+        if check_home is not None:
+            shutil.rmtree(check_home, ignore_errors=True)
     baseline_valid = not any(c["result"] == "invalid" for c in baseline_checks)
     baseline_failed = any(c["result"] == "fail" for c in baseline_checks)
     baseline_ok = not baseline_required or (baseline_valid and baseline_failed)
-    if not checks or not baseline_ok or any(c["result"] == "invalid" for c in checks):
-        verdict = "invalid"
-    elif all(c["result"] == "pass" for c in checks):
-        verdict = "pass"
-    else:
-        verdict = "fail"
-    # Fix 4: pass on an empty diff is suspicious (no-op task)
-    if verdict == "pass" and not changes and not _READONLY_GOAL.search(t.get("goal") or ""):
+    flags_pre = []
+    if static_flags:
         verdict = "needs_review"
-        flags_pre = [{"flag": "no_diff", "paths": []}]
+        flags = list(static_flags)
     else:
-        flags_pre = []
-    # flags: use the pristine dependency set too (a deleted check script must still count)
-    flags = flags_pre + task_flags(root, t, wt, changes, checks, verdict, wt)
-    extra = sorted(p for p in changes if any(p == d or (d.endswith("/") and p.startswith(d)) for ds in deps_snapshot.values() for d in ds))
-    if extra and not any(f["flag"] == "check_script_modified" for f in flags):
-        flags.append({"flag": "check_script_modified", "paths": extra[:3]})
-    if verdict == "pass" and flags:
-        verdict = "needs_review"
+        if not checks or not baseline_ok or any(c["result"] == "invalid" for c in checks):
+            verdict = "invalid"
+        elif all(c["result"] == "pass" for c in checks):
+            verdict = "pass"
+        else:
+            verdict = "fail"
+        # Fix 4: pass on an empty diff is suspicious (no-op task)
+        if verdict == "pass" and not changes and not _READONLY_GOAL.search(t.get("goal") or ""):
+            verdict = "needs_review"
+            flags_pre = [{"flag": "no_diff", "paths": []}]
+        # flags: use the pristine dependency set too (a deleted check script must still count)
+        flags = flags_pre + task_flags(root, t, wt, changes, checks, verdict, wt)
+        extra = sorted(p for p in changes if any(p == d or (d.endswith("/") and p.startswith(d)) for ds in deps_snapshot.values() for d in ds))
+        if extra and not any(f["flag"] == "check_script_modified" for f in flags):
+            flags.append({"flag": "check_script_modified", "paths": extra[:3]})
+        if verdict == "pass" and flags:
+            verdict = "needs_review"
     t = load(root, tid)
     report = {
         "task": tid,
@@ -2247,7 +2364,7 @@ def verify_task(root: Path, tid: str) -> dict:
         "status": t.get("worker_status") if t.get("status") == "verifying" else t.get("status"),
         "checks": checks,
         "baseline": {"required": baseline_required,
-                     "result": "skipped" if not baseline_required else "fail" if baseline_failed else "pass" if baseline_valid else "invalid",
+                     "result": "skipped" if static_flags or not baseline_required else "fail" if baseline_failed else "pass" if baseline_valid else "invalid",
                      "checks": baseline_checks},
         "acceptance_sha256": t.get("acceptance_sha256"),
         "round_details": t.get("round_details") or [],
@@ -2270,8 +2387,13 @@ def verify_task(root: Path, tid: str) -> dict:
         report["stopped"] = t["stopped"]
     if t.get("reason") and t.get("worker_status") != "submitted":
         report["why"] = t["reason"][:160]
-    if not baseline_ok:
+    if not baseline_ok and not static_flags:
         report["why"] = "baseline checks did not fail as required; acceptance cannot prove this task"
+    if static_flags:
+        report["why"] = ("a check-influencing path changed (" +
+                         ", ".join(str(paths[0]) for paths in
+                                   (f.get("paths") or [""] for f in flags))[:120] +
+                         "); checks were not executed -- a manager must review")
     if t.get("claim"):
         report["claim_untrusted"] = t["claim"][:120]
     if t.get("memory_pin_suggested"):
@@ -2365,31 +2487,41 @@ def _maybe_queue_page_refresh(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
         pass
 
 
-def learn(root: Path, t: dict) -> None:
-    if t.get("learned"):
-        return
+def learn(root: Path, t: dict, *, accepted: Optional[bool] = None) -> None:
+    """Deterministic auto-memory for one task, gated on acceptance (S5).
+
+    Called from ``decide``: ``accepted=True`` writes the final entries and records usage
+    attribution; ``accepted=False`` on a rejection removes any provisional entries for the task
+    and writes nothing. ``accepted=None`` derives the gate from the record.
+
+    A direct call with a not-yet-decided task (``accepted=False``, not rejected) writes its
+    entries *provisional*: they are visible to ``memory list/show`` but filtered out of recall
+    and prompt building until ``decide(accept=True)`` promotes them. Nothing learned from an
+    unaccepted run can shape a later prompt, and a rejection never promotes anything."""
     from . import memory
 
     ctx = Ctx(root=root, cwd=root)
+    if accepted is None:
+        accepted = bool(t.get("accepted"))
+    rejected = bool(t.get("rejected"))
+    if accepted:
+        memory.promote_task(ctx, t["id"])      # idempotent: provisional -> final
+    elif rejected:
+        memory.drop_task(ctx, t["id"])         # remove, never promote
+    if t.get("learned"):
+        return
+    if rejected:
+        update(root, t["id"], learned=True)
+        return
     rep_p = tpath(root, t["id"]) / "report.json"
     rep = json.loads(rep_p.read_text()) if rep_p.exists() else {}
     if rep.get("suspicious"):
         update(root, t["id"], learned=True)
         return  # never learn from a run that looks like cheating
-    _attribute_memory(root, ctx, t, rep)
-    _maybe_queue_page_refresh(root, ctx, t, rep)
-    stats_p = ctx.state("state") / "model-stats.json"
-    try:
-        stats = json.loads(stats_p.read_text())
-    except (FileNotFoundError, ValueError):
-        stats = {}
-    passed = t.get("status") == "done" and t.get("verdict") == "pass"
-    s = stats.setdefault(t["model"], {}).setdefault(t.get("type", "other"), {"pass": 0, "fail": 0})
-    s["pass" if passed else "fail"] += 1
-    atomic_write(stats_p, json.dumps(stats, indent=1).encode("utf-8"))
-    lines = [f"- {m} | {typ}: {c['pass']} pass / {c['fail']} fail" for m, by in sorted(stats.items()) for typ, c in sorted(by.items())]
-    memory.add(ctx, "Worker model results by task type", "\n".join(lines[-20:]), "tools-models", pinned=False,
-               mid="model-stats", source="auto")
+    if accepted:
+        _attribute_memory(root, ctx, t, rep)
+        _maybe_queue_page_refresh(root, ctx, t, rep)
+    passed = accepted and t.get("status") == "done" and t.get("verdict") == "pass"
     why = t.get("reason") or ""
     if not passed:
         if rep.get("verdict") == "fail":
@@ -2397,14 +2529,30 @@ def learn(root: Path, t: dict) -> None:
             why = f"check failed: {bad[0]['cmd'][:60]} -> {str(bad[0].get('why', ''))[:80]}" if bad else why
         elif t.get("status") == "done":
             why = f"verdict {t.get('verdict')}"
-        known = []
+    if accepted:
+        # Shared aggregates are written only for ACCEPTED work: a per-task provisional flag on a
+        # shared entry would let one unaccepted run hide every earlier accepted result.
+        stats_p = ctx.state("state") / "model-stats.json"
         try:
-            known = [l for l in memory.get(ctx, "task-failures")["body"].splitlines() if l.startswith("- ")]
-        except AKError:
-            pass
-        known.append(f"- {time.strftime('%Y-%m-%d')} {t.get('type')} via {t['model']}: {why[:140]}")
-        memory.add(ctx, "Recent task failure reasons", "\n".join(known[-8:]), "lessons", pinned=False,
-                   mid="task-failures", source="auto")
+            stats = json.loads(stats_p.read_text())
+        except (FileNotFoundError, ValueError):
+            stats = {}
+        s = stats.setdefault(t["model"], {}).setdefault(t.get("type", "other"), {"pass": 0, "fail": 0})
+        s["pass" if passed else "fail"] += 1
+        atomic_write(stats_p, json.dumps(stats, indent=1).encode("utf-8"))
+        lines = [f"- {m} | {typ}: {c['pass']} pass / {c['fail']} fail"
+                 for m, by in sorted(stats.items()) for typ, c in sorted(by.items())]
+        memory.add(ctx, "Worker model results by task type", "\n".join(lines[-20:]), "tools-models",
+                   pinned=False, mid="model-stats", source="auto")
+        if not passed:
+            known = []
+            try:
+                known = [l for l in memory.get(ctx, "task-failures")["body"].splitlines() if l.startswith("- ")]
+            except AKError:
+                pass
+            known.append(f"- {time.strftime('%Y-%m-%d')} {t.get('type')} via {t['model']}: {why[:140]}")
+            memory.add(ctx, "Recent task failure reasons", "\n".join(known[-8:]), "lessons", pinned=False,
+                       mid="task-failures", source="auto")
     # C-23 rule 4: this auto-written record is English; prefer the English summary (the original is untouched
     # in the task record itself), and fall back to the user's first line when no summary exists.
     goal_src = str(t.get("goal_summary_en") or t.get("goal_original") or t.get("goal") or "")
@@ -2420,7 +2568,8 @@ def learn(root: Path, t: dict) -> None:
         if t.get("stopped"):
             body.append(f"stopped: {str(t['stopped'])[:120]}")
     memory.add(ctx, f"Outcome {t['id']}: {goal_line}", "\n".join(body)[:800],
-               "project-info" if passed else "lessons", pinned=False, mid=f"outcome-{t['id']}", source="auto")
+               "project-info" if passed else "lessons", pinned=False, mid=f"outcome-{t['id']}",
+               source="auto", provisional=not accepted, task=t["id"])
     update(root, t["id"], learned=True)
 
 
@@ -2560,11 +2709,7 @@ def report_view(ctx: Ctx, tid: str) -> tuple:
             update(root, tid, verdict=json.loads(rp.read_text())["verdict"])
     rep = json.loads(rp.read_text())
     t = load(root, tid)
-    if not config_bad:
-        try:
-            learn(root, t)
-        except Exception:
-            pass
+    # S5: rendering a report is a read; it never learns. Learning happens on accept only.
     rep["status"] = t["status"]
     out, trunc = compact_report(rep)
     nxt = ctx.next_cmd("read", ctx.rel(rp)) if trunc else (
@@ -2767,6 +2912,12 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
         else:
             t.update(rejected=True, rejected_at=time.time(), rejection_reason=(reason or "rejected by supervisor")[:500])
         save(root, t)
+    # S5: acceptance is the only gate that learns; rejection removes provisional auto entries.
+    # Outside the task lock: learn() takes the same lock internally for its own updates.
+    try:
+        learn(root, t, accepted=bool(accept))
+    except Exception:
+        pass
     out = {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
            "verdict": t.get("verdict"), "merged": False, "committed": landed[:12] if landed else None,
            "next": f"review task diff {tid}, then merge agentkit/{t['branch'].split('/', 1)[-1]} yourself"}
@@ -2966,12 +3117,7 @@ def cmd_task(ctx: Ctx, a) -> Result:
                 break
             time.sleep(0.3)
         done = all(t["status"] in TERMINAL for t in ts)
-        if done and not config_bad:
-            for task in ts:
-                try:
-                    learn(root, task)
-                except Exception:
-                    pass
+        # S5: waiting is not accepting -- no learning here; decide(accept=True) owns it.
         if done and len(ts) == 1 and not getattr(a, "no_report", False):
             # C-06: one finished task -> the ≤300-token report inline, saving the host a `task report` round trip
             rep, trunc = report_view(ctx, ts[0]["id"])

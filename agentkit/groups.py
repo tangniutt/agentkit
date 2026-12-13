@@ -30,8 +30,10 @@ never a must-inject zone.
 
 Gating rules (owner-approved fusion decisions, 2026-12-11):
 
-* a subtask dispatches only when its parent is ACCEPTED -- the independent verifier's
-  ``pass`` (or a ``needs_review`` the manager force-accepted), never merely process exit;
+* a subtask dispatches only when its parent is ACCEPTED -- the independent verifier's clean
+  ``pass`` and the manager's acceptance, never merely process exit. A ``needs_review`` verdict
+  is NOT auto-accepted: it becomes the ``awaiting_decision`` manager state, and only an explicit
+  ``task accept --force`` (recorded as ``suspicious_override`` on the group) may accept it;
 * concurrency is ``min(group max_parallel, joint fit of the resource envelope)``; write and
   readonly workers share the post-reserve memory, so the scheduler allocates them jointly
   (``isolation.envelope``'s own per-pool counts are unchanged -- it reports each pool alone);
@@ -482,8 +484,18 @@ def _accepted(record: dict) -> bool:
 
     ``tasks.decide`` records ``accepted``; a plain ``done`` task that was never accepted
     (its verdict failed, nobody called accept, or the process only exited) does not open the
-    gate. This is the brief's "accepted, not merely finished" rule made concrete."""
+    gate. This is the brief's "accepted, not merely finished" rule made concrete.
+
+    A ``needs_review`` verdict with ``accepted`` set can only come from a *manager* force-accept
+    (``task accept --force``), never from the group scheduler -- the scheduler accepts clean
+    passes only (S1). ``suspicious_override`` is surfaced on the group record."""
     return bool(record.get("accepted")) and record.get("verdict") in ("pass", "needs_review")
+
+
+def _needs_manager(record: dict) -> bool:
+    """S1: a verified task the GROUP must not accept on its own (see ``_status_of``)."""
+    return bool(record.get("verdict") == "needs_review" and not record.get("accepted")
+                and not record.get("rejected"))
 
 
 def _task_tokens(record: dict) -> int:
@@ -611,7 +623,11 @@ def _status_of(record: Optional[dict], blocked: bool) -> str:
         return "accepted"
     if record.get("rejected"):
         return "failed"           # a manager rejection is a terminal non-success for the group
-    if record.get("verdict") in ("pass", "needs_review"):
+    if _needs_manager(record):
+        # S1: the verifier flagged this. The scheduler may not force-accept it; a manager must
+        # decide (accept --force, or reject). This state gates descendants like awaiting_accept.
+        return "awaiting_decision"
+    if record.get("verdict") == "pass":
         return "awaiting_accept"   # the verifier passed; only the manager's accept opens the gate
     return "failed"                # done, but the verifier's verdict was not a pass
 
@@ -689,11 +705,12 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
     status = {sid: _status_of(records.get(sid), blocked=False) for sid in order}
     # A subtask that already ended without a task (a dispatch that failed, a readonly violation)
     # must not be retried: its own stored terminal status outranks what the task record alone
-    # implies. That includes "awaiting_accept" -- a refused readonly helper's record can still
-    # read pass-and-unaccepted, and without this it would be re-offered every round (slice 4).
+    # implies. That includes the manager-gated states -- a refused readonly helper's record can
+    # still read pass-and-unaccepted, and without this it would be re-offered every round.
     for sid in order:
         stored = subs[sid].get("status")
-        if stored in TERMINAL_SUB and status[sid] in ("pending", "dispatching", "awaiting_accept"):
+        if stored in TERMINAL_SUB and status[sid] in ("pending", "dispatching", "awaiting_accept",
+                                                      "awaiting_decision"):
             status[sid] = stored
     blocked = set()
     for sid in order:  # descendants of a failed / rejected / cancelled subtask are blocked
@@ -723,7 +740,7 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
     per_cap = {sid: int(caps.get(sid) or 0) for sid in order}
     used_by = {sid: _task_tokens(records.get(sid) or {}) for sid in order}
 
-    actions, pending, held = [], [], []
+    actions, pending, held, manager = [], [], [], []
     for sid in order:
         if status[sid] in TERMINAL_SUB or status[sid] in ("running", "paused", "interrupted", "stopped", "blocked"):
             if status[sid] == "blocked":
@@ -732,7 +749,15 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
                                        if status.get(a) in ("failed", "cancelled", "blocked")]})
             continue
         if status[sid] == "awaiting_accept":
+            # S1: the scheduler accepts a CLEAN pass only. ``awaiting_decision`` (needs_review)
+            # is deliberately absent here: it is reported for a manager to decide.
             actions.append({"action": "accept", "subtask": sid, "task": (records.get(sid) or {}).get("id")})
+            continue
+        if status[sid] == "awaiting_decision":
+            manager.append({"subtask": sid, "task": (records.get(sid) or {}).get("id"),
+                            "why": "the verifier returned needs_review; a manager must accept --force or reject it",
+                            "flags": [f.get("flag") for f in (records.get(sid) or {}).get("suspicious") or []
+                                      if isinstance(f, dict)][:5]})
             continue
         if not all(status.get(a) == "accepted" for a in subs[sid]["after"]):
             pending.append(sid)
@@ -761,6 +786,8 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
         group_status = "running"
     elif any(status[sid] == "awaiting_accept" for sid in order):
         group_status = "waiting"        # nothing is running, but the gate needs an accept
+    elif manager:
+        group_status = "needs_decision"  # S1: a needs_review subtask waits for a manager decision
     elif held:
         group_status = "held"           # readiness is there, but no healthy alias: wait, never spin
     else:
@@ -781,8 +808,13 @@ def next_actions(state: dict, task_records: dict, envelope: dict, settings: Opti
             "task": rec.get("id") or subs[sid].get("task_id"), "verdict": rec.get("verdict"),
             "tokens": _task_tokens(rec),
         }
+        if subs[sid].get("suspicious_override"):
+            detail[sid]["suspicious_override"] = subs[sid]["suspicious_override"]
+        if status[sid] == "awaiting_decision":
+            detail[sid]["suspicious"] = [f for f in rec.get("suspicious") or [] if isinstance(f, dict)][:5]
     return {"group": state.get("id"), "status": group_status, "terminal": terminal,
             "subtasks": detail, "actions": actions, "pending": pending, "held": held,
+            "manager": manager,
             "budget": {"token_budget": token_budget, "tokens_used": used_tokens, "spent": bool(spent),
                        "reserve": int(shape["reserve"]), "pool": pool,
                        "alarm_at": shape["alarm_at"],
@@ -1363,15 +1395,26 @@ def _store_handover(state: dict, sid: str, root: Path, gdir: Path) -> Optional[d
     return rep
 
 
-def _settled(state: dict, decision: dict) -> dict:
+def _settled(state: dict, decision: dict, records: Optional[dict] = None) -> dict:
     """Fold a subtask's own terminal state into this round's decision view (never the group's).
 
     A subtask that already finished -- including one whose dispatch failed this round -- keeps
     its outcome even when the fresh decision cannot derive it (no task record, no report)."""
     out = {**decision, "subtasks": {sid: dict(detail) for sid, detail in decision["subtasks"].items()}}
+    records = records or {}
     for sid, sub in state["subtasks"].items():
         if sub.get("status") in TERMINAL_SUB and out["subtasks"].get(sid, {}).get("status") in ("pending", "dispatching"):
             out["subtasks"][sid]["status"] = sub["status"]
+        flags = sub.get("suspicious_override")
+        if flags is None and sub.get("task_id") and (records.get(sid) or {}).get("suspicious_override"):
+            # S1: a restart may have accepted this subtask before the group copied the override;
+            # read it from the task record once and mirror it onto the group record.
+            flags = (records.get(sid) or {}).get("suspicious_override")
+            sub["suspicious_override"] = flags
+        if flags and out["subtasks"].get(sid, {}).get("status") == "accepted":
+            # A manager force-accept of a needs_review subtask is surfaced on the group status;
+            # it is never hidden behind a bare "accepted".
+            out["subtasks"][sid]["suspicious_override"] = flags
     if all(d["status"] in TERMINAL_SUB for d in out["subtasks"].values()):
         ok = [sid for sid, d in out["subtasks"].items() if d["status"] == "accepted"]
         out["terminal"] = True
@@ -1383,6 +1426,12 @@ def _record(state: dict, sid: str, detail: dict) -> None:
     sub = state["subtasks"][sid]
     sub["verdict"] = detail.get("verdict")
     sub["tokens"] = detail.get("tokens") or 0
+    override = detail.get("suspicious_override")
+    if override:
+        # S1: never keep a force-accept quiet -- it is persisted on the subtask and in the events.
+        if sub.get("suspicious_override") != override:
+            state.setdefault("_events", []).append(("suspicious_override", sid, "accepted"))
+        sub["suspicious_override"] = override
     status = detail["status"]
     if status in TERMINAL_SUB:
         if sub.get("status") != status:
@@ -1394,6 +1443,15 @@ def _record(state: dict, sid: str, detail: dict) -> None:
         sub["status"] = "running"
     elif status in ("paused", "interrupted", "stopped"):
         sub["status"] = status
+    elif status == "awaiting_decision":
+        # S1: a manager decision state, surfaced and persisted like the accept gate.
+        sub["status"] = status
+    if status == "awaiting_decision":
+        sub["decision_required"] = {"why": "verifier verdict needs_review",
+                                    "flags": [f.get("flag") for f in detail.get("suspicious") or []
+                                              if isinstance(f, dict)][:5]}
+    else:
+        sub.pop("decision_required", None)
 
 
 def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = True) -> dict:
@@ -1450,12 +1508,33 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                         applied.append({"action": "readonly_violation", "subtask": sid})
                         continue
                 try:
-                    tasks.decide(ctx.root, action["task"], True, force=True)
+                    # S1: a clean pass only -- never `--force`. A needs_review record went to
+                    # `awaiting_decision` instead of an accept action, and a race here must fail
+                    # closed rather than force-accept through the group.
+                    tasks.decide(ctx.root, action["task"], True)
                 except AKError as e:
                     _event(gdir, "accept_failed", subtask=sid, error_code=e.code)
+                    # The record was not a clean pass after all: expose it for a manager instead
+                    # of retrying the accept every round.
+                    state["subtasks"][sid]["status"] = "awaiting_decision"
+                    state["subtasks"][sid]["decision_required"] = {
+                        "why": f"accept refused ({e.code}): a manager must decide"}
+                    save_state(gdir, state)
+                    applied.append({"action": "accept_failed", "subtask": sid, "code": e.code})
                     continue
                 state["subtasks"][sid]["status"] = "accepted"
                 state["subtasks"][sid]["ended"] = _now()
+                # S1: the accept action is emitted for a clean pass only. Defensively, if the
+                # record turned needs_review between the decision and here, record the manager
+                # override on the group instead of silently accepting a flagged subtask.
+                rec_now = records.get(sid) or {}
+                if rec_now.get("verdict") == "needs_review" or rec_now.get("suspicious_override"):
+                    override = rec_now.get("suspicious_override") or {
+                        "forced": True, "flags": rec_now.get("suspicious") or []}
+                    state["subtasks"][sid]["suspicious_override"] = override
+                    _event(gdir, "suspicious_override", subtask=sid, flags=override.get("flags"))
+                    # S5: the task record carries accepted=True after the manager's force-accept;
+                    # nothing else to do here (learn ran inside tasks.decide).
                 if state["subtasks"][sid].get("kind") == "write":
                     # a review may pre-screen this branch later, possibly after the worktree is
                     # cleaned: keep the exact accepted diff on the group record.
@@ -1477,7 +1556,7 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                 applied.append({"action": "accepted", "subtask": sid, "task": action["task"]})
         # This round's outcomes are recorded from the round-start decision; the fresh decision
         # below (which re-reads the task records) is what reports and persists the group status.
-        settled = _settled(state, decision)["subtasks"]
+        settled = _settled(state, decision, records)["subtasks"]
         for failed in failed_sids:
             settled[failed] = {**settled.get(failed, {}), "status": "failed"}
         # a subtask whose task is still queued/starting/verifying is "running" for the group,
@@ -1487,7 +1566,9 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
         for event, sid, status in state.pop("_events", []):
             _event(gdir, event, subtask=sid, status=status)
         for sub_id, sub in state["subtasks"].items():
-            if sub.get("task_id") and sub.get("status") in TERMINAL_SUB and not sub.get("handover"):
+            if sub.get("task_id") and not sub.get("handover") and sub.get("status") in (TERMINAL_SUB | {"awaiting_decision"}):
+                # S1: a needs_review subtask waits for a manager decision; its report and
+                # advisory findings are copied too, so the decision can be made from the disk.
                 rep = _store_handover(state, sub_id, ctx.root, gdir)
                 h = (rep or {}).get("handover") if isinstance(rep, dict) else None
                 h = h if isinstance(h, dict) else {}
@@ -1512,9 +1593,10 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                 # accepted readonly task actually kept its worktree clean.
                 if "violation" not in sub["readonly"]:
                     sub["readonly"]["violation"] = enforce_readonly(ctx.root, sub["task_id"]) if sub.get("task_id") else None
-        final = _settled(state, next_actions(state, task_records(state, ctx.root),
-                                             envelope_for(ctx.config), settings,
-                                             alias_state=alias_state if alias_state.get("aliases") else None))
+        final_settled = next_actions(state, task_records(state, ctx.root),
+                                     envelope_for(ctx.config), settings,
+                                     alias_state=alias_state if alias_state.get("aliases") else None)
+        final = _settled(state, final_settled, records)
         state["status"] = final["status"]
         # Item 4: 80% crossing records an ALARM event ONCE (label changed) -- an alarm, never a
         # stop. Measured underspend of accepted subtasks returns to the reserve at this boundary.
@@ -2008,6 +2090,13 @@ def _status_view(state: dict, gid: str) -> dict:
             row["restarts"] = int(sub["restarts_used"])
         if sub.get("restart_requested") and not sub["restart_requested"].get("consumed"):
             row["restart_pending"] = int(sub["restart_requested"].get("attempt") or 0)
+        if sub.get("decision_required"):
+            # S1: a needs_review subtask is not accepted by the scheduler; the row says a manager
+            # must decide, and which verifier flags raised it.
+            row["decision_required"] = sub["decision_required"]
+        if sub.get("suspicious_override"):
+            # A manager force-accepted this subtask; the override is never hidden in group status.
+            row["suspicious_override"] = sub["suspicious_override"]
         rows.append(row)
     out = {"id": gid, "title": state.get("title"), "status": state.get("status"),
            "budget": {"max_parallel": (state.get("budget") or {}).get("max_parallel"),
@@ -2043,6 +2132,8 @@ def _status_view(state: dict, gid: str) -> dict:
     nxt = [f"agentkit task status {r['task']}" for r in rows
            if r.get("task") and r["status"] in ("failed", "awaiting_accept", "blocked", "paused", "interrupted",
                                                 "stopped")]
+    nxt += [f"agentkit task accept {r['task']} --force" for r in rows
+            if r.get("task") and r["status"] == "awaiting_decision"]
     if nxt:
         out["next"] = nxt[:3]
     return out
@@ -2115,6 +2206,16 @@ def wait(ctx: Ctx, gid: str, timeout: float = 300, poll: float = 0.5, *, base: O
         result = step(ctx, gid, base=base)
         if result["terminal"]:
             return {"id": gid, "done": True, "status": result["status"], "summary": status(gid, base=base)}
+        if result.get("manager"):
+            # S1: nothing else can progress until a manager decides on a needs_review subtask.
+            # Return now (not after a 600 s timeout) with the decision the manager must make.
+            summary = status(gid, base=base)
+            first = result["manager"][0]
+            return {"id": gid, "done": False, "needs_decision": True, "status": result["status"],
+                    "summary": summary,
+                    "next": ctx.next_cmd("task", "accept", *([str(first["task"])] if first.get("task") else []),
+                                         "--force") if first.get("task") else
+                    ctx.next_cmd("group", "status", gid)}
         state = load_state(gid, base)
         for sub in state["subtasks"].values():
             if sub.get("status") == "running" and sub.get("task_id"):

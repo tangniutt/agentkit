@@ -903,7 +903,8 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                                     "; ".join(r["id"].split(":", 1)[-1] for r in left) + ")", must=True, level="L0"))
 
     # memory: decisions (anchor-forced), pinned, task pack, then an index of the rest
-    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by")]
+    # S5: auto entries learned from an unaccepted task are provisional and never reach a prompt.
+    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m)]
     by_id = {m["id"]: m for m in mems}
     pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
     dec_items, mem_items = [], []

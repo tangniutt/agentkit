@@ -27,7 +27,7 @@ BRIEF_TOKENS = 500
 KINDS = ("fact", "decision", "procedure", "observation")
 # C-22 3.2: optional v2 front matter, written only when set (old files parse and round-trip unchanged)
 V2_FIELDS = ("kind", "abstract", "overview", "evidence", "contradicts", "supersedes", "superseded_by", "used", "helped",
-             "applies_to")
+             "applies_to", "provisional", "task")
 MERGE_THRESHOLD = 0.8
 PROPOSE_THRESHOLD = 0.5
 _ID_RE = re.compile(r"[\w-]{1,80}\Z", re.UNICODE)
@@ -283,7 +283,7 @@ def _merge_proposal(ctx: Ctx, new_id: str, other: dict, score: float, why: str) 
 def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=None, anchors=None,
         mid: Optional[str] = None, source="host", kind: Optional[str] = None, abstract: Optional[str] = None,
         overview: Optional[str] = None, applies_to=None, evidence_task: Optional[str] = None,
-        merge: bool = True) -> dict:
+        merge: bool = True, provisional: bool = False, task: Optional[str] = None) -> dict:
     if category not in CATEGORIES:
         raise AKError(f"bad category: {category}", f"use one of {', '.join(CATEGORIES)}", None)
     if kind is not None and kind not in KINDS:
@@ -342,6 +342,15 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
         for k in ("evidence", "contradicts", "supersedes", "superseded_by", "used", "helped", "kind", "applies_to"):
             if old.get(k) is not None:
                 m[k] = old[k]
+    if provisional:
+        # S5: an auto entry learned from an unaccepted task. It is kept for inspection but never
+        # reaches a worker prompt until the task is accepted (``promote``) and is deleted on reject.
+        m["provisional"] = True
+        if task:
+            m["task"] = task
+    elif old and old.get("provisional"):
+        m.pop("provisional", None)
+        m.pop("task", None)
     if kind is not None:
         m["kind"] = kind
     if applies_to:
@@ -407,8 +416,49 @@ def update_entry(ctx: Ctx, mid: str, title: Optional[str] = None, body: Optional
     return m
 
 
-def upsert_auto(ctx: Ctx, mid: str, title: str, category: str, body: str):
-    add(ctx, title, body, category, pinned=True, mid=mid, source="auto")
+def upsert_auto(ctx: Ctx, mid: str, title: str, category: str, body: str, *,
+                provisional: bool = False, task: Optional[str] = None):
+    add(ctx, title, body, category, pinned=True, mid=mid, source="auto",
+        provisional=provisional, task=task)
+
+
+def recallable(m: dict) -> bool:
+    """S5: whether a memory may reach a worker prompt. Provisional auto entries may not."""
+    return not m.get("provisional")
+
+
+def promote_task(ctx: Ctx, task_id: str) -> list:
+    """S5: acceptance promotes the provisional auto entries written for one task."""
+    done = []
+    if not task_id:
+        return done
+    for m in load_all(ctx):
+        if m.get("provisional") and m.get("task") == task_id:
+            m.pop("provisional", None)
+            m.pop("task", None)
+            m["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            _write(ctx, m)
+            done.append(m["id"])
+    return done
+
+
+def drop_task(ctx: Ctx, task_id: str) -> list:
+    """S5: rejection removes (never promotes) the provisional auto entries for one task."""
+    removed = []
+    if not task_id:
+        return removed
+    for p in sorted(_dir(ctx).glob("*.md")):
+        try:
+            m = _parse(p)
+        except (OSError, ValueError):
+            continue
+        if m.get("provisional") and m.get("task") == task_id:
+            try:
+                p.unlink()
+            except OSError:
+                continue
+            removed.append(m["id"])
+    return removed
 
 
 # ---------------------------------------------------------------- search
@@ -476,7 +526,7 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
 
     Candidates must match the text (FTS/grep) or hit an anchor; recency only reorders them.
     Superseded entries never come back. Signature unchanged (touched is optional)."""
-    mems = [m for m in load_all(ctx) if not m.get("superseded_by")]
+    mems = [m for m in load_all(ctx) if not m.get("superseded_by") and recallable(m)]
     if categories:
         wanted = set(categories)
         mems = [m for m in mems if m.get("category") in wanted]
@@ -686,7 +736,7 @@ def cmd_memory(ctx: Ctx, a) -> Result:
 def brief(ctx: Ctx) -> Result:
     """Core (pinned) memories + titles index, ≤500 tokens total (envelope included)."""
     limit = min(ctx.budget, BRIEF_TOKENS) * 4
-    mems = load_all(ctx)
+    mems = [m for m in load_all(ctx) if recallable(m)]
     pinned = [m for m in mems if m.get("pinned")]
     others = [m for m in mems if not m.get("pinned")]
     data: dict = {"agents_md": None, "core": [], "index": [], "total": len(mems)}

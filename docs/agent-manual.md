@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1724 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4948 tokens).
+JSON form: `agentkit manual` (overview, ~1723 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4950 tokens).
 
 ## Quick start (supervisor)
 
@@ -592,7 +592,7 @@ stop queued/running task
 
 ### `agentkit task report`
 
-verdict; details=rounds
+verdict; details=rounds; lazy verify is jailed
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -600,7 +600,7 @@ verdict; details=rounds
 | `--details` | bool |  | include full per-round token and action details |
 
 - **Output `data`:** `status,verdict,checks,changed,cost,handover{7},error?`
-- **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
+- **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id), `AK-SANDBOX-UNAVAILABLE` (bubblewrap could not start the isolated worker)
 - **Side effects:** ro
 - **Example:** `agentkit task report t1`
 
@@ -700,7 +700,7 @@ answer worker, resume
 
 ### `agentkit task accept`
 
-accept verified pass (no merge); --force: needs_review
+accept pass (no merge); --force: needs_review; learns memory
 
 | arg | type | default | notes |
 |---|---|---|---|

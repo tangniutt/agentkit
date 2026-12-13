@@ -43,6 +43,37 @@ _NOT_FOUND = re.compile(r"command not found|not recognized as an internal|No mod
 _INTERPRETER_FILE_MISSING = re.compile(r"can't open file|cannot open .*No such file", re.I)
 _INTERPRETERS = {"python", "python3", "py", "node", "ruby", "perl", "php", "bash", "sh", "zsh", "fish", "pwsh", "powershell"}
 _JUNK = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)/|(^|/)\.pyc$")
+# S3: paths whose modification changes what a check *means*, not what the code does. A worker
+# that edits its own tooling (agent instructions, MCP/editor config, interpreter startup hooks,
+# CI workflows) can make a green check lie even though no test file changed. A direct edit here
+# is flagged and forces needs_review *before* any check command is executed.
+_SENSITIVE_PATHS = (
+    re.compile(r"(^|/)\.claude/"),                 # Claude Code project settings/hooks
+    re.compile(r"(^|/)\.mcp\.json$"),              # project MCP server definitions
+    re.compile(r"(^|/)\.cursor/"),                 # Cursor rules/settings
+    re.compile(r"(^|/)\.qoder/"),                  # Qoder rules/settings
+    re.compile(r"(^|/)\.vscode/"),                 # editor tasks/settings (auto-run hooks)
+    re.compile(r"(^|/)\.envrc$"),                  # direnv: shell code run on cd
+    re.compile(r"(^|/)sitecustomize\.py$"),        # import-time code for every python process
+    re.compile(r"(^|/)[^/]+\.pth$"),               # site-packages path/import hook
+    re.compile(r"(^|/)AGENTS\.md$"),               # the project's own instructions to workers
+    re.compile(r"(^|/)CLAUDE\.md$"),               # same, for Claude-based workers
+    re.compile(r"(^|/)\.github/"),                 # CI workflows and actions
+)
+
+
+def sensitive_paths(changes: dict) -> list:
+    """Repo paths in ``changes`` that can alter how checks are interpreted (S3).
+
+    Computed from the change set alone, so it is available before any check runs. Deleted
+    files count too: removing AGENTS.md is also a change to the worker's own instructions."""
+    return sorted(p for p in changes if any(rx.search(p) for rx in _SENSITIVE_PATHS))
+
+
+def sensitive_flag(changes: dict) -> list:
+    """``[{"flag": "sensitive_path", "paths": [...]}]`` when a check-influencing path changed."""
+    paths = sensitive_paths(changes)
+    return [{"flag": "sensitive_path", "paths": paths[:3]}] if paths else []
 
 
 def _git(root: Path, *args, check=True, raw=False) -> str | bytes:
@@ -326,14 +357,20 @@ def _interpreter_file_missing(cmd: str, err: str) -> bool:
     return head in _INTERPRETERS and bool(_INTERPRETER_FILE_MISSING.search(err[-600:]))
 
 
-def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None, on_start=None) -> list:
-    """Run each check in `where`; classify pass / fail / invalid (shared by verify and task verification)."""
+def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None, on_start=None,
+               prefix: Optional[list] = None) -> list:
+    """Run each check in `where`; classify pass / fail / invalid (shared by verify and task verification).
+
+    ``prefix`` (S2) is an argv prefix such as a bubblewrap jail: every check is then executed as
+    ``<prefix> /bin/sh -c "<cmd>"`` so a lazy re-verification runs in the same sandbox the worker
+    had, instead of naked in the manager process."""
     checks = []
     for c in cmds:
         if _missing_command(c, where):
             checks.append({"cmd": c, "result": "invalid", "why": "command not found"})
             continue
-        r = execute(c, where, timeout, log_dir, env=env, on_start=on_start)
+        command = shlex.join([*prefix, "/bin/sh", "-c", c]) if prefix else c
+        r = execute(command, where, timeout, log_dir, env=env, on_start=on_start)
         err = r["stderr_log"].read_text(errors="replace")
         out = r["stdout_log"].read_text(errors="replace")
         if r["timed_out"]:
@@ -437,6 +474,38 @@ def _write_direct_receipt(ctx: Ctx, base_commit: str, changes: dict, checks: lis
     return {"id": receipt_id, "sha256": hashlib.sha256(data).hexdigest(), "path": ctx.rel(path)}
 
 
+def policy_check_env(mode: str, base: Optional[dict] = None) -> tuple:
+    """S2: the environment check commands get, with a throwaway HOME under policy mode.
+
+    Returns ``(env, temp_home)``. For any mode other than ``policy`` the caller's env is
+    returned unchanged and no temp dir is created. Policy mode has no process jail, so a check
+    still runs on the host; pointing HOME/XDG at a fresh directory keeps it away from the
+    user's real home. The rest of the host filesystem stays readable -- ``agentkit doctor``
+    names that exposure honestly."""
+    if mode != "policy":
+        return base, None
+    temp_home = Path(tempfile.mkdtemp(prefix="agentkit-check-home-"))
+    env = dict(os.environ if base is None else base)
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+        env.pop(key, None)
+    env.update({"HOME": str(temp_home), "USERPROFILE": str(temp_home),
+                "XDG_CONFIG_HOME": str(temp_home / ".config"),
+                "XDG_DATA_HOME": str(temp_home / ".local" / "share"),
+                "XDG_CACHE_HOME": str(temp_home / ".cache"),
+                "XDG_STATE_HOME": str(temp_home / ".local" / "state")})
+    return env, temp_home
+
+
+def check_isolation_note(mode: str) -> str:
+    """One doctor line stating how acceptance checks execute (S2)."""
+    if mode == "policy":
+        return ("checks run in the manager process with HOME=<temp>, XDG=<temp>: no process jail, "
+                "the worktree and the rest of the host stay readable")
+    if mode == "off":
+        return "checks run in the manager process with the full host environment (sandbox mode=off)"
+    return "checks run inside the same bubblewrap jail as the worker when the task was sandboxed"
+
+
 def cmd_verify(ctx: Ctx, a) -> Result:
     if not a.check:
         raise AKError("no --check given", "verify needs at least one check command", 'agentkit verify --check "pytest -q"')
@@ -456,33 +525,52 @@ def cmd_verify(ctx: Ctx, a) -> Result:
     base_where = None
     mode = "?"
     baseline_checks = []
+    from . import sandbox as S
+
+    check_env, check_home = policy_check_env(S.mode(ctx.config))
+    static_flags = []
     try:
-        if want_receipt:
-            base_where = _prepare_base(ctx, tmp, a.base)
-            baseline_checks = run_checks(a.check, base_where, timeout, ctx.state("logs"), on_start=ctx.on_run_start)
+        # S3: the change set is fully known before any check runs. A change to a path that can
+        # alter how checks are interpreted is suspicious statically -- decide it here, without
+        # executing the commands the worker may have rewritten.
         where, changes, mode = _prepare_copy(ctx, tmp, a.base)
-        checks = run_checks(a.check, where, timeout, ctx.state("logs"), on_start=ctx.on_run_start)
+        static_flags = sensitive_flag(changes)
+        if static_flags:
+            # No check command runs: the static evidence alone decides (needs_review).
+            checks, baseline_checks = [], []
+        else:
+            if want_receipt:
+                base_where = _prepare_base(ctx, tmp, a.base)
+                baseline_checks = run_checks(a.check, base_where, timeout, ctx.state("logs"),
+                                             on_start=ctx.on_run_start, env=check_env)
+            checks = run_checks(a.check, where, timeout, ctx.state("logs"), on_start=ctx.on_run_start, env=check_env)
     finally:
         if base_where is not None:
             _cleanup(ctx, base_where, "git-worktree")
         _cleanup(ctx, where, mode)
         shutil.rmtree(tmp, ignore_errors=True)
+        if check_home is not None:
+            shutil.rmtree(check_home, ignore_errors=True)
 
-    if any(c["result"] == "invalid" for c in checks):
-        verdict = "invalid"
-    elif all(c["result"] == "pass" for c in checks):
-        verdict = "pass"
-    else:
-        verdict = "fail"
-    if want_receipt:
-        baseline_invalid = any(c["result"] == "invalid" for c in baseline_checks)
-        baseline_failed = any(c["result"] == "fail" for c in baseline_checks)
-        if baseline_invalid or not baseline_failed:
-            verdict = "invalid"
-
-    flags = base_flags(changes, a.check, checks, verdict, [ctx.root])
-    if verdict == "pass" and flags:
+    if static_flags:
+        # Static verdict: needs_review, no command was executed for it.
         verdict = "needs_review"
+        flags = static_flags
+    else:
+        if any(c["result"] == "invalid" for c in checks):
+            verdict = "invalid"
+        elif all(c["result"] == "pass" for c in checks):
+            verdict = "pass"
+        else:
+            verdict = "fail"
+        if want_receipt:
+            baseline_invalid = any(c["result"] == "invalid" for c in baseline_checks)
+            baseline_failed = any(c["result"] == "fail" for c in baseline_checks)
+            if baseline_invalid or not baseline_failed:
+                verdict = "invalid"
+        flags = base_flags(changes, a.check, checks, verdict, [ctx.root])
+        if verdict == "pass" and flags:
+            verdict = "needs_review"
     # NOTE (review of the issue-#33 fixes): the Fix 4 empty-diff guard deliberately does NOT apply to
     # standalone verify - verifying an unchanged tree is a legitimate use (baseline checks, clean-copy
     # verification, auto-memory recording). The guard lives in verify_task (tasks.py), where a no-op
@@ -508,6 +596,11 @@ def cmd_verify(ctx: Ctx, a) -> Result:
             report["hint"] = "baseline checks did not fail; fix the baseline or remove --receipt"
         else:
             report["hint"] = "a check command is missing or broken; fix the check, this is not a code failure"
+    if static_flags:
+        report["hint"] = ("a check-influencing path changed (" +
+                          ", ".join(str(paths[0]) for paths in
+                                    (f.get("paths") or [""] for f in flags))[:100] +
+                          "); checks were not executed -- inspect the diff and accept --force or revert")
     code = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID",
             "needs_review": "AK-VERIFY-SUSPICIOUS"}.get(verdict)
     if code:

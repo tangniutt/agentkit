@@ -768,7 +768,8 @@ def test_readonly_subtask_with_no_diff_is_accepted(tmp_path, group_home, fake_ta
     fake_tasks.finish(tid, verdict="pass", accepted=False)
     monkeypatch.setattr(V, "_git_changes", lambda *a, **k: {})
     GG.step(ctx, gid)
-    assert (tid, True, True) in fake_tasks.decided
+    # S1: the group accepts a CLEAN pass without --force; a needs_review would wait for a manager
+    assert (tid, True, False) in fake_tasks.decided
 
 
 def test_group_status_is_read_only_even_with_a_broken_config():

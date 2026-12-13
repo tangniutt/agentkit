@@ -89,6 +89,12 @@ def cmd_doctor(ctx: Ctx, a) -> Result:
                          "install bubblewrap, use [sandbox] mode=policy for explicit no-jail execution, or mode=off for tests"))
     checks.append(_check("sandbox_network_policy", network_ok, network_label,
                          "use true, false, or an array of bare hostnames/IP addresses"))
+    # S2: acceptance checks are executed by this process, not by the worker. Say how they are
+    # isolated, so policy mode's remaining exposure is stated rather than assumed.
+    from . import verify as _verify
+
+    checks.append(_check("check_isolation", True, _verify.check_isolation_note(smode),
+                         "use [sandbox] mode=auto/required (bubblewrap) for a process jail around checks"))
     # C-26 WP6: real isolation probes (never trust `which`) and the group resource envelope.
     from . import isolation
 
