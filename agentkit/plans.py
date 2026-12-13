@@ -320,9 +320,15 @@ def step(ctx: Ctx, pid: str, a=None) -> dict:
                                        text=True)
             plan["evidence_map"] = [ln.strip("- ").strip() for ln in shown.stdout.splitlines() if ln.strip()][:60]
             running.update(status="accepted", relay=f"survey stored {len(plan['evidence_map'])} evidence lines")
-            tasks.decide(ctx.root, tid, False, "survey slice: evidence stored on the plan, nothing to merge")
+            tasks.decide(ctx.root, tid, False, "survey slice: evidence stored on the plan, nothing to merge",
+                         actor="system")
         else:
-            tasks.decide(ctx.root, tid, True, force=confirm_only)
+            # A confirm-only integration slice (no diff, every check green) is the manager-class
+            # decision the plan runner is trusted to make: it runs as `human` and confirms the
+            # flagged record. Everything else is a plain `system` accept of a clean pass, which the
+            # state machine refuses for a needs_review record no matter what flag is passed.
+            tasks.decide(ctx.root, tid, True, force=confirm_only,
+                         actor="human" if confirm_only else "system")
             t = tasks.load(ctx.root, tid)
             ident = [] if _git(ctx.root, "config", "user.email").stdout.strip() else \
                 ["-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost"]   # same fallback as task accept

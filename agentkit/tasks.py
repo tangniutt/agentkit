@@ -43,6 +43,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 from . import supervisor as SV
+from . import statemachine as SM
 from . import verify as V
 from .config import config_error, load_config, mcp_servers, model_configured, saved_credentials_allowed
 from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, require_config, room_for
@@ -152,6 +153,41 @@ def update(root: Path, tid: str, **fields) -> dict:
         return t
 
 
+def _enter(t: dict, to: str, actor: str = "system", reason: str = "", frm: Optional[str] = None) -> dict:
+    """Record one machine transition on an in-memory record; never abort a write.
+
+    Internal writers (recover, scheduler, runner) must not turn a bookkeeping mismatch on a
+    legacy record into a crashed task, so a refused edge is recorded as such instead of
+    raised. The public :func:`agentkit.statemachine.transition` is strict; callers that
+    need the guarantee (``decide``) call it directly.
+    """
+    try:
+        return SM.transition(t, to, actor, reason=reason, frm=frm)
+    except AKError as e:
+        log = t.get("state_events")
+        if not isinstance(log, list):
+            log = []
+        log.append({"from": SM.derive_state(t), "to": to, "actor": actor, "ts": round(time.time(), 3),
+                    "reason": f"refused: {e.what}"[:300]})
+        t["state_events"] = log[-100:]
+        return {}
+
+
+def update_state(root: Path, tid: str, to: str, actor: str = "system", *,
+                 _reason: str = "", **fields) -> dict:
+    """Persist a validated state transition together with the usual field update.
+
+    The transition's own ``_reason`` is keyword-only so a caller's ``reason`` field stays a
+    record field exactly as it always was (``update(root, tid, reason=...)``).
+    """
+    with locked(root):
+        t = load(root, tid)
+        _enter(t, to, actor, reason=_reason)
+        t.update(fields)
+        save(root, t)
+        return t
+
+
 def all_tasks(root: Path) -> list:
     out = []
     for d in sorted(tasks_dir(root).iterdir()):
@@ -212,11 +248,13 @@ def recover(root: Path) -> list:
     changed = []
     for t in all_tasks(root):
         if t.get("status") in ACTIVE and not pid_alive(t.get("pid")):
+            prior = SM.derive_state(t)
             t["status"] = "interrupted"
             t["reason"] = "worker process ended unexpectedly (crash / kill / reboot); worktree kept; continue with agentkit task resume ID"
             t["ended"] = time.time()
             t["error_code"] = "AK-TASK-INTERRUPTED"
             t.setdefault("component", "worker")
+            _enter(t, SM.INTERRUPTED, reason="worker process died", frm=prior)
             EventLog(root, t["id"], "task").emit("interrupted", step=t.get("rounds"), error_code="AK-TASK-INTERRUPTED")
             save(root, t)
             changed.append(t["id"])
@@ -259,6 +297,8 @@ def recover(root: Path) -> list:
                               "worker process exited before startup")
                     if detail:
                         reason += ": " + redact(detail[-240:])
+                _enter(t, SM.INFRA_FAILED if sandbox_failed else SM.FAILED,
+                       reason="worker died before startup", frm=SM.QUEUED)
                 t.update(status="failed", reason=reason[:400], ended=time.time(), error_code=code,
                          component="sandbox" if sandbox_failed else "worker")
                 EventLog(root, t["id"], "task").emit("startup_failed", step=t.get("rounds"), error_code=code,
@@ -334,6 +374,7 @@ def schedule(root: Path) -> None:
                 continue
             credential_error = _ensure_task_credential(root, cfg, t, allow_bind=True)
             if credential_error:
+                _enter(t, SM.FAILED, reason="credential denied", frm=SM.QUEUED)
                 t.update(status="failed", reason=credential_error, ended=time.time(), error_code="AK-CONFIG",
                          component="credentials")
                 _close_task_credential(root, t, "credential_denied")
@@ -353,6 +394,7 @@ def schedule(root: Path) -> None:
             smode = S.mode(cfg)
             if smode == "policy" and S.restricted_network(cfg):
                 logf.close()
+                _enter(t, SM.INFRA_FAILED, reason="sandbox configuration failure", frm=SM.QUEUED)
                 t.update(status="failed", reason="policy sandbox requires shared network; use bubblewrap for isolated/allowlist",
                          ended=time.time(), error_code="AK-CONFIG", component="sandbox")
                 save(root, t)
@@ -453,6 +495,7 @@ def schedule(root: Path) -> None:
                 except S.SandboxUnavailable as e:
                     _stop_proxy(proxy_proc)
                     logf.close()
+                    _enter(t, SM.INFRA_FAILED, reason="sandbox unavailable", frm=SM.QUEUED)
                     t.update(status="failed", reason=f"sandbox unavailable: {e}", ended=time.time(),
                              error_code="AK-SANDBOX-UNAVAILABLE", component="sandbox")
                     save(root, t)
@@ -462,6 +505,8 @@ def schedule(root: Path) -> None:
                 except AKError as e:
                     _stop_proxy(proxy_proc)
                     logf.close()
+                    _enter(t, SM.INFRA_FAILED if e.code in SM.INFRA_CODES else SM.FAILED,
+                           reason="sandbox setup failed", frm=SM.QUEUED)
                     t.update(status="failed", reason=e.what, ended=time.time(), error_code=e.code, component="task")
                     save(root, t)
                     _set_sandbox_state(root, t["id"], "failed", lock=False)
@@ -470,6 +515,7 @@ def schedule(root: Path) -> None:
                 except ValueError as e:
                     _stop_proxy(proxy_proc)
                     logf.close()
+                    _enter(t, SM.INFRA_FAILED, reason="sandbox configuration failure", frm=SM.QUEUED)
                     t.update(status="failed", reason=str(e), ended=time.time(), error_code="AK-CONFIG", component="task")
                     save(root, t)
                     _set_sandbox_state(root, t["id"], "failed", lock=False)
@@ -1504,7 +1550,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
 def run_task(root: Path, tid: str) -> None:
     """Entry point of the detached worker process."""
     if os.name != "posix":
-        update(root, tid, status="failed", reason="dispatch requires Linux", error_code="AK-TASK-STATE", component="task")
+        update_state(root, tid, SM.FAILED, status="failed", reason="dispatch requires Linux",
+                     error_code="AK-TASK-STATE", component="task")
         return
     from . import memory
     from .models import pick
@@ -1515,8 +1562,8 @@ def run_task(root: Path, tid: str) -> None:
     try:
         require_config(cfg)
     except AKError as e:
-        update(root, tid, status="failed", reason=e.what, ended=time.time(), error_code=e.code,
-               component="task")
+        update_state(root, tid, SM.INFRA_FAILED, status="failed", reason=e.what, ended=time.time(),
+                     error_code=e.code, component="task")
         EventLog(root, tid, "task").emit("startup_failed", step=0, component="task", error_code=e.code,
                                         why=e.what[:300])
         _close_task_credential(root, load(root, tid), "startup_failed")
@@ -1527,7 +1574,7 @@ def run_task(root: Path, tid: str) -> None:
     running = {"status": "running", "started": time.time()}
     if not os.environ.get("AGENTKIT_SANDBOX"):
         running["pid"] = os.getpid()
-    t = update(root, tid, **running)
+    t = update_state(root, tid, SM.RUNNING, **running)
     # A fresh dispatch gets NO snapshot: clear any stale file from a previous attempt (this path
     # only runs a queued task, so a first dispatch has nothing to purge).
     from . import snapshot as _snapshot
@@ -1545,8 +1592,8 @@ def run_task(root: Path, tid: str) -> None:
             relay_proc, proxy_url = start_relay(Path(proxy_socket), d / "network-relay.port",
                                                 d / "network-relay.log")
         except Exception as e:
-            update(root, tid, status="failed", reason=f"sandbox network relay failed: {e}", error_code="AK-TASK-STATE",
-                   component="task")
+            update_state(root, tid, SM.INFRA_FAILED, status="failed",
+                         reason=f"sandbox network relay failed: {e}", error_code="AK-TASK-STATE", component="task")
             events.emit("crash", step=0, component="task", error_code="AK-TASK-STATE")
             return
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
@@ -1565,8 +1612,8 @@ def run_task(root: Path, tid: str) -> None:
     backend = t.get("backend", "builtin")
     credential_error = _ensure_task_credential(root, cfg, t, allow_bind=True)
     if credential_error:
-        update(root, tid, status="failed", reason=credential_error, error_code="AK-CONFIG",
-               component="credentials", ended=time.time())
+        update_state(root, tid, SM.FAILED, status="failed", reason=credential_error, error_code="AK-CONFIG",
+                     component="credentials", ended=time.time())
         events.emit("credential_denied", step=t.get("rounds", 0), component="credentials",
                     error_code="AK-CONFIG", why=credential_error)
         _close_task_credential(root, t, "credential_denied")
@@ -1582,8 +1629,9 @@ def run_task(root: Path, tid: str) -> None:
             credential_value = os.read(fd, 65536).decode("utf-8")
             os.close(fd)
         except (OSError, ValueError, UnicodeError) as e:
-            update(root, tid, status="failed", reason=f"credential handoff failed: {e}", error_code="AK-CONFIG",
-                   component="credentials", ended=time.time())
+            update_state(root, tid, SM.FAILED, status="failed",
+                         reason=f"credential handoff failed: {e}", error_code="AK-CONFIG",
+                         component="credentials", ended=time.time())
             return
         try:
             from . import credentials as C
@@ -1593,8 +1641,9 @@ def run_task(root: Path, tid: str) -> None:
         except (OSError, ValueError):
             matches = False
         if not matches or not credential_value:
-            update(root, tid, status="failed", reason="credential handoff does not match task policy",
-                   error_code="AK-CONFIG", component="credentials", ended=time.time())
+            update_state(root, tid, SM.FAILED, status="failed",
+                         reason="credential handoff does not match task policy",
+                         error_code="AK-CONFIG", component="credentials", ended=time.time())
             return
     elif descriptor and descriptor["ref_kind"] == "env":
         credential_env = descriptor["ref"]
@@ -1665,9 +1714,11 @@ def run_task(root: Path, tid: str) -> None:
                 try:
                     code = "AK-TASK-CANCELLED" if state["stop"] == "cancelled" else "AK-BUDGET"
                     events.emit("forced_stop", component="task", error_code=code)
-                    update(root, tid, status="cancelled" if state["stop"] == "cancelled" else "stopped",
-                           stopped=state["stop"], reason=f"stopped: {state['stop']}", stopped_at=time.time(), ended=time.time(),
-                           error_code=code, component="task")
+                    update_state(root, tid,
+                                 SM.CANCELLED if state["stop"] == "cancelled" else SM.STOPPED,
+                                 status="cancelled" if state["stop"] == "cancelled" else "stopped",
+                                 stopped=state["stop"], reason=f"stopped: {state['stop']}",
+                                 stopped_at=time.time(), ended=time.time(), error_code=code, component="task")
                 finally:
                     os._exit(3)
             time.sleep(0.2)
@@ -1725,8 +1776,8 @@ def run_task(root: Path, tid: str) -> None:
     outcome = None
     credential_error = _ensure_task_credential(root, cfg, t)
     if credential_error:
-        update(root, tid, status="failed", reason=credential_error, error_code="AK-CONFIG",
-               component="credentials", ended=time.time())
+        update_state(root, tid, SM.FAILED, status="failed", reason=credential_error, error_code="AK-CONFIG",
+                     component="credentials", ended=time.time())
         events.emit("credential_denied", step=worker.rounds, component="credentials",
                     error_code="AK-CONFIG", why=credential_error)
         _close_task_credential(root, t, "credential_denied")
@@ -1831,9 +1882,10 @@ def run_task(root: Path, tid: str) -> None:
         fields["stop_requested_at"] = state["stop_at"]
     if snapshot:
         fields["snapshot_tokens"] = int(snapshot.get("tokens") or 0)
-    update(root, tid, **fields)
+    update_state(root, tid, SM.VERIFYING, **fields)
     _strip_worker_credentials(cfg, backend, t.get("model", ""), root)
     final = "done" if status == "submitted" else status
+    rep = None
     try:
         if final != "cancelled":
             _set_sandbox_state(root, tid, "verifying")
@@ -1855,8 +1907,16 @@ def run_task(root: Path, tid: str) -> None:
         else:
             final_fields = dict(status=final, ended=time.time())
     except Exception as e:
+        rep = None
         final_fields = dict(status=final, verdict="invalid", ended=time.time(), reason=(reason + f"; verify error: {e}")[:300])
-    update(root, tid, **final_fields)
+    # Timeout is its own state, not a capability failure: a check the verifier timed out
+    # (rep["timeout"] below) and the model's AK-MODEL-TIMEOUT both map to `timed_out`, while a
+    # worker that ended paused (rate limit, quota) keeps the `paused` state instead.
+    timed_out_check = bool(rep and rep.get("timeout"))
+    state_out = SM.classify(final, final_fields.get("verdict"),
+                            str(final_fields.get("error_code") or code or ""),
+                            timed_out=timed_out_check, stopped=stopped)
+    update_state(root, tid, state_out, **final_fields)
     sandbox_state = ("completed" if final == "done" else "cancelled" if final == "cancelled" else
                      "paused" if final in ("paused", "stopped", "interrupted") else "failed")
     _set_sandbox_state(root, tid, sandbox_state)
@@ -2385,6 +2445,10 @@ def verify_task(root: Path, tid: str) -> dict:
         report["hint"] = "a check command is missing or broken; fix the check command or install the missing tool — this is not a code failure"
     if t.get("stopped"):
         report["stopped"] = t["stopped"]
+    # A check that ran out of time is recorded as `timeout` (its own state), not a plain failure.
+    if any(c.get("timed_out") or str(c.get("why") or "").startswith("timeout ")
+           for c in checks if isinstance(c, dict)):
+        report["timeout"] = True
     if t.get("reason") and t.get("worker_status") != "submitted":
         report["why"] = t["reason"][:160]
     if not baseline_ok and not static_flags:
@@ -2515,6 +2579,11 @@ def learn(root: Path, t: dict, *, accepted: Optional[bool] = None) -> None:
         return
     rep_p = tpath(root, t["id"]) / "report.json"
     rep = json.loads(rep_p.read_text()) if rep_p.exists() else {}
+    if SM.derive_state(t) == SM.TIMED_OUT:
+        # A timeout is infrastructure, not a capability lesson: it is routed to a retry (task
+        # resume), never written as a memory lesson and never counted against the model.
+        update(root, t["id"], learned=True)
+        return
     if rep.get("suspicious"):
         update(root, t["id"], learned=True)
         return  # never learn from a run that looks like cheating
@@ -2883,14 +2952,31 @@ def _task_receipt(root: Path, t: dict) -> Optional[dict]:
     return None
 
 
-def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = False) -> dict:
+def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = False,
+           actor: str = "human") -> dict:
+    """The manager's decision, routed through the task state machine.
+
+    ``actor`` is the authority, not ``force``: a plan/scheduler decision passes ``system``
+    and may accept only a verified ``pass``; accepting a ``needs_review`` record is reserved
+    for ``human`` and no flag widens that. ``force`` survives as the human's explicit
+    confirmation of a flagged record (the CLI's ``--force``), and a flagged record is only
+    accepted when every check in the receipt really passed -- the old bypass is gone, but the
+    safety check stays.
+    """
     with locked(root):
         t = load(root, tid)
         landed = None
+        verified = SM.verified_state(t)
         if accept:
-            verdict = t.get("verdict")
-            receipt = None
-            if force and verdict == "needs_review":
+            if verified == SM.NEEDS_REVIEW:
+                # Structure first: only a human may accept a flagged record. A system caller
+                # (the group scheduler, a plan slice) is refused here even if it asks.
+                SM.check(SM.NEEDS_REVIEW, SM.ACCEPTED, actor)
+                if not force:
+                    raise AKError(f"task {tid} is not verified pass",
+                                  "only a clean pass can be accepted; a needs_review record needs "
+                                  "an explicit human accept (agentkit task accept ID --force)",
+                                  None, code="AK-TASK-STATE")
                 receipt = _task_receipt(root, t)
                 checks = (receipt or {}).get("checks")
                 checks = checks if isinstance(checks, list) and checks else None
@@ -2898,19 +2984,25 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
                     raise AKError(f"task {tid} is not verified pass",
                                   "only a clean pass, or needs_review with every check passing, can be accepted",
                                   None, code="AK-TASK-STATE")
-            elif verdict != "pass":
-                raise AKError(f"task {tid} is not verified pass", "only a clean pass can be accepted", None, code="AK-TASK-STATE")
-            landed = _land_task_changes(root, t)
-            if force and verdict == "needs_review":
                 flags = t.get("suspicious")
                 if flags is None and receipt is not None:
                     flags = receipt.get("suspicious")
                 t["suspicious_override"] = {"forced": True, "flags": flags or []}
+            elif verified == SM.PASSED:
+                SM.check(SM.PASSED, SM.ACCEPTED, actor)
+            else:
+                raise AKError(f"task {tid} is not verified pass", "only a clean pass can be accepted",
+                              None, code="AK-TASK-STATE")
+            SM.transition(t, SM.ACCEPTED, actor, frm=verified, reason=reason or "manager accept")
+            landed = _land_task_changes(root, t)
             t.update(accepted=True, accepted_at=time.time())
             if landed:
                 t["landed_commit"] = landed
         else:
-            t.update(rejected=True, rejected_at=time.time(), rejection_reason=(reason or "rejected by supervisor")[:500])
+            SM.transition(t, SM.REJECTED, actor, frm=SM.derive_state(t),
+                          reason=reason or "rejected by supervisor")
+            t.update(rejected=True, rejected_at=time.time(),
+                     rejection_reason=(reason or "rejected by supervisor")[:500])
         save(root, t)
     # S5: acceptance is the only gate that learns; rejection removes provisional auto entries.
     # Outside the task lock: learn() takes the same lock internally for its own updates.
@@ -3064,6 +3156,7 @@ def supervise_one(root: Path, task: dict, now, *, kill=None, resume_fn=None) -> 
         return {"id": tid, "verdict": verdict, "action": "resume",
                 "supervisor_resumes": S.supervisor_resumes(fresh)}
     fresh.update(fields)
+    _enter(fresh, SM.FAILED, reason="stalled (supervisor resume cap reached)")
     fresh.update(status="failed", ended=now, error_code="AK-STALL", component="supervisor",
                  reason=(f"stalled: no growth for {round(now - last_growth)}s "
                          f"(baseline {round(baseline)}s, supervisor resume cap reached)"),
@@ -3165,7 +3258,7 @@ def cmd_task(ctx: Ctx, a) -> Result:
         out = answer(ctx, a.id, a.text)
         return Result(out, False, ctx.next_cmd("task", "wait", out["id"], "--timeout", "600"))
     if sub == "accept":
-        return Result(decide(root, a.id, True, force=getattr(a, "force", False)))
+        return Result(decide(root, a.id, True, force=getattr(a, "force", False), actor="human"))
     if sub == "reject":
         return Result(decide(root, a.id, False, a.reason or ""))
     if sub == "cancel":
@@ -3338,6 +3431,10 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
                                           int(task_settings(ctx.config)["snapshot_tokens"]))
         except Exception:
             pass
+        retry_from = SM.derive_state(t)
+        # The retry edge for every resumable state goes through the machine; `timed_out` and
+        # `failed` are ordinary retries here (a timeout is retried, never learned as a lesson).
+        SM.transition(t, SM.QUEUED, "human", reason=f"resume from {retry_from}: {prev}"[:300])
         for k in ("verdict", "ended", "error_code", "component", "stopped", "claim", "worker_status", "pid", "started",
                   "stopped_at", "stop_requested_at", "last_step", "snapshot_tokens"):
             t.pop(k, None)
@@ -3381,8 +3478,9 @@ def cancel(root: Path, tid: str) -> dict:
             _close_task_credential(root, t, "cancelled")
             return compact_status(root, t)
         (tpath(root, tid) / "cancel").write_text("1")
-        if t["status"] in {"queued"} | RESUMABLE:
+        if t["status"] == "queued" or t["status"] in RESUMABLE:
             previous = t["status"]
+            _enter(t, SM.CANCELLED, actor="human", reason=f"cancel from {previous}")
             t.update(status="cancelled", reason="cancelled before start" if previous == "queued" else f"cancelled from {previous}",
                      ended=time.time(), error_code="AK-TASK-CANCELLED", component="task", last_step=0)
             save(root, t)
@@ -3405,8 +3503,9 @@ def cancel(root: Path, tid: str) -> dict:
     t = load(root, tid)
     alive = bool(pid and pid_alive(pid))
     if t["status"] == "starting" and not alive:
-        update(root, tid, status="cancelled", reason="cancelled before worker startup", ended=time.time(),
-               error_code="AK-TASK-CANCELLED", component="task")
+        update_state(root, tid, SM.CANCELLED, actor="human", status="cancelled",
+                     reason="cancelled before worker startup", ended=time.time(),
+                     error_code="AK-TASK-CANCELLED", component="task")
         t = load(root, tid)
     if pid and pid_alive(pid) and t["status"] not in TERMINAL | {"verifying"}:
         try:
@@ -3416,8 +3515,8 @@ def cancel(root: Path, tid: str) -> dict:
                 os.kill(int(pid), signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             pass
-        update(root, tid, status="cancelled", reason="cancelled (killed)", ended=time.time(), error_code="AK-TASK-CANCELLED",
-               component="task")
+        update_state(root, tid, SM.CANCELLED, actor="human", status="cancelled", reason="cancelled (killed)",
+                     ended=time.time(), error_code="AK-TASK-CANCELLED", component="task")
     t = load(root, tid)
     if t["status"] == "verifying":
         # cancelled runner skips verification; wait briefly for it to settle

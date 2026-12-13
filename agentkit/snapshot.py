@@ -121,6 +121,15 @@ def facts(task: dict, worktree: Optional[Path] = None, report: Optional[dict] = 
     verdict = _clip(t.get("verdict") or (report or {}).get("verdict") or "", 40)
     if verdict:
         out["last_verdict"] = verdict
+    # A timeout is its own outcome: the retry snapshot names it so the next attempt resumes
+    # instead of treating the previous run as a capability failure.
+    try:
+        from . import statemachine as SM
+
+        if SM.derive_state({**t, "verdict": t.get("verdict") or (report or {}).get("verdict")}) == SM.TIMED_OUT:
+            out["timed_out"] = True
+    except Exception:  # noqa: BLE001 -- a snapshot must never break a retry
+        pass
     failing = _failing_checks(report)
     if failing:
         out["failing_checks"] = failing
@@ -146,6 +155,9 @@ def _sections(f: dict) -> list:
         if f.get("stopped_because"):
             head += f" -- stopped because: {_clip(f['stopped_because'], 140)}"
         lines.append("- " + head)
+    if f.get("timed_out"):
+        lines.append("- previous attempt timed out: retry (agentkit task resume ID); this is "
+                     "infrastructure, not a capability failure")
     if f.get("last_verdict"):
         v = f"- last verifier verdict: {f['last_verdict']}"
         if f.get("failing_checks"):

@@ -98,7 +98,7 @@ class _FakeTasks:
             raise AKError(f"unknown task '{tid}'", "", None, code="AK-TASK-UNKNOWN")
         return dict(self.records[tid])
 
-    def decide(self, root, tid, accept, reason="", force=False):
+    def decide(self, root, tid, accept, reason="", force=False, actor="human"):
         self.decided.append((tid, accept, force))
         return {"id": tid, "accepted": accept}
 
@@ -340,6 +340,8 @@ def test_s4_claude_argv_carries_setting_sources_and_explicit_settings(tmp_path):
     assert out.status == "submitted"
     args = json.loads(capture.read_text(encoding="utf-8"))
     assert args[args.index("--setting-sources") + 1] == "user"
+    # No MCP grant still means strict: ambient user MCP servers must never load.
+    assert "--strict-mcp-config" in args
     settings = json.loads(args[args.index("--settings") + 1])
     assert "permissions" in settings and "enableAllProjectMcpServers" in settings
 

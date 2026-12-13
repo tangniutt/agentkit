@@ -1753,7 +1753,11 @@ class ClaudeCodeBackend:
             # the argv; env entries remain ${NAME} references resolved by the CLI itself.
             mcp_config = claude_mcp_config(self.task_dir, self.mcp_servers)
             args += ["--strict-mcp-config", "--mcp-config", str(mcp_config)]
-        elif "mcp" in self.allowed_tools.lower():
+        else:
+            # No MCP grant: still strict, or the user's own MCP servers (e.g. a hosting
+            # platform's injected server in ~/.claude.json) load and the policy check
+            # below kills the task for a server nobody granted (found migrating a task
+            # to InstaBox, 2026-12-14).
             args += ["--strict-mcp-config"]
         if self.session_id and self.task.get("resumes"):
             args += ["--resume", self.session_id]

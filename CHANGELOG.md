@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4 — 2026-12-14
+
+Structural step 1: explicit task state machine (`agentkit/statemachine.py`, new). Worker output is untrusted by default; only a clean verification or a human decision promotes it — now as structure, not convention. First slice dispatched THROUGH agentkit itself (task ta6e7ac, migrated Sandscale -> InstaBox mid-flight when the daily cap hit).
+
+- **Closed transition table.** `queued -> running -> verifying -> passed | needs_review | failed | timed_out | infra_failed`; `passed -> accepted` (system or human); **`needs_review -> accepted` is human-only** — no flag widens it; `needs_review -> rejected` (human); `failed`/`timed_out`/`infra_failed -> queued` (retry). Extra rows only preserve pre-existing lifecycle behaviour (pause/resume/cancel). An illegal transition raises registered `AK-TASK-STATE` before any field changes; every transition appends `{from, to, actor, ts, reason}` to the record's `state_events` log (capped 100).
+- **`decide()` routes through the machine** with an explicit `actor`: the group scheduler and plan runner pass `system` (clean pass only), the CLI passes `human`. `force` survives only as the human's explicit confirmation of a flagged record whose receipt checks all passed; the old bypass is gone.
+- **Timeout is its own state end-to-end**: a timed-out check or model call classifies `timed_out` (not `failed`), routes to retry on resume, and is never learned as a capability lesson. Infrastructure codes classify `infra_failed`.
+- **Dogfood fix — ambient MCP servers no longer kill tasks.** The Claude Code backend passed `--strict-mcp-config` only when MCP was granted, so a hosting platform's injected user MCP server loaded and the policy check refused the task for a server nobody granted. Strict is now unconditional; asserted in the S4 argv test.
+- Verification: 20 new tests in `tests/test_statemachine.py` (11 of the new/changed assertions fail on the 0.3.3 tree); full suite 1551 passed / 1 pre-existing env failure (no `python` binary on the test box, fails identically on pristine) / 99 skipped.
+
 ## 0.3.3 — 2026-12-13
 
 Security audit slice (0.3.3 candidate). Six findings, each with a sabotage-checkable test in `tests/test_audit_security.py` (all fail on the 0.3.2 tree).

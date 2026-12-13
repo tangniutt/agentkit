@@ -495,7 +495,7 @@ class _FakeTasks:
             raise AKError(f"unknown task '{tid}'", "", None, code="AK-TASK-UNKNOWN")
         return dict(self.records[tid])
 
-    def decide(self, root, tid, accept, reason="", force=False):
+    def decide(self, root, tid, accept, reason="", force=False, actor="human"):
         self.decided.append((tid, accept, force))
         self.records[tid].update(accepted=accept, verdict=self.records[tid].get("verdict"))
         return {"id": tid, "accepted": accept}
@@ -959,8 +959,8 @@ def test_in_same_round_an_accept_opens_the_gate_for_a_later_sibling(tmp_path, gr
 
     real_decide = fake_tasks.decide
 
-    def decide(root, t, accept, reason="", force=False):
-        out = real_decide(root, t, accept, reason, force)
+    def decide(root, t, accept, reason="", force=False, actor="human"):
+        out = real_decide(root, t, accept, reason, force, actor)
         # the task record now reads done + accepted; the group's cached status must follow
         fake_tasks.records[t]["status"] = "done"
         return out
