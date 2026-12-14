@@ -93,10 +93,14 @@ def _xerj_run(cfg: dict, args: list[str], *, ok_codes=(0,)) -> dict:
     exe = xerj_executable(cfg)
     if not exe:
         raise CodeIntelError("xerj executable not found")
-    cmd = [exe, *args]
+    from .executor import EXECUTOR, SpawnPolicy
+
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           env=_xerj_env(cfg), timeout=float(cfg.get("timeout", 120)))
+        # A configured external code-intelligence binary: it reads code and gets the API key
+        # by value, so it runs with an explicit env (never the manager's) through the gate.
+        r = EXECUTOR.capture(SpawnPolicy(
+            kind="script", argv=(exe, *args), env_mode="explicit",
+            env=tuple(_xerj_env(cfg).items()), timeout=float(cfg.get("timeout", 120))))
     except (OSError, subprocess.SubprocessError) as e:
         raise CodeIntelError(str(e)) from e
     if r.returncode not in ok_codes:

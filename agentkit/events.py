@@ -138,6 +138,9 @@ ERRORS: dict = {
                     "agentkit evidence export --group GID (or --task TID)"),
     "AK-EVIDENCE-STALE": ("an evidence corpus cites files that changed in this tree; the import was refused",
                            "re-export from the current tree, or re-run the explore that produced it"),
+    # Structural step 2: the single execution gate refused an unsafe or incomplete policy.
+    "AK-EXEC-POLICY": ("an execution policy is incomplete or unsafe (no isolation decision, credential in argv, ...)",
+                       "fix the spawn site; every policy-bearing spawn is declared in agentkit/executor.py"),
 }
 
 _RULES = [

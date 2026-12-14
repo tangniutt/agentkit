@@ -181,9 +181,12 @@ def verify_fixture(script: str, fixture: dict, workdir) -> dict:
     path.write_text(script, encoding="utf-8")
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONIOENCODING": "utf-8", "HOME": str(tmp),
            "TMPDIR": str(tmp)}
+    from .executor import EXECUTOR, SpawnPolicy
+
     try:
-        p = subprocess.run([sys.executable, str(path), payload], capture_output=True, text=True, timeout=RUN_TIMEOUT,
-                           cwd=str(tmp), env=env, encoding="utf-8", errors="replace")
+        p = EXECUTOR.capture(SpawnPolicy(
+            kind="script", argv=(str(sys.executable), str(path), payload), cwd=tmp, env_mode="explicit",
+            env=tuple(env.items()), timeout=RUN_TIMEOUT))
         code, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         code, out, err = -1, "", f"timed out after {RUN_TIMEOUT}s"
@@ -454,10 +457,12 @@ def _execute(root, name: str, meta: dict, source: Path, payload, cwd=None) -> di
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONIOENCODING": "utf-8",
            "HOME": os.environ.get("HOME", ""), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
     started = time.time()
+    from .executor import EXECUTOR, SpawnPolicy
+
     try:
-        p = subprocess.run([sys.executable, str(source), json.dumps(payload)], capture_output=True, text=True,
-                           timeout=RUN_TIMEOUT, cwd=str(Path(cwd or root).resolve()), env=env, encoding="utf-8",
-                           errors="replace")
+        p = EXECUTOR.capture(SpawnPolicy(
+            kind="script", argv=(str(sys.executable), str(source), json.dumps(payload)),
+            cwd=Path(cwd or root).resolve(), env_mode="explicit", env=tuple(env.items()), timeout=RUN_TIMEOUT))
         code, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         code, out, err = -1, "", f"timed out after {RUN_TIMEOUT}s"

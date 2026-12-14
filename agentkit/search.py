@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 from .core import AKError, Ctx, Result, dumps, fill_lines, room_for
@@ -48,7 +47,12 @@ def _rg(ctx: Ctx, rx: str, base: Path, fixed: bool, icase: bool, glob: str | Non
     if glob:
         cmd += ["-g", glob]
     cmd += ["-e", rx, "--", str(base)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(ctx.root))
+    from .executor import EXECUTOR, SpawnPolicy
+
+    # The engine binary is trusted (no shell, nothing worker-authored runs); the gate still
+    # owns its env, stdio and process group.
+    proc = EXECUTOR.spawn(SpawnPolicy(kind="trusted", argv=tuple(cmd), cwd=ctx.root, env_mode="inherit",
+                                      stdin="devnull", stdout="pipe", stderr="pipe"))
     hits = []
     more = False
     assert proc.stdout is not None

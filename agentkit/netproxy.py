@@ -508,14 +508,20 @@ def run_relay(args: argparse.Namespace) -> int:
 
 
 def start_relay(socket_path: Path, port_file: Path, log_path: Path) -> tuple[subprocess.Popen, str]:
+    """Spawn the in-jail relay through the Executor gate: minimal env, own process group."""
+    from .executor import EXECUTOR, SpawnPolicy
+
     port_file.unlink(missing_ok=True)
     relay_env = {"PATH": os.environ.get("PATH", "")}
     if os.environ.get("AGENTKIT_NETPROXY_DEBUG"):
         relay_env["AGENTKIT_NETPROXY_DEBUG"] = "1"
     with open(log_path, "ab") as log:
-        proc = subprocess.Popen([sys.executable, "-I", "-B", "-u", "-m", "agentkit.netproxy", "relay", "--socket", str(socket_path),
-                                 "--port-file", str(port_file)], stdout=log, stderr=log, env=relay_env,
-                                start_new_session=True)
+        proc = EXECUTOR.spawn(SpawnPolicy(
+            kind="supervisor",
+            argv=(sys.executable, "-I", "-B", "-u", "-m", "agentkit.netproxy", "relay",
+                  "--socket", str(socket_path), "--port-file", str(port_file)),
+            env_mode="explicit", env=tuple(relay_env.items()), stdout="file", stderr="file",
+            stdout_handle=log, stderr_handle=log, stdin="devnull"))
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and proc.poll() is None:
         try:

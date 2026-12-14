@@ -47,6 +47,7 @@ from . import statemachine as SM
 from . import verify as V
 from .config import config_error, load_config, mcp_servers, model_configured, saved_credentials_allowed
 from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, require_config, room_for
+from .executor import EXECUTOR, SpawnPolicy
 from .events import ERRORS, EventLog
 from .protocol import SandboxStatus
 from .redact import redact, register_secret
@@ -485,8 +486,10 @@ def schedule(root: Path) -> None:
                         proxy_env = {"PATH": env.get("PATH", "")}
                         if env.get("AGENTKIT_NETPROXY_DEBUG"):
                             proxy_env["AGENTKIT_NETPROXY_DEBUG"] = "1"
-                        proxy_proc = subprocess.Popen(proxy_args, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
-                                                      env=proxy_env, start_new_session=True, close_fds=True)
+                        proxy_proc = EXECUTOR.spawn(SpawnPolicy(
+                            kind="supervisor", argv=tuple(proxy_args), env_mode="explicit",
+                            env=tuple(proxy_env.items()), stdin="devnull", stdout="file", stderr="file",
+                            stdout_handle=logf, stderr_handle=logf))
                         deadline = time.monotonic() + 5
                         while not ready_file.exists() and proxy_proc.poll() is None and time.monotonic() < deadline:
                             time.sleep(0.02)
@@ -540,11 +543,11 @@ def schedule(root: Path) -> None:
                     env["AGENTKIT_CREDENTIAL_FD"] = str(credential_fd)
                     env["AGENTKIT_CREDENTIAL_ENV"] = descriptor["ref"]
             try:
-                proc = subprocess.Popen(
-                    command, cwd=str(root), stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
-                    start_new_session=True, env=env, close_fds=True,
-                    pass_fds=(credential_fd,) if credential_fd is not None else (),
-                )
+                proc = EXECUTOR.spawn(SpawnPolicy(
+                    kind="supervisor", argv=tuple(command), cwd=root, env_mode="explicit",
+                    env=tuple(env.items()), stdin="devnull", stdout="file", stderr="file",
+                    stdout_handle=logf, stderr_handle=logf,
+                    pass_fds=(credential_fd,) if credential_fd is not None else ()))
                 if pid_file is not None:
                     pid_file.write_text(str(proc.pid) + "\n", encoding="ascii")
             except Exception:

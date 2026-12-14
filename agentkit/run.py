@@ -8,21 +8,16 @@
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import signal
-import stat
-import subprocess
-import tempfile
-import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from . import permissions
 from .compress import SEVERITY, is_severe
 from .core import AKError, Ctx, Result, dumps, envelope, room_for
-from .redact import redact, redact_stream
+from .executor import (ACTIVE, EXECUTOR, RunInterrupted, SpawnPolicy, _redact_file,  # noqa: F401
+                       kill_active)
+from .redact import redact
 
 DEFAULT_TIMEOUT = 120
 RUN_FILTER_MAX_BYTES = 2 << 20
@@ -44,182 +39,44 @@ _SEVERE_HINT_GROUPS = tuple(
     (first, tuple(h for h in _SEVERE_HINTS if h[0] == first))
     for first in dict.fromkeys(h[0] for h in _SEVERE_HINTS)
 )
-ACTIVE: set = set()  # running Popen objects; the task watchdog kills their groups on budget/cancel
-_ACTIVE_JOBS: dict = {}
-
-
-class RunInterrupted(KeyboardInterrupt):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
-def _windows_job(proc: subprocess.Popen):
-    import ctypes
-
-    kernel = ctypes.windll.kernel32
-    job = kernel.CreateJobObjectW(None, None)
-    if not job:
-        raise OSError("CreateJobObjectW failed")
-    class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
-                    ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
-                    ("SchedulingClass", ctypes.c_uint32)]
-    class IO_COUNTERS(ctypes.Structure):
-        _fields_ = [("ReadOperationCount", ctypes.c_uint64), ("WriteOperationCount", ctypes.c_uint64),
-                    ("OtherOperationCount", ctypes.c_uint64), ("ReadTransferCount", ctypes.c_uint64),
-                    ("WriteTransferCount", ctypes.c_uint64), ("OtherTransferCount", ctypes.c_uint64)]
-    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION), ("IoInfo", IO_COUNTERS)]
-    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-        kernel.CloseHandle(job)
-        raise OSError("SetInformationJobObject failed")
-    if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
-        kernel.CloseHandle(job)
-        raise OSError("AssignProcessToJobObject failed")
-    return job
-
-
-def _close_windows_job(proc: subprocess.Popen):
-    import ctypes
-
-    job = _ACTIVE_JOBS.pop(proc, None)
-    if job:
-        ctypes.windll.kernel32.CloseHandle(job)
-
-
-def kill_active(reason=None):
-    for proc in list(ACTIVE):
-        if reason and not getattr(proc, "_agentkit_interrupt", None):
-            proc._agentkit_interrupt = reason
-        try:
-            _kill_group(proc)
-        except Exception:
-            pass
-
-
-def _kill_group(proc: subprocess.Popen):
-    if os.name != "posix":
-        job = _ACTIVE_JOBS.get(proc)
-        if job:
-            import ctypes
-
-            ctypes.windll.kernel32.TerminateJobObject(job, 1)
-        else:
-            proc.kill()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout=2)
-            # leader gone; still SIGKILL the group to catch stragglers
-        except subprocess.TimeoutExpired:
-            continue
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
 def execute(command: str, cwd: Path, timeout: float, log_dir: Path, env: Optional[dict] = None,
-            on_start=None) -> dict:
-    """Run a shell command; stdout/stderr go to files (no pipe deadlocks). Returns raw facts."""
-    log_dir.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{int(time.time() * 1000) % 100000}"
-    out_p = log_dir / f"run-{stamp}.stdout.log"
-    err_p = log_dir / f"run-{stamp}.stderr.log"
-    t0 = time.monotonic()
-    timed_out = False
-    with open(out_p, "wb") as fo, open(err_p, "wb") as fe:
-        windows_path = bool(re.search(r"[A-Za-z]:[\\/]", command))
-        bash = shutil.which("bash") if os.name == "nt" and not windows_path else None
-        if bash:
-            proc = subprocess.Popen([bash, "-c", command], cwd=str(cwd), stdout=fo, stderr=fe,
-                                    stdin=subprocess.DEVNULL, env=env)
-        else:
-            proc = subprocess.Popen(
-                command, shell=True, cwd=str(cwd), stdout=fo, stderr=fe, stdin=subprocess.DEVNULL,
-                start_new_session=os.name == "posix", env=env,
-            )
-        ACTIVE.add(proc)
-        if os.name == "nt":
-            try:
-                _ACTIVE_JOBS[proc] = _windows_job(proc)
-            except OSError:
-                pass
-        if on_start is not None:
-            on_start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
-            proc.wait()
-        except KeyboardInterrupt as e:
-            proc._agentkit_interrupt = getattr(e, "reason", "SIGINT")
-            _kill_group(proc)
-            proc.wait()
-        else:
-            # leader exited: reap any background children left in its group/job
-            if os.name == "posix":
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            else:
-                _kill_group(proc)
-        finally:
-            ACTIVE.discard(proc)
-            if os.name == "nt":
-                _close_windows_job(proc)
-    dur = time.monotonic() - t0
-    if os.name == "nt" and bash:
-        for p in (out_p, err_p):
-            data = p.read_bytes()
-            if b"\r\n" in data:
-                p.write_bytes(data.replace(b"\r\n", b"\n"))
-    for p in (out_p, err_p):
-        _redact_file(p)
-    reason = getattr(proc, "_agentkit_interrupt", None)
-    if reason:
-        raise RunInterrupted(reason)
-    return {"exit_code": proc.returncode, "timed_out": timed_out, "duration_s": round(dur, 2),
-            "stdout_log": out_p, "stderr_log": err_p}
+            on_start=None, *, isolation_decision: str, sandbox_prefix: Optional[Sequence[str]] = None,
+            network: Optional[bool] = None) -> dict:
+    """Run a shell command through the single Executor gate; returns raw facts.
 
-
-def _redact_file(p: Path):
-    try:
-        src = p.open("rb")
-    except OSError:
-        return
-    try:
-        fd, name = tempfile.mkstemp(prefix=f".{p.name}.", dir=p.parent)
-    except OSError:
-        src.close()
-        raise
-    tmp = Path(name)
-    try:
-        with src, os.fdopen(fd, "wb") as dst:
-            changed = redact_stream(src, dst)
-        if changed:
-            os.chmod(tmp, stat.S_IMODE(p.stat().st_mode))
-            os.replace(tmp, p)
-    finally:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
+    ``isolation_decision`` is mandatory: what actually protects the host while this command
+    runs -- ``bwrap`` (with ``sandbox_prefix``), ``policy`` (``env`` is a temp-HOME policy
+    environment) or ``off`` (the caller's own shell, nothing to isolate from). It reaches the
+    Executor unchanged, so a call site cannot forget to make the decision.
+    """
+    if network is None:
+        # The jail is the only thing that enforces connectivity, so read it from the prefix
+        # instead of asserting a default that could contradict it (lazy verify without a
+        # netproxy degrades an allowlist to isolated).
+        network = "--share-net" in tuple(sandbox_prefix or ())
+    if isolation_decision == "bwrap" and not sandbox_prefix:
+        raise AKError("bwrap isolation without a sandbox prefix", "build it with agentkit.sandbox.wrap",
+                      "pass the prefix, or declare the real isolation", code="AK-EXEC-POLICY")
+    if isolation_decision == "policy":
+        env_mode = "policy-temp-home"
+        if env is None:
+            raise AKError("check has no policy environment", "a policy-isolated check needs its temp-HOME env",
+                          "build it with agentkit.executor.policy_temp_home", code="AK-EXEC-POLICY")
+    elif env is None:
+        env_mode = "inherit"
+    else:
+        env_mode = "explicit"
+    policy = SpawnPolicy(
+        kind="check", shell_command=command, cwd=cwd, timeout=timeout, env_mode=env_mode,
+        env=tuple((str(k), str(v)) for k, v in (env or {}).items()),
+        sandbox_prefix=tuple(sandbox_prefix or ()),
+        sandbox_mode="bwrap" if sandbox_prefix else None,
+        isolation_decision="bwrap" if sandbox_prefix else isolation_decision,
+        network=network, log_dir=log_dir, on_start=on_start,
+    )
+    return EXECUTOR.execute(policy)
 
 
 def _text_lines(text: str) -> int:
@@ -317,7 +174,7 @@ def cmd_run(ctx: Ctx, a) -> Result:
         )
     timeout = a.timeout or float(ctx.config.get("run", {}).get("timeout", DEFAULT_TIMEOUT))
     cwd = ctx.resolve(a.cwd) if a.cwd else ctx.cwd
-    r = execute(a.command, cwd, timeout, ctx.state("logs"), on_start=ctx.on_run_start)
+    r = execute(a.command, cwd, timeout, ctx.state("logs"), on_start=ctx.on_run_start, isolation_decision="off")
     so, se = ctx.rel(r["stdout_log"]), ctx.rel(r["stderr_log"])
     data = {
         "exit_code": r["exit_code"],

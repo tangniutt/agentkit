@@ -25,6 +25,7 @@ from . import checkpoint, permissions
 from .core import AKError, Ctx, Result, atomic_write, dumps, sha256_bytes
 from .fsutil import list_files
 from .protocol import EvidenceReceipt, canonical_json, sha256
+from .executor import policy_temp_home
 from .run import execute
 
 REPORT_TOKENS = 300
@@ -357,20 +358,67 @@ def _interpreter_file_missing(cmd: str, err: str) -> bool:
     return head in _INTERPRETERS and bool(_INTERPRETER_FILE_MISSING.search(err[-600:]))
 
 
+def policy_check_env(mode: str, base: Optional[dict] = None) -> tuple:
+    """S2: the environment check commands get, with a throwaway HOME under policy mode.
+
+    Returns ``(env, temp_home)``. For any mode other than ``policy`` the caller's env is
+    returned unchanged and no temp dir is created. Policy mode has no process jail, so a check
+    still runs on the host; pointing HOME/XDG at a fresh directory keeps it away from the
+    user's real home. The rest of the host filesystem stays readable -- ``agentkit doctor``
+    names that exposure honestly."""
+    if mode != "policy":
+        return base, None
+    return policy_temp_home(base)
+
+
+def _unexpanded_home_path(cmd: str) -> Optional[str]:
+    """A check whose own executable path still says ``~/...`` while HOME is a temp dir.
+
+    2026-12-14: a worker's verdict was invalid because its check command was
+    ``~/.venv/bin/python -m pytest``; under the policy temp HOME the shell never expands a
+    path that does not start a word, and the plain "command not found" blamed the code. This
+    returns the offending word so the check can be reported invalid with a why that names it."""
+    toks = _shell_tokens(cmd)
+    i = 0
+    while i < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]):
+        i += 1
+    if i >= len(toks):
+        return None
+    head = toks[i]
+    return head if head.startswith("~/") else None
+
+
 def run_checks(cmds: list, where: Path, timeout: float, log_dir: Path, env=None, on_start=None,
-               prefix: Optional[list] = None) -> list:
+               prefix: Optional[list] = None, decision: Optional[str] = None,
+               network: Optional[bool] = None) -> list:
     """Run each check in `where`; classify pass / fail / invalid (shared by verify and task verification).
 
     ``prefix`` (S2) is an argv prefix such as a bubblewrap jail: every check is then executed as
     ``<prefix> /bin/sh -c "<cmd>"`` so a lazy re-verification runs in the same sandbox the worker
-    had, instead of naked in the manager process."""
+    had, instead of naked in the manager process. ``decision`` names that isolation explicitly
+    (``bwrap`` | ``policy`` | ``off``) and is what the Executor gate validates. When it is
+    omitted it is derived in this one place -- ``bwrap`` with a prefix, ``policy`` for a
+    temp-HOME env, ``off`` otherwise -- so no individual call site invents its own answer."""
+    from .executor import is_policy_environment
+
+    if decision is None:
+        decision = "bwrap" if prefix else ("policy" if is_policy_environment(env) else "off")
     checks = []
     for c in cmds:
+        home_path = _unexpanded_home_path(c) if decision == "policy" else None
+        if home_path:
+            checks.append({"cmd": c, "result": "invalid",
+                           "why": f"unexpanded {home_path!r}: HOME is a throwaway policy directory, so '~' does not "
+                                  "point at the interpreter; use an absolute path"})
+            continue
         if _missing_command(c, where):
             checks.append({"cmd": c, "result": "invalid", "why": "command not found"})
             continue
-        command = shlex.join([*prefix, "/bin/sh", "-c", c]) if prefix else c
-        r = execute(command, where, timeout, log_dir, env=env, on_start=on_start)
+        # With a prefix the gate runs ``<prefix> /bin/sh -c "<cmd>"``; without one the
+        # command is the caller's own shell line, exactly as before.
+        r = execute(c, where, timeout, log_dir, env=env, on_start=on_start,
+                    isolation_decision=decision, sandbox_prefix=prefix, network=network)
+
         err = r["stderr_log"].read_text(errors="replace")
         out = r["stdout_log"].read_text(errors="replace")
         if r["timed_out"]:

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.5 — 2026-12-14
+
+Structural step 2: single Executor gate (`agentkit/executor.py`, new). Execution is now a policy decision, not a per-call-site habit: every spawn that runs code influenced by a worker, a project, a configured server or a model goes through one gate with an immutable `SpawnPolicy`; illegal combinations raise registered `AK-EXEC-POLICY` before any process exists. Dispatched through agentkit itself on InstaBox (task t321fa0, 494 rounds, verdict needs_review only because the new check test file is worker-authored).
+
+- **One gate.** Policy declares kind (worker|check|script|mcp|lsp|supervisor|trusted), cwd, env mode (inherit-scrubbed | explicit | policy temp-HOME), credential env NAMES to inject (values never in argv, registered with the redactor), sandbox prefix, network, timeout, stdio, kill-group. The gate alone spawns and enforces timeout/kill/redaction.
+- **Backends never spawn.** All five backends, check commands, worker scripts, MCP/LSP servers, the task supervisor, netproxy relay, ripgrep search and the XERJ code-intel binary route through the gate. Claude Code / Qoder isolation flags (`--setting-sources user`, explicit `--settings`, `--strict-mcp-config` always) are policy outputs of the gate, so a new backend cannot forget them.
+- **Inventory test is the teeth.** `tests/test_executor.py` AST-scans `agentkit/*.py` and fails on any `subprocess` spawn outside the gate and an explicit trusted-probe allowlist (git/pip/bwrap probes, one-line justification each, spawn counts pinned so a new call inside a trusted helper still fails; stale allowlist lines fail too). Manager sabotage: suite fails on pristine 0.3.4, a dummy `Popen` outside the gate fails the inventory, removing `--strict-mcp-config` from policy output fails 3 tests.
+- **Dogfood fold-in.** A check command whose executable is an unexpanded `~/...` path under policy temp-HOME is classified `invalid` with a why naming the path (2026-12-14: ta6e7ac's verdict was exactly this), instead of a bare command-not-found.
+- Verification: 19 new tests; targeted backend/sandbox/verify/run/script/mcp/lsp suites green modulo pre-existing local env failures (identical on pristine); full suite on InstaBox 1570 passed / 1 pre-existing env failure / 99 skipped (0.3.4 baseline 1551/1/99 — the delta is exactly the 19 new tests); manual budgets unchanged.
+
 ## 0.3.4 — 2026-12-14
 
 Structural step 1: explicit task state machine (`agentkit/statemachine.py`, new). Worker output is untrusted by default; only a clean verification or a human decision promotes it — now as structure, not convention. First slice dispatched THROUGH agentkit itself (task ta6e7ac, migrated Sandscale -> InstaBox mid-flight when the daily cap hit).

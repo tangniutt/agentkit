@@ -20,6 +20,7 @@ from typing import Callable, Optional
 from unittest.mock import patch
 
 from .config import saved_credentials_allowed
+from .executor import EXECUTOR, SpawnPolicy, cli_isolation
 from .pack import goal_text as goal_for
 from .protocol import BackendCapabilities
 from .redact import redact_text
@@ -461,10 +462,29 @@ def opencode_v2_settings(allow_bash: bool = False) -> dict:
             "formatter": False, "default_agent": "build", "permissions": permissions, "policies": policies}
 
 
-def _inject_credential(env: dict, key_env: str, value: str) -> dict:
-    if key_env and value:
-        env[key_env] = value
+def _cursor_env(config_dir: Path, credential_value: str) -> dict:
+    """Cursor CLI env: state isolated to its own config dir, and no CURSOR_* passthrough."""
+    env = dict(os.environ)
+    for key in tuple(env):
+        if key.startswith("CURSOR_") and key != "CURSOR_API_KEY":
+            env.pop(key)
+    env.update({"HOME": str(config_dir), "USERPROFILE": str(config_dir),
+                "XDG_CONFIG_HOME": str(config_dir), "CURSOR_PROGRAM_STATUS": "0"})
+    if credential_value:
+        env["CURSOR_API_KEY"] = credential_value
     return env
+
+
+def _credentials(backend) -> tuple:
+    """The only way a backend contributes a credential: a (NAME, value) pair the Executor gate
+    injects into the child environment. Values are registered with the redactor there and are
+    rejected by the gate if they ever appear in argv."""
+    if getattr(backend, "credential_value", "") and getattr(backend, "credential_env", ""):
+        return ((backend.credential_env, backend.credential_value),)
+    name = str((getattr(backend, "cfg", {}) or {}).get("key_env") or "")
+    if name and os.environ.get(name):
+        return ((name, os.environ[name]),)
+    return ()
 
 
 def _stream_events(proc, transcript, consume, check_stop, *, completed=None, deadline=None,
@@ -912,16 +932,12 @@ class CodexBackend:
         if stopped:
             return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
                            code="AK-TASK-CANCELLED" if stopped == "cancelled" else "AK-BUDGET")
-        env = _inject_credential(dict(os.environ), self.credential_env, self.credential_value)
         with open(err_log, "wb") as err, open(event_log, "a", encoding="utf-8") as transcript:
-            proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=err, env=env, start_new_session=os.name == "posix")
+            proc = EXECUTOR.spawn(SpawnPolicy(
+                kind="worker", argv=tuple(args), cwd=self.worktree, env_mode="inherit",
+                credentials=_credentials(self), stdin="pipe", stdout="pipe", stderr="file",
+                stderr_handle=err, stdin_text=self._prompt(brief, resume).encode("utf-8")))
             try:
-                try:
-                    proc.stdin.write(self._prompt(brief, resume).encode("utf-8"))
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    pass
                 outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
                                                           completed=lambda: self.completed)
                 if outcome:
@@ -1157,7 +1173,7 @@ class OpenCodeBackend:
         tmp_dir = self.task_dir / "opencode-tmp"
         config_dir.mkdir(parents=True, exist_ok=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        env = _inject_credential(dict(os.environ), self.credential_env, self.credential_value)
+        env = dict(os.environ)
         env.pop("OPENCODE_CONFIG", None)
         env.update({"XDG_CONFIG_HOME": str(config_dir), "OPENCODE_CONFIG_DIR": str(config_dir),
                     "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_PURE": "1",
@@ -1198,14 +1214,11 @@ class OpenCodeBackend:
         event_log = self.task_dir / "opencode-events.jsonl"
         err_log = self.task_dir / "opencode-stderr.log"
         with open(err_log, "wb") as err, open(event_log, "a", encoding="utf-8") as transcript:
-            proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=err, env=env, start_new_session=os.name == "posix")
+            proc = EXECUTOR.spawn(SpawnPolicy(
+                kind="worker", argv=tuple(args), cwd=self.worktree, env_mode="explicit",
+                env=tuple(env.items()), credentials=_credentials(self), stdin="pipe", stdout="pipe",
+                stderr="file", stderr_handle=err, stdin_text=self._prompt(brief, resume).encode("utf-8")))
             try:
-                try:
-                    proc.stdin.write(self._prompt(brief, resume).encode("utf-8"))
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    pass
                 for raw in proc.stdout:
                     stop = self.check_stop()
                     if stop:
@@ -1482,10 +1495,11 @@ class QoderBackend:
             denied = "Bash,WebFetch,WebSearch,Agent"
         args = [*command, "--print", "--output-format", "stream-json", "--input-format", "text",
                 "--cwd", str(self.worktree), "--config-dir", str(config_dir),
-                "--permission-mode", "dont_ask", "--setting-sources", "user", "--settings", settings,
-                "--strict-mcp-config", "--mcp-config", str(mcp_config), "--tools", tools,
+                "--permission-mode", "dont_ask", "--tools", tools,
                 "--allowed-tools", tools, "--disallowed-tools", denied,
                 "--max-model-request-retries", str(retries)]
+        # S4/S7: the isolation flags are the gate's output, not this backend's habit.
+        isolation = cli_isolation(settings_json=settings, mcp_config=mcp_config)
         if model:
             args += ["--model", model]
         if self.session_id:
@@ -1494,12 +1508,8 @@ class QoderBackend:
         for key in ("QODER_MODEL", "QODER_SESSION_ID", "QODER_PERMISSION_MODE", "QODER_APPEND_SYSTEM_PROMPT"):
             env.pop(key, None)
         env.update({"QODER_CONFIG_DIR": str(config_dir), "QODER_PROGRAM_STATUS": "0"})
-        if self.credential_value:
-            env["QODER_PERSONAL_ACCESS_TOKEN"] = self.credential_value
-        else:
-            key_env = str(self.cfg.get("key_env") or "")
-            if key_env and os.environ.get(key_env):
-                env["QODER_PERSONAL_ACCESS_TOKEN"] = os.environ[key_env]
+        credential = (self.credential_value or os.environ.get(str(self.cfg.get("key_env") or ""), "")
+                      or os.environ.get("QODER_PERSONAL_ACCESS_TOKEN", ""))
         stopped = self.check_stop()
         if stopped:
             return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
@@ -1507,14 +1517,13 @@ class QoderBackend:
         event_log = self.task_dir / "qoder-events.jsonl"
         err_log = self.task_dir / "qoder-stderr.log"
         with open(err_log, "wb") as err, open(event_log, "a", encoding="utf-8") as transcript:
-            proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=err, env=env, start_new_session=os.name == "posix")
+            proc = EXECUTOR.spawn(SpawnPolicy(
+                kind="worker", argv=tuple(args), cwd=self.worktree, env_mode="explicit",
+                env=tuple(env.items()), cli_isolation=isolation,
+                credentials=((("QODER_PERSONAL_ACCESS_TOKEN", credential),) if credential else ()),
+                stdin="pipe", stdout="pipe", stderr="file", stderr_handle=err,
+                stdin_text=self._prompt(brief, resume).encode("utf-8")))
             try:
-                try:
-                    proc.stdin.write(self._prompt(brief, resume).encode("utf-8"))
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    pass
                 outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
                                                           completed=lambda: self.completed)
                 if outcome:
@@ -1744,32 +1753,18 @@ class ClaudeCodeBackend:
             args += ["--allowedTools", allowed]
         if model:
             args += ["--model", model]
-        # S4: load ONLY user settings plus this explicit document -- never a repo's project or
-        # local settings (a worker-writable .claude/settings.json must not steer the CLI).
-        settings_doc = claude_settings()
-        args += ["--setting-sources", "user", "--settings", json.dumps(settings_doc, separators=(",", ":"))]
-        if self.mcp_servers:
-            # S7: values live in a mode-0600 file (readable by this user/server only), never in
-            # the argv; env entries remain ${NAME} references resolved by the CLI itself.
-            mcp_config = claude_mcp_config(self.task_dir, self.mcp_servers)
-            args += ["--strict-mcp-config", "--mcp-config", str(mcp_config)]
-        else:
-            # No MCP grant: still strict, or the user's own MCP servers (e.g. a hosting
-            # platform's injected server in ~/.claude.json) load and the policy check
-            # below kills the task for a server nobody granted (found migrating a task
-            # to InstaBox, 2026-12-14).
-            args += ["--strict-mcp-config"]
+        # S4/S7: the isolation flags are the gate's output, not this backend's habit. With no
+        # MCP grant the CLI is still strict -- otherwise the user's own servers (a hosting
+        # platform's injected server in ~/.claude.json) load and kill a task nobody granted
+        # (found migrating a task to InstaBox, 2026-12-14). Granted servers travel by private
+        # mode-0600 file, values as ${NAME} references only.
+        mcp_config = claude_mcp_config(self.task_dir, self.mcp_servers) if self.mcp_servers else None
+        isolation = cli_isolation(settings_json=json.dumps(claude_settings(), separators=(",", ":")),
+                                  mcp_config=mcp_config)
         if self.session_id and self.task.get("resumes"):
             args += ["--resume", self.session_id]
-        env = dict(os.environ)
-        if self.credential_value:
-            env["ANTHROPIC_API_KEY"] = self.credential_value
-        elif self.credential_env and os.environ.get(self.credential_env):
-            env["ANTHROPIC_API_KEY"] = os.environ[self.credential_env]
-        else:
-            key_env = str(self.cfg.get("key_env") or "")
-            if key_env and os.environ.get(key_env):
-                env["ANTHROPIC_API_KEY"] = os.environ[key_env]
+        credential = (self.credential_value or os.environ.get(self.credential_env or "", "")
+                      or os.environ.get(str(self.cfg.get("key_env") or ""), ""))
         stopped = self.check_stop()
         if stopped:
             return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
@@ -1777,9 +1772,11 @@ class ClaudeCodeBackend:
         event_log = self.task_dir / "claude-code-events.jsonl"
         err_log = self.task_dir / "claude-code-stderr.log"
         with open(err_log, "wb") as err, open(event_log, "a", encoding="utf-8") as transcript:
-            proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=err, env=env,
-                                    start_new_session=os.name == "posix")
+            proc = EXECUTOR.spawn(SpawnPolicy(
+                kind="worker", argv=tuple(args), cwd=self.worktree, env_mode="inherit",
+                cli_isolation=isolation,
+                credentials=((("ANTHROPIC_API_KEY", credential),) if credential else ()),
+                stdin="devnull", stdout="pipe", stderr="file", stderr_handle=err))
             try:
                 outcome, died_mid_stream = _stream_events(proc, transcript, self._consume, self.check_stop,
                                                           completed=lambda: self.completed)
@@ -1971,12 +1968,7 @@ class CursorBackend:
         (config_dir / ".cursor").mkdir(parents=True, exist_ok=True)
         _private_json(config_dir / ".cursor" / "cli-config.json",
                       cursor_settings(self.mcp_servers, self.mcp_allow_rules))
-        env = _inject_credential(dict(os.environ), "CURSOR_API_KEY", self.credential_value)
-        for key in tuple(env):
-            if key.startswith("CURSOR_") and key != "CURSOR_API_KEY":
-                env.pop(key)
-        env.update({"HOME": str(config_dir), "USERPROFILE": str(config_dir),
-                    "XDG_CONFIG_HOME": str(config_dir), "CURSOR_PROGRAM_STATUS": "0"})
+        env = _cursor_env(config_dir, self.credential_value)
         stopped = self.check_stop()
         if stopped:
             return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
@@ -2095,12 +2087,7 @@ class CursorBackend:
         if self.session_id:
             args += ["--resume", self.session_id]
         args.append(self._prompt(brief, resume))
-        env = _inject_credential(dict(os.environ), "CURSOR_API_KEY", self.credential_value)
-        for key in tuple(env):
-            if key.startswith("CURSOR_") and key != "CURSOR_API_KEY":
-                env.pop(key)
-        env.update({"HOME": str(config_dir), "USERPROFILE": str(config_dir),
-                    "XDG_CONFIG_HOME": str(config_dir), "CURSOR_PROGRAM_STATUS": "0"})
+        env = _cursor_env(config_dir, self.credential_value)
         stopped = self.check_stop()
         if stopped:
             return Outcome("stopped", f"stopped: {stopped}", stopped=stopped,
@@ -2109,11 +2096,14 @@ class CursorBackend:
         err_log = self.task_dir / "cursor-stderr.log"
         deadline = time.monotonic() + float((self.task.get("budget") or {}).get("minutes") or 30) * 60
         with open(err_log, "w", encoding="utf-8") as err, open(event_log, "a", encoding="utf-8") as transcript:
-            proc = subprocess.Popen(args, cwd=str(self.worktree), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, env=env, start_new_session=os.name == "posix")
+            proc = EXECUTOR.spawn(SpawnPolicy(
+                kind="worker", argv=tuple(args), cwd=self.worktree, env_mode="explicit",
+                env=tuple(env.items()), credentials=_credentials(self),
+                stdin="devnull", stdout="pipe", stderr="pipe"))
+            stderr_f = proc.stderr
 
             def pump_stderr():
-                for raw in proc.stderr:
+                for raw in stderr_f:
                     text = redact_text(raw.decode("utf-8", "replace"))
                     err.write(text[-65536:])
                     err.flush()
