@@ -1,0 +1,1087 @@
+{
+ "schema_version": "2.0",
+ "frozen": "2026-12-14",
+ "epsilon": 0.05,
+ "split_rule": "heldout = releases at or after v0.3.4; tuning = earlier releases (fixed before any gate run)",
+ "note": "Real landed releases of this repository; check = the test files each release added. Rounds/tokens are unmeasured because git history did not record them. New entries accumulate from task stores (agentkit/eval agate --harvest); the count is whatever is real.",
+ "entries": [
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.3: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "f1cdc715f56908ac87d6790287b2ad40aa981541",
+   "landed_ref": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+   "check": [
+    "tests/test_images.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+    "runs": [
+     {
+      "check": "tests/test_images.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.3",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.3 on top of v0.2.2; check = test files the release added"
+   },
+   "id": "ec_cc8f99821524344e"
+  },
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.6: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "9e5f284953297aab804fdb15c67407b69ba0ee80",
+   "landed_ref": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+   "check": [
+    "tests/test_acceptance_freeze.py",
+    "tests/test_claude_code_backend.py",
+    "tests/test_claude_code_task.py",
+    "tests/test_config_failclosed.py",
+    "tests/test_config_validate.py",
+    "tests/test_memory_unit.py",
+    "tests/test_reviewer_hook.py",
+    "tests/test_run_bounded.py",
+    "tests/test_run_interrupt.py",
+    "tests/test_skill_doc_mount.py",
+    "tests/test_supervisor.py",
+    "tests/test_supervisor_wiring.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+    "runs": [
+     {
+      "check": "tests/test_acceptance_freeze.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_claude_code_backend.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_claude_code_task.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_config_failclosed.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_config_validate.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_unit.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_reviewer_hook.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_run_bounded.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_run_interrupt.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_skill_doc_mount.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_supervisor.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_supervisor_wiring.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.6",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.6 on top of v0.2.4; check = test files the release added"
+   },
+   "id": "ec_c8243448f5269744"
+  },
+  {
+   "split": "tuning",
+   "brief": "Memory curator: `agentkit memory curate` runs a proposal-only maintenance pass over the project memory store (a worker model reviews task outcomes and the entry inventory, then proposes add/update/delete/noop actions with reasons and an evidence grade). It never writes entries it",
+   "baseline_ref": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+   "landed_ref": "ebe2635232cd5e51c885eb93e8ab4b4be0e49b53",
+   "check": [
+    "tests/test_curator_unit.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "ebe2635232cd5e51c885eb93e8ab4b4be0e49b53",
+    "runs": [
+     {
+      "check": "tests/test_curator_unit.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.7",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.7 on top of v0.2.6; check = test files the release added"
+   },
+   "id": "ec_a2e2dab72666c4fc"
+  },
+  {
+   "split": "tuning",
+   "brief": "Declared worktree links: a project config `[worktree] link = [\"node_modules\"]` makes task worktrees and verify's clean copy symlink dependency directories from the main checkout. Declared links are environment, never worker changes (a real replacement at the same path is still an",
+   "baseline_ref": "8a8f756bf48ec9eaf789fcab4f10cde0221c061c",
+   "landed_ref": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+   "check": [
+    "tests/test_worktree_links.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+    "runs": [
+     {
+      "check": "tests/test_worktree_links.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.9",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.9 on top of v0.2.8; check = test files the release added"
+   },
+   "id": "ec_6a16a6acc7c9faaa"
+  },
+  {
+   "split": "tuning",
+   "brief": "Per-task MCP grants for workers (`task create --mcp`).",
+   "baseline_ref": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+   "landed_ref": "f60981a1868ea6b8feb2f9e851404c9105da62b4",
+   "check": [
+    "tests/test_mcp_grants.py",
+    "tests/test_memory_coldstart.py",
+    "tests/test_memory_p3.py",
+    "tests/test_memory_secretscan.py",
+    "tests/test_memory_timefilter.py",
+    "tests/test_memory_v2.py",
+    "tests/test_pack_unit.py",
+    "tests/test_plans.py",
+    "tests/test_retrieval_bench.py",
+    "tests/test_round_limits_removed.py",
+    "tests/test_script_sedimentation.py",
+    "tests/test_smoothness.py",
+    "tests/test_tokens_unit.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "f60981a1868ea6b8feb2f9e851404c9105da62b4",
+    "runs": [
+     {
+      "check": "tests/test_mcp_grants.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_coldstart.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_p3.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_secretscan.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_timefilter.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_v2.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_pack_unit.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_plans.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_retrieval_bench.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_round_limits_removed.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_script_sedimentation.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_smoothness.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_tokens_unit.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.10",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.10 on top of v0.2.9; check = test files the release added"
+   },
+   "id": "ec_c519d71f8231c796"
+  },
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.11: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "f60981a1868ea6b8feb2f9e851404c9105da62b4",
+   "landed_ref": "ef10414fce0ae3de03060a47e1395bf4e039a776",
+   "check": [
+    "tests/test_language_config.py",
+    "tests/test_language_policy.py",
+    "tests/test_language_templates_en.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "ef10414fce0ae3de03060a47e1395bf4e039a776",
+    "runs": [
+     {
+      "check": "tests/test_language_config.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_language_policy.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_language_templates_en.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.11",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.11 on top of v0.2.10; check = test files the release added"
+   },
+   "id": "ec_e0e9e17e3cd8b496"
+  },
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.12: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "ef10414fce0ae3de03060a47e1395bf4e039a776",
+   "landed_ref": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
+   "check": [
+    "tests/test_duty_officer.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
+    "runs": [
+     {
+      "check": "tests/test_duty_officer.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.12",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.12 on top of v0.2.11; check = test files the release added"
+   },
+   "id": "ec_7a78d0c43ddea166"
+  },
+  {
+   "split": "tuning",
+   "brief": "Released 2026-12-12. C-26 tools zone + task groups (WP0-WP6) and the decision-model seats.",
+   "baseline_ref": "ff28506b22d3e4593d4d0872b57bafb59f717125",
+   "landed_ref": "030cca2d4fa927d6bcc79087470deb0e13046369",
+   "check": [
+    "tests/test_c26_eval.py",
+    "tests/test_completion_report.py",
+    "tests/test_decision_seat.py",
+    "tests/test_dispatch_seam.py",
+    "tests/test_group_presets.py",
+    "tests/test_group_scheduler5.py",
+    "tests/test_groups.py",
+    "tests/test_isolation.py",
+    "tests/test_mcp_server_core.py",
+    "tests/test_must_inject.py",
+    "tests/test_script_grants.py",
+    "tests/test_tools_zone.py",
+    "tests/test_usage.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "030cca2d4fa927d6bcc79087470deb0e13046369",
+    "runs": [
+     {
+      "check": "tests/test_c26_eval.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_completion_report.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_decision_seat.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_dispatch_seam.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_group_presets.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_group_scheduler5.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_groups.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_isolation.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_mcp_server_core.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_must_inject.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_script_grants.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_tools_zone.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_usage.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.0",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.0 on top of v0.2.15; check = test files the release added"
+   },
+   "id": "ec_4d8aa21dccf3d2bb"
+  },
+  {
+   "split": "tuning",
+   "brief": "Released 2026-12-12. Post-0.3.0 batch 1: compact retry snapshots and a bounded group known-findings scratchpad.",
+   "baseline_ref": "030cca2d4fa927d6bcc79087470deb0e13046369",
+   "landed_ref": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
+   "check": [
+    "tests/test_group_scratchpad.py",
+    "tests/test_retry_snapshot.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
+    "runs": [
+     {
+      "check": "tests/test_group_scratchpad.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_retry_snapshot.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.1",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.1 on top of v0.3.0; check = test files the release added"
+   },
+   "id": "ec_2fdac09879890d16"
+  },
+  {
+   "split": "tuning",
+   "brief": "Post-0.3.1 batch 2: a rolling per-model feedback table, RECORD ONLY (owner decision 2026-12-11: the filtered borrow list's item ③ is downgraded to a ledger the manager reads — personal-scale data is too small for auto-cooling or auto-routing statistics).",
+   "baseline_ref": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
+   "landed_ref": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
+   "check": [
+    "tests/test_model_ledger.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
+    "runs": [
+     {
+      "check": "tests/test_model_ledger.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.2",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.2 on top of v0.3.1; check = test files the release added"
+   },
+   "id": "ec_0b11bc769cd1b451"
+  },
+  {
+   "split": "tuning",
+   "brief": "Security audit slice (0.3.3 candidate). Six findings, each with a sabotage-checkable test in `tests/test_audit_security.py` (all fail on the 0.3.2 tree).",
+   "baseline_ref": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
+   "landed_ref": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+   "check": [
+    "tests/test_audit_security.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+    "runs": [
+     {
+      "check": "tests/test_audit_security.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.3",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.3 on top of v0.3.2; check = test files the release added"
+   },
+   "id": "ec_59524c0a562fc15f"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 1: explicit task state machine (`agentkit/statemachine.py`, new). Worker output is untrusted by default; only a clean verification or a human decision promotes it — now as structure, not convention. First slice dispatched THROUGH agentkit itself (task ta6e7ac, mig",
+   "baseline_ref": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+   "landed_ref": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+   "check": [
+    "tests/test_statemachine.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+    "runs": [
+     {
+      "check": "tests/test_statemachine.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.4",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.4 on top of v0.3.3; check = test files the release added"
+   },
+   "id": "ec_0ef49272962295b7"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 2: single Executor gate (`agentkit/executor.py`, new). Execution is now a policy decision, not a per-call-site habit: every spawn that runs code influenced by a worker, a project, a configured server or a model goes through one gate with an immutable `SpawnPolicy`",
+   "baseline_ref": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+   "landed_ref": "c39de8b63824f760d98b0049e39e576e8be85e26",
+   "check": [
+    "tests/test_executor.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "c39de8b63824f760d98b0049e39e576e8be85e26",
+    "runs": [
+     {
+      "check": "tests/test_executor.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.5",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.5 on top of v0.3.4; check = test files the release added"
+   },
+   "id": "ec_13b943a1e319df9f"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 3: provenance + trust (`agentkit/provenance.py`, new). Worker output is untrusted by default; only a clean pass or a human acceptance promotes it — and now that fact lives in one record for every kind of persistent output, not in per-kind \"provisional\" conventions",
+   "baseline_ref": "c39de8b63824f760d98b0049e39e576e8be85e26",
+   "landed_ref": "54000852d73a4e409ddce43d1ae5aedaa707db78",
+   "check": [
+    "tests/test_provenance.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "54000852d73a4e409ddce43d1ae5aedaa707db78",
+    "runs": [
+     {
+      "check": "tests/test_provenance.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.6",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.6 on top of v0.3.5; check = test files the release added"
+   },
+   "id": "ec_bd9529702ab7b9fa"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 4: context arbiter (`agentkit/arbiter.py`, new). Zones propose, the arbiter disposes: every context item that reaches a worker brief is admitted by one decision point, with the decision logged in the pack manifest. Built by direct Claude Code sessions under manage",
+   "baseline_ref": "54000852d73a4e409ddce43d1ae5aedaa707db78",
+   "landed_ref": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+   "check": [
+    "tests/test_arbiter.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+    "runs": [
+     {
+      "check": "tests/test_arbiter.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.7",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.7 on top of v0.3.6; check = test files the release added"
+   },
+   "id": "ec_51d92535986914ac"
+  },
+  {
+   "split": "heldout",
+   "brief": "One pipeline: single task = group of one (owner direction 2026-12-15 — a group is just multiple single tasks running concurrently). Explore pre-read, evidence, the dispatch seam and files-first were group/plan-only, so single-task workers re-read the codebase from zero; now every",
+   "baseline_ref": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+   "landed_ref": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
+   "check": [
+    "tests/test_one_pipeline.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
+    "runs": [
+     {
+      "check": "tests/test_one_pipeline.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.8",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.8 on top of v0.3.7; check = test files the release added"
+   },
+   "id": "ec_4a9a5234a0229333"
+  }
+ ],
+ "skipped": [
+  {
+   "tag": "v0.2.1",
+   "reason": "release added no acceptance test file"
+  },
+  {
+   "tag": "v0.2.2",
+   "reason": "release added no acceptance test file"
+  },
+  {
+   "tag": "v0.2.4",
+   "reason": "release added no acceptance test file"
+  },
+  {
+   "tag": "v0.2.8",
+   "reason": "release added no acceptance test file"
+  },
+  {
+   "tag": "v0.2.13",
+   "reason": "release added no acceptance test file"
+  },
+  {
+   "tag": "v0.2.14",
+   "reason": "release added no acceptance test file"
+  },
+  {
+   "tag": "v0.2.15",
+   "reason": "release added no acceptance test file"
+  }
+ ],
+ "verified": {
+  "v0.2.3": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+   "runs": [
+    {
+     "check": "tests/test_images.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.2.6": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+   "runs": [
+    {
+     "check": "tests/test_acceptance_freeze.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_claude_code_backend.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_claude_code_task.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_config_failclosed.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_config_validate.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_memory_unit.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_reviewer_hook.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_run_bounded.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_run_interrupt.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_skill_doc_mount.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_supervisor.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_supervisor_wiring.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.2.7": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "ebe2635232cd5e51c885eb93e8ab4b4be0e49b53",
+   "runs": [
+    {
+     "check": "tests/test_curator_unit.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.2.9": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+   "runs": [
+    {
+     "check": "tests/test_worktree_links.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.2.10": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "f60981a1868ea6b8feb2f9e851404c9105da62b4",
+   "runs": [
+    {
+     "check": "tests/test_mcp_grants.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_memory_coldstart.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_memory_p3.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_memory_secretscan.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_memory_timefilter.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_memory_v2.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_pack_unit.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_plans.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_retrieval_bench.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_round_limits_removed.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_script_sedimentation.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_smoothness.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_tokens_unit.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.2.11": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "ef10414fce0ae3de03060a47e1395bf4e039a776",
+   "runs": [
+    {
+     "check": "tests/test_language_config.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_language_policy.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_language_templates_en.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.2.12": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
+   "runs": [
+    {
+     "check": "tests/test_duty_officer.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.0": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "030cca2d4fa927d6bcc79087470deb0e13046369",
+   "runs": [
+    {
+     "check": "tests/test_c26_eval.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_completion_report.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_decision_seat.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_dispatch_seam.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_group_presets.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_group_scheduler5.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_groups.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_isolation.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_mcp_server_core.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_must_inject.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_script_grants.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_tools_zone.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_usage.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.1": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
+   "runs": [
+    {
+     "check": "tests/test_group_scratchpad.py",
+     "exit": 0
+    },
+    {
+     "check": "tests/test_retry_snapshot.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.2": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
+   "runs": [
+    {
+     "check": "tests/test_model_ledger.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.3": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+   "runs": [
+    {
+     "check": "tests/test_audit_security.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.4": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+   "runs": [
+    {
+     "check": "tests/test_statemachine.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.5": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "c39de8b63824f760d98b0049e39e576e8be85e26",
+   "runs": [
+    {
+     "check": "tests/test_executor.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.6": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "54000852d73a4e409ddce43d1ae5aedaa707db78",
+   "runs": [
+    {
+     "check": "tests/test_provenance.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.7": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+   "runs": [
+    {
+     "check": "tests/test_arbiter.py",
+     "exit": 0
+    }
+   ]
+  },
+  "v0.3.8": {
+   "state": "landed",
+   "verdict": "pass",
+   "verified_at": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
+   "runs": [
+    {
+     "check": "tests/test_one_pipeline.py",
+     "exit": 0
+    }
+   ]
+  }
+ }
+}

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.9 — 2026-12-15
+
+Structural step 5: eval gate corpus from real tasks (`eval/agate.py` + `eval/corpus_real.json`, new) — the final step of the 2026-12-13 structural sequence. Feature changes are settled by paired measurement on real tasks, not reasoning; the corpus refuses fabrication. Built by a direct Claude Code session under manager supervision.
+
+- **Harvester.** Read-only over task stores (tree snapshot before/after; any byte moved raises `CorpusError`): only done+pass tasks with a check and a base become entries, rejected/unverified counted with reasons; gateway usage carried as measured, everything else `unmeasured` — estimates are refused as measurements; goal text through existing redaction. New harvested entries enter `tuning`, never the gated split.
+- **Honest seed.** One entry per release that added acceptance tests (check = those files, baseline = previous tag), split pre-registered (v0.3.4+ heldout), each re-verified at its tag: **16 real entries** (11 tuning, 5 heldout), 7 releases skipped for adding no test — not padded toward 100. Growth: every accepted task auto-offers an entry via `--harvest`.
+- **Gate.** Paired A/B reusing WP5 `paired_bootstrap`/`EPSILON`, held-out-only bootstrap, per-entry tuning deltas; token rule needs measured totals (`unmeasured` ⇒ `unknown`). Dry run is default; a real A/B requires explicit `--real` flags (quota is a manager decision).
+- Verification: 18 new tests (pristine 0.3.8 errors at collection; sabotage: check-less entry, harvester write, estimated tokens, tuning-in-bootstrap, dropped token rule each fail their test); box full suite 1662P/1F/99S (0.3.8 baseline 1644/1/99, delta exactly the 18 new); manager re-ran targeted + dry gate.
+
 ## 0.3.8 — 2026-12-15
 
 One pipeline: single task = group of one (owner direction 2026-12-15 — a group is just multiple single tasks running concurrently). Explore pre-read, evidence, the dispatch seam and files-first were group/plan-only, so single-task workers re-read the codebase from zero; now every dispatch runs the same preparation. Built by a direct Claude Code session under manager supervision.
