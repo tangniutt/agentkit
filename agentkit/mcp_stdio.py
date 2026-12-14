@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 from .core import AKError
+from .executor import EXECUTOR, SpawnPolicy
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_VERSIONS = {"2025-06-18", "2025-11-25"}
@@ -56,10 +57,9 @@ class StdioClient:
         if self.proc is not None:
             return {"serverInfo": self.server_info, "protocolVersion": self.protocol_version}
         try:
-            self.proc = subprocess.Popen(
-                self.argv, cwd=str(self.cwd) if self.cwd else None, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
-                start_new_session=os.name == "posix")
+            self.proc = EXECUTOR.spawn(SpawnPolicy(
+                kind="mcp", argv=tuple(self.argv), cwd=self.cwd, env_mode="explicit",
+                env=tuple(self.env.items()), stdin="pipe", stdout="pipe", stderr="devnull"))
         except (OSError, ValueError) as e:
             raise AKError(f"cannot start MCP server {self.argv[0]!r}", str(e)[:200],
                           "check [mcp_servers] command/args; agentkit tools refresh",

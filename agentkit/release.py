@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import __version__
 from .core import AKError, Ctx, Result, atomic_write
+from .executor import EXECUTOR, SpawnPolicy
 
 SCHEMA_VERSION = "1.0"
 MANIFEST = "release-manifest.json"
@@ -29,7 +30,7 @@ _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-
 _REQUIRED_MODULES = (
     "__init__.py", "__main__.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py",
     "config.py", "context.py", "core.py", "credentials.py", "curator.py", "decision.py", "diag.py",
-    "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py",
+    "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py", "executor.py",
     "fsutil.py",
     "goals.py", "groups.py", "images.py", "isolation.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "model_ledger.py", "toolcat.py",
@@ -109,8 +110,8 @@ def _run_build(root: Path, staging: Path, env: dict) -> None:
     env = {key: value for key, value in env.items() if not key.startswith("PIP_")}
     env["PIP_CONFIG_FILE"] = os.devnull
     command = [sys.executable, "-I", "-m", "build", "--sdist", "--wheel", "--outdir", str(staging), str(root)]
-    result = subprocess.run(command, cwd=str(root), env=env, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", timeout=600)
+    result = EXECUTOR.capture(SpawnPolicy(kind="trusted", argv=tuple(command), cwd=root, env_mode="explicit",
+                                          env=tuple(env.items()), timeout=600))
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()[-1000:]
         raise AKError("release build failed", detail, "pip install -e '.[dev]' then retry", code="AK-RELEASE")
@@ -318,7 +319,7 @@ def sign(ctx: Ctx, a) -> Result:
     signature = _external_path(a.signature) if getattr(a, "signature", "") else sums.with_name(sums.name + ".sig")
     command = [_openssl(), "dgst", "-sha256", "-sign", str(key), "-out", str(signature), str(sums)]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        result = EXECUTOR.capture(SpawnPolicy(kind="trusted", argv=tuple(command), env_mode="inherit", timeout=30))
     except (OSError, subprocess.SubprocessError) as e:
         raise AKError("release signing failed", str(e), "check OpenSSL and the private key", code="AK-RELEASE") from e
     if result.returncode != 0:
@@ -377,7 +378,7 @@ def verify(ctx: Ctx, a) -> Result:
                           "check --signature and --public-key", code="AK-RELEASE-HASH")
         command = [_openssl(), "dgst", "-sha256", "-verify", str(key_path), "-signature", str(sig_path), str(sums)]
         try:
-            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            result = EXECUTOR.capture(SpawnPolicy(kind="trusted", argv=tuple(command), env_mode="inherit", timeout=30))
         except (OSError, subprocess.SubprocessError) as e:
             raise AKError("release signature verification failed", str(e), "check OpenSSL", code="AK-RELEASE-HASH") from e
         if result.returncode != 0:
@@ -437,8 +438,10 @@ def _schedule_windows_rollback(command: list[str], status_file: Path, log_file: 
     env["PYTHONIOENCODING"] = "utf-8"
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     with open(log_file, "ab") as log:
-        proc = subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.DEVNULL, stdout=log,
-                                stderr=subprocess.STDOUT, env=env, close_fds=True, creationflags=flags)
+        proc = EXECUTOR.spawn(SpawnPolicy(
+            kind="trusted", argv=(sys.executable, "-I", "-c", script), env_mode="explicit",
+            env=tuple(env.items()), stdin="devnull", stdout="file", stderr="file",
+            stdout_handle=log, stderr_handle=log, kill_group=False, close_fds=True, creationflags=flags))
     return proc.pid
 
 
@@ -482,7 +485,7 @@ def rollback(ctx: Ctx, a) -> Result:
                         "hint": "Windows cannot replace the running agentkit.exe; the helper installs after this process exits"})
         return Result(summary)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+        result = EXECUTOR.capture(SpawnPolicy(kind="trusted", argv=tuple(command), env_mode="inherit", timeout=300))
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
     if result.returncode != 0:

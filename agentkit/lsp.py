@@ -16,6 +16,8 @@ from typing import Optional
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from .executor import EXECUTOR, SpawnPolicy, _close_windows_job
+
 
 class LSPError(RuntimeError):
     pass
@@ -78,65 +80,6 @@ def _python_column(line: str, column: int) -> int:
     return len(units[:column * 2].decode("utf-16-le", errors="ignore"))
 
 
-def _windows_job(proc):
-    import ctypes
-    from ctypes import wintypes
-
-    class BasicLimitInformation(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
-                    ("PerJobUserTimeLimit", ctypes.c_longlong),
-                    ("LimitFlags", wintypes.DWORD),
-                    ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t),
-                    ("ActiveProcessLimit", wintypes.DWORD),
-                    ("Affinity", ctypes.c_size_t),
-                    ("PriorityClass", wintypes.DWORD),
-                    ("SchedulingClass", wintypes.DWORD)]
-
-    class IoCounters(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_ulonglong) for name in
-                    ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                     "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-    class ExtendedLimitInformation(ctypes.Structure):
-        _fields_ = [("BasicLimitInformation", BasicLimitInformation),
-                    ("IoCounters", IoCounters),
-                    ("ProcessMemoryLimit", ctypes.c_size_t),
-                    ("JobMemoryLimit", ctypes.c_size_t),
-                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
-                                                  wintypes.LPVOID, wintypes.DWORD]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        raise LSPError(f"cannot create language server job object: {ctypes.get_last_error()}")
-    info = ExtendedLimitInformation()
-    info.BasicLimitInformation.LimitFlags = 0x2000
-    try:
-        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            raise LSPError(f"cannot configure language server job object: {ctypes.get_last_error()}")
-        if not kernel32.AssignProcessToJobObject(job, proc._handle):
-            raise LSPError(f"cannot isolate language server process tree: {ctypes.get_last_error()}")
-    except Exception:
-        kernel32.CloseHandle(job)
-        raise
-    return job, kernel32.CloseHandle
-
-
-def _close_windows_job(close, job) -> None:
-    if job:
-        close(job)
-
-
 class LSPClient:
     def __init__(self, command: list[str], root: Path, *, timeout: float = 30, env: Optional[dict] = None):
         if not command or any(not isinstance(item, str) or not item for item in command):
@@ -146,8 +89,6 @@ class LSPClient:
         self.timeout = max(1.0, float(timeout))
         self.env = dict(os.environ if env is None else env)
         self.proc: Optional[subprocess.Popen] = None
-        self.job = None
-        self.job_close = None
         self.messages: queue.Queue = queue.Queue()
         self.stop = threading.Event()
         self.reader: Optional[threading.Thread] = None
@@ -226,19 +167,9 @@ class LSPClient:
         executable = self.command[0]
         if shutil.which(executable) is None and not Path(executable).is_file():
             raise LSPError(f"language server executable not found: {executable}")
-        self.proc = subprocess.Popen(self.command, cwd=str(self.root), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=self.env, start_new_session=os.name == "posix")
-        if os.name == "nt":
-            try:
-                self.job, self.job_close = _windows_job(self.proc)
-            except Exception:
-                self.proc.kill()
-                self.proc.wait(timeout=2)
-                for stream in (self.proc.stdin, self.proc.stdout):
-                    if stream is not None:
-                        stream.close()
-                self.proc = None
-                raise
+        self.proc = EXECUTOR.spawn(SpawnPolicy(
+            kind="lsp", argv=tuple(self.command), cwd=self.root, env_mode="explicit",
+            env=tuple(self.env.items()), stdin="pipe", stdout="pipe", stderr="devnull"))
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
         try:
@@ -307,9 +238,7 @@ class LSPClient:
                     self.proc.kill()
                     self.proc.wait(timeout=2)
         finally:
-            _close_windows_job(self.job_close, self.job)
-            self.job = None
-            self.job_close = None
+            _close_windows_job(self.proc)  # the gate's kill-on-close job, Windows only
         if self.reader is not None:
             self.reader.join(timeout=1)
         for stream in (self.proc.stdin, self.proc.stdout):
