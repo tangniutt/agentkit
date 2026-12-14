@@ -2535,6 +2535,46 @@ def _attribute_memory(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
 PAGE_REFRESH_EVERY = 10
 
 
+def _task_report(root: Path, t: dict) -> dict:
+    """The task's stored report.json, or an empty dict when absent/unreadable."""
+    p = tpath(root, t["id"]) / "report.json"
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _record_instruction_provenance(root: Path, ctx: Ctx, t: dict, rep: dict, *, actor: str = "system") -> None:
+    """Step 3: record that an accepted task wrote AGENTS.md / CLAUDE.md.
+
+    A worker that edits its own instructions otherwise becomes indistinguishable from the owner
+    forever after. The provenance record names the origin task and the seat that accepted it, so
+    a later reader (and the pack manifest) can tell owner rules from worker-written rules. What
+    gets injected is unchanged (that is step 4's arbiter); this only records the fact. The records
+    are written born provisional and then promoted by the same acceptance, so a later human
+    reversal can revoke them. Files whose diff the task touched come from the verifier's report.
+    """
+    from . import provenance
+
+    changed = rep.get("changed") or []
+    names = []
+    for row in changed:
+        text = str(row)
+        path = text.split(" ", 1)[1].strip() if " " in text else text.strip()
+        if path in ("AGENTS.md", "CLAUDE.md"):
+            names.append(path)
+    for path in sorted(set(names)):
+        try:
+            provenance.record(ctx, "agents_md", path, origin_task=t["id"], origin_actor="worker",
+                              extra={"promoted_by_seat": actor},
+                              reason=f"instruction file written by task {t['id']}")
+        except Exception:  # noqa: BLE001 -- provenance must never break an accept
+            pass
+
+
 def _maybe_queue_page_refresh(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
     """C-22 5.1: every 10 verified passes, queue a 'refresh the project pages' note for the curator (no model call)."""
     if not (t.get("status") == "done" and (rep.get("verdict") or t.get("verdict")) == "pass"):
@@ -2554,8 +2594,8 @@ def _maybe_queue_page_refresh(root: Path, ctx: Ctx, t: dict, rep: dict) -> None:
         pass
 
 
-def learn(root: Path, t: dict, *, accepted: Optional[bool] = None) -> None:
-    """Deterministic auto-memory for one task, gated on acceptance (S5).
+def learn(root: Path, t: dict, *, accepted: Optional[bool] = None, actor: str = "system") -> None:
+    """Deterministic auto-memory for one task, gated on acceptance (S5) and trust (step 3).
 
     Called from ``decide``: ``accepted=True`` writes the final entries and records usage
     attribution; ``accepted=False`` on a rejection removes any provisional entries for the task
@@ -2564,17 +2604,27 @@ def learn(root: Path, t: dict, *, accepted: Optional[bool] = None) -> None:
     A direct call with a not-yet-decided task (``accepted=False``, not rejected) writes its
     entries *provisional*: they are visible to ``memory list/show`` but filtered out of recall
     and prompt building until ``decide(accept=True)`` promotes them. Nothing learned from an
-    unaccepted run can shape a later prompt, and a rejection never promotes anything."""
-    from . import memory
+    unaccepted run can shape a later prompt, and a rejection never promotes anything.
+
+    Promotion/revocation goes through the one :mod:`agentkit.provenance` mover; ``actor`` is the
+    decisive seat (``system`` for a clean pass, ``human`` for a force-accept), recorded on
+    every promoted output."""
+    from . import memory, provenance
 
     ctx = Ctx(root=root, cwd=root)
     if accepted is None:
         accepted = bool(t.get("accepted"))
     rejected = bool(t.get("rejected"))
     if accepted:
-        memory.promote_task(ctx, t["id"])      # idempotent: provisional -> final
+        provenance.promote(ctx, t["id"], actor=actor)      # idempotent: provisional -> promoted
     elif rejected:
-        memory.drop_task(ctx, t["id"])         # remove, never promote
+        # A rejection of a never-accepted task revokes its provisional output. Rejecting an
+        # ALREADY accepted task is a human retraction: the promoted output is revoked too, so it
+        # can no longer reach a prompt, a dispatch or script reuse. Only a human holds that edge;
+        # a system-seat rejection leaves promoted output intact. Files stay for audit; the record
+        # is marked revoked and every gate refuses it.
+        provenance.revoke(ctx, t["id"], actor=actor,
+                          include_promoted=(bool(t.get("accepted")) and actor == "human"))
     if t.get("learned"):
         return
     if rejected:
@@ -3007,10 +3057,18 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
             t.update(rejected=True, rejected_at=time.time(),
                      rejection_reason=(reason or "rejected by supervisor")[:500])
         save(root, t)
+    # Step 3: record any AGENTS.md / CLAUDE.md the accepted task wrote BEFORE learn() runs its
+    # single promote, so the same acceptance promotes those instruction records too.
+    if accept:
+        try:
+            _record_instruction_provenance(root, Ctx(root=root, cwd=root), t,
+                                           _task_report(root, t), actor=actor)
+        except Exception:  # noqa: BLE001 -- provenance must never break an accept
+            pass
     # S5: acceptance is the only gate that learns; rejection removes provisional auto entries.
     # Outside the task lock: learn() takes the same lock internally for its own updates.
     try:
-        learn(root, t, accepted=bool(accept))
+        learn(root, t, accepted=bool(accept), actor=actor)
     except Exception:
         pass
     out = {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),

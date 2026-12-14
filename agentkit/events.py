@@ -141,6 +141,11 @@ ERRORS: dict = {
     # Structural step 2: the single execution gate refused an unsafe or incomplete policy.
     "AK-EXEC-POLICY": ("an execution policy is incomplete or unsafe (no isolation decision, credential in argv, ...)",
                        "fix the spawn site; every policy-bearing spawn is declared in agentkit/executor.py"),
+    # Structural step 3: one provenance/trust record for every persistent worker output.
+    "AK-PROVENANCE": ("a provenance record or trust transition is illegal or unreadable",
+                      "trust is born by the author and moved only by promote/revoke at the acceptance gate"),
+    "AK-SCRIPT-PROVISIONAL": ("a worker-authored script is provisional: its origin task was never accepted",
+                              "accept the task that wrote it, then re-dispatch / run it"),
 }
 
 _RULES = [

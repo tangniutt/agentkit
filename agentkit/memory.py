@@ -80,6 +80,25 @@ def _write(ctx: Ctx, m: dict):
     lines.append("---")
     text = "\n".join(lines) + "\n" + m.get("body", "").rstrip() + "\n"
     atomic_write(_memory_path(ctx, m["id"]), text.encode("utf-8"))
+    _ensure_record(ctx, m)
+
+
+def _ensure_record(ctx: Ctx, m: dict) -> None:
+    """Give an entry with no provenance record its birth record (every write path, not just ``add``).
+
+    A provisional entry names its origin task and is worker output; anything else is an owner
+    or system entry. Recording is idempotent, so a rewrite never changes an existing trust.
+    """
+    try:
+        from . import provenance
+
+        provisional = bool(m.get("provisional"))
+        provenance.record(ctx, "memory", str(m.get("id") or ""),
+                          origin_task=(m.get("task") if provisional else None),
+                          origin_actor=("worker" if provisional else "system"),
+                          reason="memory write")
+    except Exception:  # noqa: BLE001 -- a provenance read must never fail a memory write
+        pass
 
 
 def load_all(ctx: Ctx) -> list:
@@ -343,8 +362,8 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
             if old.get(k) is not None:
                 m[k] = old[k]
     if provisional:
-        # S5: an auto entry learned from an unaccepted task. It is kept for inspection but never
-        # reaches a worker prompt until the task is accepted (``promote``) and is deleted on reject.
+        # A task-derived entry. Kept for inspection but never recalled until the task is
+        # accepted (``provenance.promote``) and removed on reject (``revoke``).
         m["provisional"] = True
         if task:
             m["task"] = task
@@ -422,42 +441,84 @@ def upsert_auto(ctx: Ctx, mid: str, title: str, category: str, body: str, *,
         provisional=provisional, task=task)
 
 
-def recallable(m: dict) -> bool:
-    """S5: whether a memory may reach a worker prompt. Provisional auto entries may not."""
-    return not m.get("provisional")
+def recallable(m: dict, ctx: Optional[Ctx] = None) -> bool:
+    """Whether a memory may reach a worker prompt.
+
+    Step 3 reads trust, not a kind-specific flag: an entry is recallable only once its
+    provenance record is ``promoted`` (or it predates provenance). The ``provisional`` front
+    matter is kept as a materialised mirror so callers without a ctx still filter correctly;
+    ``promote``/``revoke`` keep the two in step.
+    """
+    if m.get("provisional"):
+        return False
+    if ctx is not None:
+        from . import provenance
+
+        if not provenance.usable(ctx, "memory", str(m.get("id") or "")):
+            return False
+    return True
 
 
 def promote_task(ctx: Ctx, task_id: str) -> list:
-    """S5: acceptance promotes the provisional auto entries written for one task."""
+    """Clear the ``provisional`` mirror from the entries written for one accepted task.
+
+    Provenance is the source of truth (``provenance.promote``); this keeps the historical
+    front matter in step so a reader without a ctx still sees an accepted entry. Run
+    unconditionally on acceptance so a crash between the two writers heals on the next run.
+    """
     done = []
     if not task_id:
         return done
     for m in load_all(ctx):
-        if m.get("provisional") and m.get("task") == task_id:
-            m.pop("provisional", None)
-            m.pop("task", None)
-            m["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            _write(ctx, m)
-            done.append(m["id"])
+        if not m.get("provisional"):
+            continue
+        origin = m.get("task")
+        if origin is None:
+            # the record knows the origin even if the mirror lost it
+            try:
+                from . import provenance
+
+                rec = provenance.get(ctx, "memory", str(m.get("id") or ""))
+                origin = (rec or {}).get("origin_task")
+            except Exception:  # noqa: BLE001
+                origin = None
+        if origin != task_id:
+            continue
+        m.pop("provisional", None)
+        m.pop("task", None)
+        m["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        _write(ctx, m)
+        done.append(m["id"])
     return done
 
 
 def drop_task(ctx: Ctx, task_id: str) -> list:
-    """S5: rejection removes (never promotes) the provisional auto entries for one task."""
+    """Rejection removes (never promotes) the provisional entries for one rejected task."""
     removed = []
     if not task_id:
         return removed
+    from . import provenance
+
     for p in sorted(_dir(ctx).glob("*.md")):
         try:
             m = _parse(p)
         except (OSError, ValueError):
             continue
-        if m.get("provisional") and m.get("task") == task_id:
+        if not m.get("provisional"):
+            continue
+        origin = m.get("task")
+        if origin is None:
             try:
-                p.unlink()
-            except OSError:
-                continue
-            removed.append(m["id"])
+                origin = (provenance.get(ctx, "memory", str(m.get("id") or "")) or {}).get("origin_task")
+            except Exception:  # noqa: BLE001
+                origin = None
+        if origin != task_id:
+            continue
+        try:
+            p.unlink()
+        except OSError:
+            continue
+        removed.append(m["id"])
     return removed
 
 
@@ -526,7 +587,7 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
 
     Candidates must match the text (FTS/grep) or hit an anchor; recency only reorders them.
     Superseded entries never come back. Signature unchanged (touched is optional)."""
-    mems = [m for m in load_all(ctx) if not m.get("superseded_by") and recallable(m)]
+    mems = [m for m in load_all(ctx) if not m.get("superseded_by") and recallable(m, ctx)]
     if categories:
         wanted = set(categories)
         mems = [m for m in mems if m.get("category") in wanted]
@@ -736,7 +797,7 @@ def cmd_memory(ctx: Ctx, a) -> Result:
 def brief(ctx: Ctx) -> Result:
     """Core (pinned) memories + titles index, ≤500 tokens total (envelope included)."""
     limit = min(ctx.budget, BRIEF_TOKENS) * 4
-    mems = [m for m in load_all(ctx) if recallable(m)]
+    mems = [m for m in load_all(ctx) if recallable(m, ctx)]
     pinned = [m for m in mems if m.get("pinned")]
     others = [m for m in mems if not m.get("pinned")]
     data: dict = {"agents_md": None, "core": [], "index": [], "total": len(mems)}

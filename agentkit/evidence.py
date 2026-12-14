@@ -445,7 +445,9 @@ def export_corpus(source: str, rows, root: Path, *, extra: Optional[dict] = None
     """A portable corpus from already-stamped entries or raw findings.
 
     Entries keep the stamp they were recorded with (so the importing tree can check them); raw
-    findings are stamped HERE, against the exporting tree, which is the honest "as of now"."""
+    findings are stamped HERE, against the exporting tree, which is the honest "as of now".
+    An entry's provenance record id (step 3) is carried into the corpus so the import gate can
+    refuse a finding that was provisional or revoked where it was written."""
     out: list = []
     for row in rows or []:
         if not isinstance(row, dict) or not row.get("file"):
@@ -459,6 +461,12 @@ def export_corpus(source: str, rows, root: Path, *, extra: Optional[dict] = None
         entry["stamp"] = dict(stamp_v) if stamp_v else stamp(root, [f["file"]])
         if row.get("at"):
             entry["at"] = str(row["at"])
+        if row.get("record_id"):
+            entry["record_id"] = str(row["record_id"])
+        # Step 3: freeze the entry's trust as decided where it was written. The importing tree
+        # cannot read the exporting tree's provenance store, so the corpus carries the verdict.
+        if row.get("trust") is not None:
+            entry["trust"] = str(row["trust"])
         out.append(entry)
     corpus = {"kind": CORPUS_KIND, "version": CORPUS_VERSION, "source": str(source or ""),
               "exported_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"), "entries": out}
@@ -483,7 +491,9 @@ def stale_entries(corpus: dict, root: Path) -> list:
 
 def check_corpus(corpus: dict, root: Path) -> tuple:
     """Validate a corpus for import: ``(entries, stale)``. Shape problems raise AK-EVIDENCE-STALE
-    too -- an unreadable corpus is not a corpus this tree can honestly verify."""
+    too -- an unreadable corpus is not a corpus this tree can honestly verify. A finding whose
+    trust was frozen as provisional or revoked when it was exported is refused the same way
+    (step 3: import never trusts a file's own claims about authority)."""
     from .core import AKError
 
     if not isinstance(corpus, dict) or corpus.get("kind") != CORPUS_KIND:
@@ -493,6 +503,14 @@ def check_corpus(corpus: dict, root: Path) -> tuple:
     if not entries:
         raise AKError("evidence corpus has no findings", "nothing to import", "agentkit evidence export --group GID",
                       code="AK-EVIDENCE-STALE")
+    untrusted = [e for e in entries if e.get("trust") in ("provisional", "revoked")]
+    if untrusted:
+        raise AKError(
+            f"evidence corpus carries {len(untrusted)} unreconciled finding(s)",
+            "a provisional or revoked finding names work that was never accepted",
+            "accept the task or subtask that produced it, then re-export",
+            code="AK-EVIDENCE-STALE",
+            data={"untrusted": [{"file": e["file"], "trust": e.get("trust")} for e in untrusted[:12]]})
     return entries, stale_entries(corpus, root)
 
 

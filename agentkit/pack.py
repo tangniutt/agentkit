@@ -878,6 +878,15 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     if am:
         secs = _section_items("project", am["path"], am["text"], goal)
         proj += dedup(secs)
+        # Step 3: additive manifest note -- which task wrote these rules, when known. What is
+        # injected is unchanged; a reader can now tell owner rules from worker-written ones.
+        from . import provenance
+
+        rec = provenance.get(ctx, "agents_md", am["path"])
+        if rec:
+            manifest["agents_md_provenance"] = {
+                "path": am["path"], "origin_task": rec.get("origin_task"),
+                "promoted_by": rec.get("promoted_by"), "trust": rec.get("trust")}
     zones["project"] = _fill(proj, budget["project"], manifest)
 
     # skills / docs mounted for this task (pack mode stores mounts, not text in the goal)
@@ -904,7 +913,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
 
     # memory: decisions (anchor-forced), pinned, task pack, then an index of the rest
     # S5: auto entries learned from an unaccepted task are provisional and never reach a prompt.
-    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m)]
+    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m, ctx)]
     by_id = {m["id"]: m for m in mems}
     pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
     dec_items, mem_items = [], []
