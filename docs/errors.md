@@ -92,6 +92,8 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-EVIDENCE` | an evidence corpus could not be read, is not a corpus, or has no findings | `agentkit evidence export --group GID` (or `--task TID`) |
 | `AK-EVIDENCE-STALE` | an evidence corpus cites files that changed in this tree; the import was refused | re-export from the current tree, or re-run the explore that produced it |
 | `AK-EXEC-POLICY` | an execution policy is incomplete or unsafe (no isolation decision, credential in argv, ...) | fix the spawn site; every policy-bearing spawn is declared in agentkit/executor.py |
+| `AK-PROVENANCE` | a provenance record or trust transition is illegal or unreadable | trust is born by the author and moved only by promote/revoke at the acceptance gate |
+| `AK-SCRIPT-PROVISIONAL` | a worker-authored script is provisional: its origin task was never accepted | accept the task that wrote it, then re-dispatch / run it |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

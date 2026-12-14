@@ -126,6 +126,47 @@ def list_scripts(root) -> list:
     return out
 
 
+# ---------------------------------------------------------------- provenance (step 3)
+
+
+def _record_origin(ctx, meta: dict) -> dict:
+    """Write the script's provenance record on store, returning it.
+
+    A script stored ``--from`` a task that is not (yet) accepted is worker output: it is born
+    provisional and unusable by a dispatch until that task is accepted (``provenance.promote``
+    promotes every output of the task). A script stored from an already-accepted task, or with
+    no source task, was authored as accepted/owner work and is born promoted; its ``origin_task``
+    is still recorded so a later human reversal can revoke it. An unknown source id cannot be
+    shown to be unaccepted worker output, so it is treated as owner work (promoted) -- the
+    legacy-compatible choice. Recording is idempotent, so a re-store never changes trust."""
+    from . import provenance
+
+    sources = [str(t) for t in (meta.get("source_tasks") or []) if str(t).strip()]
+    origin = None
+    unaccepted = False
+    for tid in sources:
+        try:
+            from . import tasks
+
+            task = tasks.load(ctx.root, tid)
+        except Exception:  # noqa: BLE001 -- unknown/never-created source id: not provably untrusted
+            continue
+        origin = tid
+        if not task.get("accepted"):
+            unaccepted = True
+        break
+    return provenance.record(ctx, "script", meta["name"], origin_task=origin,
+                             origin_actor=("worker" if unaccepted else "system"),
+                             reason=f"script store ({meta.get('purpose', '')[:60]})")
+
+
+def _script_usable(root, name: str) -> bool:
+    """May a stored script be dispatched/reused? Only when its provenance is promoted (legacy ok)."""
+    from . import provenance
+
+    return provenance.usable(root, "script", name)
+
+
 # ---------------------------------------------------------------- declarative fixture checks
 
 
@@ -406,6 +447,7 @@ def _store(ctx, a) -> Result:
             for k in ("runs", "failures", "history"):
                 meta[k] = old.get(k, meta[k])
         _write_script(ctx.root, name, script, meta, fixtures)
+        _record_origin(ctx, meta)              # step 3: born provisional when a source task wrote it
     return Result({"name": name, "status": "verified", "stored": True, "verified_at": meta["verified_at"],
                    "fixtures": len(fixtures), "path": ctx.rel(sd / "script.py"),
                    "next": f"agentkit script run {name} --input '{{}}'"}, )
@@ -434,8 +476,13 @@ def _edit(ctx, a) -> Result:
 
 
 def _check_serviceable(root, name: str, meta: dict, source: Path) -> str:
-    """Refuse a stored script that is suspended or no longer matches its verification."""
+    """Refuse a stored script that is suspended, no longer matches its verification, or is not
+    promoted (step 3). An unaccepted worker's script must not run even if verification passed."""
     current = _sha(source.read_text(encoding="utf-8"))
+    if not _script_usable(root, name):
+        raise AKError(f"script {name} is not promoted: it came from a task that was never accepted",
+                      "a worker-authored script is provisional until its task passes and is accepted",
+                      f"agentkit task accept TID, then agentkit script run {name}", code="AK-SCRIPT-PROVISIONAL")
     if meta.get("status") == "suspended":
         raise AKError(f"script {name} is suspended: {meta.get('suspended_reason') or 'failed in production'}",
                       "a failed script is not silently retried; review it and re-verify before further use",
@@ -557,6 +604,11 @@ def dispatch_script_grants(cfg: dict, root, names: list) -> list:
             raise AKError(f"script {name!r} is {meta.get('status')}: only verified scripts can be granted",
                           "verify it first (agentkit script verify NAME) and re-store",
                           "agentkit script list", code="AK-SCRIPT-UNVERIFIED")
+        if not _script_usable(root, name):
+            raise AKError(f"script {name!r} is not promoted: it came from a task that was never accepted",
+                          "a worker-authored script is provisional until its task passes and is accepted",
+                          f"agentkit task accept TID, then re-dispatch with --script {name}",
+                          code="AK-SCRIPT-PROVISIONAL")
         source = script_dir(root, name) / "script.py"
         if not source.exists():
             raise AKError(f"script source missing: {name}", "the registry metadata exists but script.py does not",
@@ -592,6 +644,10 @@ def check_grant(root, task: dict, name: str) -> dict:
     if not source.exists():
         raise AKError(f"script source missing: {name}", "the registry metadata exists but script.py does not",
                       "agentkit script show " + name, code="AK-SCRIPT-META")
+    if not _script_usable(root, name):
+        raise AKError(f"script {name!r} is not promoted: it came from a task that was never accepted",
+                      "a worker-authored script is provisional until its task passes and is accepted",
+                      "agentkit script list", code="AK-SCRIPT-PROVISIONAL")
     if meta.get("status") != "verified":
         raise AKError(f"script {name!r} is {meta.get('status')}: only verified scripts may run",
                       "a granted script that lost verification is refused until it is verified again",

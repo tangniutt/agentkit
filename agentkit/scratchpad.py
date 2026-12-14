@@ -106,16 +106,24 @@ def render(pack: dict, *, max_tokens: int) -> tuple:
     return E.render(pack, max_tokens=max_tokens, header=SCRATCHPAD_HEADER)
 
 
-def absorb(gdir: Path, rows, *, cap: int, root: Path, source: str = "") -> dict:
+def absorb(gdir: Path, rows, *, cap: int, root: Path, source: str = "", origin_task: Optional[str] = None,
+           origin_actor: str = "system", ctx=None, reason: str = "") -> dict:
     """Record findings into the pad. ``rows`` are findings dicts/strings; returns a summary.
 
     Each row is normalised by :func:`evidence.normalize_findings` (invalid rows dropped and
     counted), deduplicated on ``(file, line, claim-normalised)`` and stamped with the cited
-    file's current state. Over ``cap`` tokens the OLDEST entries are evicted first; eviction is
-    recorded in ``events.jsonl``. ``cap <= 0`` disables the pad entirely and touches nothing."""
+    file's current state. Every added entry also gets a provenance record
+    (``kind=scratchpad``) keyed by its ``record_id``, born by ``origin_actor``; entries from a
+    group dispatch name their subtask task as ``origin_task``. Over ``cap`` tokens the OLDEST
+    entries are evicted first; eviction is recorded in ``events.jsonl``. ``cap <= 0`` disables
+    the pad entirely and touches nothing."""
     cap = int(cap or 0)
     if cap <= 0:
         return {"added": 0, "deduped": 0, "evicted": 0, "entries": 0, "tokens": 0, "disabled": True}
+    from . import provenance
+
+    if ctx is None:
+        ctx = root
     findings, dropped = E.normalize_findings(rows)
     data = load(gdir)
     entries = [e for e in data.get("entries") or [] if isinstance(e, dict) and e.get("file")]
@@ -129,8 +137,10 @@ def absorb(gdir: Path, rows, *, cap: int, root: Path, source: str = "") -> dict:
             continue
         if f["file"] not in stamp_cache:
             stamp_cache[f["file"]] = E.stamp(root, [f["file"]])
+        rec = provenance.record(ctx, "scratchpad", origin_task=origin_task, origin_actor=origin_actor,
+                                reason=reason or f"scratchpad ({source or 'absorb'})")
         entries.append({**f, "source": str(source or "").strip(), "stamp": stamp_cache[f["file"]],
-                        "at": _now()})
+                        "at": _now(), "record_id": rec["id"]})
         seen.add(key)
         added += 1
     evicted = 0
@@ -154,21 +164,32 @@ def _entry_stale(entry: dict, root: Path) -> tuple:
 
 
 def select(gdir: Path, root: Path, goal: str, paths=None, *, cap: int = DEFAULT_SCRATCHPAD_TOKENS) -> tuple:
-    """The findings a dispatch may receive: fresh only, relevant to this subtask.
+    """The findings a dispatch may receive: fresh, trusted and relevant to this subtask.
 
     Returns ``(pack, stale)``: ``pack`` is ``None`` when nothing fresh and relevant exists;
     ``stale`` lists the refused entries (``{"file", "line", "claim", "reason"}``) so the caller
     records why they were not fed. ``cap <= 0`` returns ``(None, [])`` and reads nothing.
     Selection reuses :func:`evidence.rank`; path overlap with ``paths`` is a deterministic
-    pre-filter (entries touching a declared file rank first, in insertion order)."""
+    pre-filter (entries touching a declared file rank first, in insertion order).
+
+    Step 3: an entry is fed only when its provenance record is ``promoted`` (or it predates
+    provenance) -- provisional and revoked findings never reach a dispatch."""
     cap = int(cap or 0)
     if cap <= 0:
         return None, []
+    from . import provenance
+
+    known = provenance.index(root)
     entries = [e for e in load(gdir).get("entries") or [] if isinstance(e, dict) and e.get("file")]
     if not entries:
         return None, []
     fresh, stale = [], []
     for e in entries:
+        if not provenance.usable_pid(root, e.get("record_id"), known=known):
+            trust = known.get(str(e.get("record_id")))
+            stale.append({"file": e["file"], "line": e.get("line"),
+                          "claim": E._one_line(e.get("claim"), 80), "reason": f"trust:{trust}"})
+            continue
         is_stale, why = _entry_stale(e, root)
         if is_stale:
             stale.append({"file": e["file"], "line": e.get("line"),

@@ -81,6 +81,17 @@ def export(ctx: Ctx, a) -> Result:
     else:
         raise AKError("evidence export needs --group or --task", "", "agentkit evidence export --group GID",
                       code="AK-USAGE")
+    # Step 3: stamp each row with the trust it holds in THIS tree before it leaves. A provisional
+    # or revoked finding is exported as such; the import gate then refuses it. Legacy rows (no
+    # record) are promoted history and carry no trust field, staying importable.
+    from . import provenance
+
+    known = provenance.index(ctx.root)
+    for row in rows:
+        if isinstance(row, dict) and row.get("record_id"):
+            trust = known.get(str(row["record_id"]))
+            if trust is not None:
+                row["trust"] = trust
     corpus = E.export_corpus(source, rows, ctx.root)
     data = {"source": source, "entries": len(corpus["entries"]), "stale_at_export": len(E.stale_entries(corpus, ctx.root))}
     if getattr(a, "out", None):
@@ -108,11 +119,18 @@ def import_(ctx: Ctx, a) -> Result:
             code="AK-EVIDENCE-STALE", data={"stale": stale[:12], "source": str(src.name)})
     target = str(getattr(a, "into", "") or "")
     kind, _, name = target.partition(":")
+    # Step 3: the corpus source (group:<gid> or task:<tid>) is the origin of the findings it
+    # carries, so a later reversal is traceable. A corpus entry is imported only when its own
+    # provenance is promoted (or it predates provenance); the gate lives in check_corpus.
+    origin = str(corpus.get("source") or "")
+    origin_task = origin.split(":", 1)[1] if ":" in origin else (origin or None)
     if kind == "group" and name:
         gdir = G.group_dir(name)
         state = G.load_state(name)
         cap = int(group_settings(ctx.config)["scratchpad_tokens"])
-        res = S.absorb(gdir, entries, cap=cap, root=ctx.root, source=f"import:{corpus.get('source') or src.name}")
+        res = S.absorb(gdir, entries, cap=cap, root=ctx.root, source=f"import:{corpus.get('source') or src.name}",
+                       origin_task=origin_task, origin_actor="system", ctx=ctx,
+                       reason=f"evidence import into group:{name}")
         if res.get("disabled"):
             raise AKError("the group scratchpad is off ([groups] scratchpad_tokens = 0)",
                           "imported facts would go nowhere", "set [groups] scratchpad_tokens in .agentkit/config.toml",

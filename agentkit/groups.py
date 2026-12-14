@@ -1137,7 +1137,15 @@ def _absorb_scratchpad(state: dict, sid: str, root: Path, gdir: Path, settings: 
             rows, _dropped = E.normalize_findings(notes)
     if not rows:
         return None
-    res = S.absorb(gdir, rows, cap=cap, root=root, source=sid)
+    # Step 3: the subtask's task is the origin of these findings. This absorb runs only in the
+    # ACCEPT branch (its task was just accepted through decide), so the entries are authored by
+    # that acceptance and born promoted; the origin task is kept so a later human reversal can
+    # revoke them. The trust gate in ``scratchpad.select`` still refuses any provisional or
+    # revoked entry, whoever wrote it.
+    origin = (state["subtasks"][sid].get("task_id") or "").strip() or None
+    res = S.absorb(gdir, rows, cap=cap, root=root, source=sid,
+                   origin_task=origin, origin_actor="system", ctx=root,
+                   reason=f"accepted subtask {sid}")
     if res.get("added") or res.get("evicted"):
         state["subtasks"][sid]["scratchpad"] = {**res, "cap": cap}
         _event(gdir, "scratchpad_absorbed", subtask=sid, added=res.get("added"),
