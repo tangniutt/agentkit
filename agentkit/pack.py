@@ -184,10 +184,6 @@ class Packed:
     reminder: str = ""          # decisions + procedures L0 list for mid-task reminders (builtin worker)
 
 
-def _norm_hash(text: str) -> str:
-    return hashlib.sha256(" ".join(str(text).lower().split()).encode("utf-8")).hexdigest()[:16]
-
-
 def _clean(text: str) -> str:
     """Strip trailing spaces and collapse runs of blank lines; never rewrites content."""
     lines = [ln.rstrip() for ln in str(text).splitlines()]
@@ -801,6 +797,16 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
         manifest["resume"]["dispatch_context"] = estimate(seam_text)
     text = (rp + "\n\n" if rp else "") + (snap + "\n\n" if snap else "") + \
         (seam_text + "\n\n" if seam_text else "") + head + body
+    # Step 4: the resume zone has the same problem the brief had -- the resume pack, the retry
+    # snapshot, the seam text and the diff each restate status / outcome / changed files. One
+    # arbiter pass at line granularity drops a later component's line when an earlier component
+    # already carries that fact (verbatim modulo case/space, or the same file list). Order is
+    # preserved, so the render stays prefix-stable; nothing is reworded, only omitted.
+    text = _resume_dedup(
+        [("resume_pack", rp), ("retry_snapshot", snap), ("dispatch_context", seam_text),
+         ("body", head + body)], manifest,
+        (rp + "\n\n" if rp else "") + (snap + "\n\n" if snap else "") +
+        (seam_text + "\n\n" if seam_text else "") + head + body)
     if estimate(text) > budget:
         note = "\n(truncated by the resume budget" + (f"; full diff: git diff {t['base']}" if t.get("resumes")
                                                       else "") + ")"
@@ -811,6 +817,26 @@ def _resume_text(t: dict, backend: str, wt: Path, d: Path, budget: int, manifest
         manifest["resume"]["truncated"] = True
     manifest["resume"]["tokens"] = estimate(text)
     return text, diff
+
+
+def _resume_dedup(parts: list, manifest: dict, fallback: str) -> str:
+    """Join the resume components through the arbiter's cross-component rule.
+
+    Structural step 4 for the volatile zone: the resume pack, the retry snapshot, the seam text
+    and the diff body render in a fixed order, so the first component to state a fact keeps it
+    and a later restatement is dropped (recorded in ``manifest["resume"]["dedup"]``). The rule
+    itself lives in :func:`agentkit.arbiter.join_blocks` -- the same one the dispatcher uses for
+    handover/evidence/snapshot, so both paths dedup the same way. With nothing to drop the
+    original concat is returned unchanged."""
+    from . import arbiter as A
+
+    text, dropped = A.join_blocks(parts)
+    if not dropped:
+        return fallback
+    resume = manifest.get("resume")
+    if isinstance(resume, dict):
+        resume["dedup"] = {"dropped": len(dropped), "lines": dropped[:10]}
+    return text
 
 
 def _retry_snapshot_text(t: dict, d: Path, budget: int) -> str:
@@ -853,23 +879,28 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         manifest["tokens"]["total"] = sum(manifest["tokens"]["by_zone"].values())
         return Packed(brief_txt, resume_txt, manifest)
 
+    # Structural step 4: zones propose, the arbiter disposes. It runs once, at the end, over
+    # every zone's selection output -- one global pass can see duplicates a per-zone pass cannot.
+    from . import arbiter as A
+
     budget = st["budget"]
+    # The global cap is the sum of the partitions that actually render (tools only when its zone
+    # is active); zone caps below remain the per-zone proposals.
+    brief_zones = ("project", "skills", "docs", "decisions", "procedures", "memory", "tools")
+    global_budget = sum(budget[z] for z in brief_zones
+                        if z in budget and (z != "tools" or tools_zone_active(t)))
+    arb = A.Arbiter(budget=global_budget,
+                    zone_caps={z: budget[z] for z in brief_zones if z in budget},
+                    must_reserve=st["must_tokens"] or 0)
     ctx = Ctx(root=root, cwd=root)
     goal = str(t.get("goal_original") or t.get("goal") or "") + "\n" + str(t.get("goal_summary_en") or "")
     resume_txt, diff = _resume_text(t, backend, wt, d, budget["resume"], manifest)
     touched = touched_paths(t, diff)
-    seen_hash: set = set()
 
+    # Zones below only *propose* items; the arbiter decides which earn the brief. `dedup` is now
+    # the seam that used to drop exact hash copies inline -- the arbiter owns that call globally.
     def dedup(items: list) -> list:
-        out = []
-        for it in items:
-            h = _norm_hash(it.text)
-            if h in seen_hash:
-                manifest["dropped"].append({"zone": it.zone, "id": it.id, "tokens": it.tokens, "reason": "duplicate"})
-                continue
-            seen_hash.add(h)
-            out.append(it)
-        return out
+        return list(items)
 
     zones: dict = {}
     # project: AGENTS.md / CLAUDE.md head (the rules the repo itself states)
@@ -959,17 +990,28 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
     rest = [m for m in mems if m["id"] not in used_ids]
     if rest:
-        room = budget["memory"] - sum(i.tokens for i in zones["memory"])
-        lines, cut = [], 0
+        # Room left after the earlier memory items is a budget, not a per-line test: every index
+        # line must fit *cumulatively*, exactly as the pre-arbiter one-line index did. Otherwise a
+        # long list of small lines (each individually under `room`) blows the zone open.
+        room = max(budget["memory"] - sum(i.tokens for i in zones["memory"]), 60)
+        index_cut = 0
+        hint = "Other entries (read one with: agentkit memory show ID):"
+        zones["memory"].append(Item("memory", "index:hint", hint, 0.0, True, "L0"))
+        listed: list = []
         for m in rest:
             ln = _entry_l0(m)
-            if estimate("\n".join(lines + [ln])) > max(room, 60):
-                cut += 1
+            if estimate("\n".join(listed + [ln])) > room:
+                index_cut += 1
                 continue
-            lines.append(ln)
-        hint = "Other entries (read one with: agentkit memory show ID):"
-        zones["memory"].append(Item("memory", "index", hint + "\n" + "\n".join(lines) +
-                                    (f"\n(+{cut} more: agentkit memory list)" if cut else ""), must=True, level="L0"))
+            listed.append(ln)
+            # One proposal per index line (step 4): the arbiter decides line by line, so a
+            # machine-maintained outcome/model-stats/task-failures line earns no slot while the
+            # manager/human entries stay listed. They remain reachable via `agentkit memory show`.
+            zones["memory"].append(Item("memory", f"index:{m['id']}", ln, 0.0, True, "L0",
+                                        str(m.get("source") or "")))
+        if index_cut:
+            zones["memory"].append(Item("memory", "index:more",
+                                        f"(+{index_cut} more: agentkit memory list)", 0.0, True, "L0"))
 
     # C-26 WP1: the tools zone. Only tasks with a tool-scoped grant get one, so every task that
     # does not use the new flags packs exactly as before (P5 byte-identical invariant).
@@ -998,6 +1040,46 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         if settings(cfg).get("tools_deferred") and tools_sel["mode"] != "all":
             manifest["tools"]["deferred"] = True
             manifest["tools"]["directory"] = tool_directory(cfg, t, root)
+
+    # ---------------------------------------------------------------- arbiter (step 4)
+    # Every zone above proposed items; nothing is rendered directly. One pass decides, across
+    # zones, what earns context. The manifest is rewritten from the verdict, not appended to:
+    # `_fill` wrote rows for what it proposed, and a proposal the arbiter then dropped (duplicate,
+    # budget, trust, index noise) must not survive as a phantom "kept" row -- the roll-up in
+    # `must_inject` is only trustworthy if `kept` is exactly what renders.
+    cands = []
+    try:
+        from . import provenance
+
+        trust_table = provenance.index(ctx)
+    except Exception:  # noqa: BLE001 -- a provenance read must never break context assembly
+        trust_table = {}
+    for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "tools"):
+        for it in zones.get(z) or []:
+            index_line = z == "memory" and it.id.startswith("index:")
+            cands.append(A.Candidate(it, trust=_trust_of(ctx, it, trust_table),
+                                     index_line=index_line, origin=str(it.source or "")))
+    verdict = arb.run(cands)
+    admitted_ids = {id(c.item) for c, _ in verdict.admitted}
+    must_over = {(d.zone, d.key) for d in verdict.log
+                 if d.admitted and d.reason == "must-over-budget"}
+    kept_rows = []
+    for it in (c.item for c, _ in verdict.admitted):
+        row = {"zone": it.zone, "id": it.id, "tokens": it.tokens, "level": it.level,
+               "must": bool(it.must)}
+        if it.must and (it.zone, it.id) in must_over:
+            row["over_budget"] = True
+        kept_rows.append(row)
+    manifest["kept"] = kept_rows
+    # `dropped` keeps what the zone fill already refused (never proposed, so the arbiter never
+    # saw it) plus what the arbiter refused; each proposed item already has one decision row.
+    manifest["dropped"] = list(manifest["dropped"]) + [
+        {"zone": d.zone, "id": d.key, "tokens": d.tokens, "reason": d.reason}
+        for d in verdict.log if not d.admitted]
+    manifest["arbiter"] = verdict.summary()
+    manifest["arbiter_decisions"] = [d.row() for d in verdict.log]
+    zones = {z: [c.item for c, _ in verdict.admitted if c.item.zone == z]
+             for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "tools")}
 
     # render: stable zones first (cache-friendly), volatile last; goal/checks live in the backend frame
     titles = {"project": "PROJECT RULES", "skills": "MOUNTED SKILLS (binding for this task)",
@@ -1034,7 +1116,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # C-26 WP4: the manifest-level must-inject marking. Same rows the audit proved are already
     # written per item; this only rolls them up so a reader sees it without walking `kept`.
     manifest["must_inject"] = _must_rollup(manifest, budget, st["must_tokens"])
-    reminder = _reminder(zones)
+    reminder = _reminder(zones, brief=brief_txt)
     if reminder:
         manifest["reminder_tokens"] = estimate(reminder)
     return Packed(brief_txt, resume_txt, manifest, reminder)
@@ -1066,18 +1148,56 @@ def _tools_items(cfg: dict, task: dict, selection: dict, root, backend: str = ""
     return [item]
 
 
-def _reminder(zones: dict) -> str:
-    """L0 lines of the binding zones, <= REMINDER_TOKENS (C-22 5.3)."""
-    lines = []
+def _trust_of(ctx, it: Item, table: Optional[dict] = None) -> Optional[str]:
+    """The provenance trust of one proposed item, read from the ledger; never overridden.
+
+    Only persistent worker output has a record (memory entries, pages, scratchpad findings);
+    project/skill/doc content and owner rules are owner-controlled or repo-checked, and an
+    entry with no record is legacy-like and passes. Step 3 gates already refuse provisional
+    output before it is proposed; the arbiter re-checks as the last word.
+
+    ``table`` is one ``provenance.index(ctx)`` read shared across every candidate, so an N-entry
+    memory does not pay N store reads and N lock acquisitions per build."""
+    try:
+        from . import provenance
+
+        zone, key = it.zone, it.id
+        kind = None
+        if zone in ("decisions", "procedures", "memory"):
+            kind = "memory"
+        elif zone == "scratchpad":
+            kind = "scratchpad"
+        if kind is None or not key:
+            return None
+        mid = key.replace("page:", "", 1) if key.startswith("page:") else key
+        if table is not None:
+            return table.get(provenance._pid(kind, mid))
+        rec = provenance.get(ctx, kind, mid)
+        return (rec or {}).get("trust")
+    except Exception:  # noqa: BLE001 -- a provenance read must never break context assembly
+        return None
+
+
+def _reminder(zones: dict, brief: str = "") -> str:
+    """L0 lines of the admitted binding zones, <= REMINDER_TOKENS (C-22 5.3).
+
+    Step 4: built from the arbiter's admitted decisions/procedures only, and carrying the delta
+    -- the binding subject plus any body the brief does not already print verbatim
+    (``arbiter.reminder_delta``). The brief stays in context for the whole task, so a reminder
+    that repeats it line for line pays twice for the same fact."""
+    from . import arbiter as A
+
+    entries, text = [], ""
     for z in ("decisions", "procedures"):
         for it in zones.get(z) or []:
             first = it.text.splitlines()[0].lstrip("#- ").strip()
             body = " ".join(it.text.splitlines()[1:2]).strip()
-            line = f"- {first}" + (f": {body[:140]}" if body else "")
-            if estimate("\n".join(lines + [line])) > REMINDER_TOKENS:
-                return "\n".join(lines)
-            lines.append(line)
-    return "\n".join(lines)
+            entries.append((first, body[:140]))
+            text = A.reminder_delta(entries, brief)
+            if estimate(text) > REMINDER_TOKENS:
+                entries.pop()
+                return A.reminder_delta(entries, brief)
+    return text
 
 
 def write_manifest(d: Path, manifest: dict) -> Path:

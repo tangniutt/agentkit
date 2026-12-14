@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.7 — 2026-12-15
+
+Structural step 4: context arbiter (`agentkit/arbiter.py`, new). Zones propose, the arbiter disposes: every context item that reaches a worker brief is admitted by one decision point, with the decision logged in the pack manifest. Built by direct Claude Code sessions under manager supervision (owner paused agentkit-dispatch dogfood for its own development on 2026-12-14).
+
+- **Rules in order.** (a) Trust gate: provisional/revoked provenance never admitted. (b) Must items (goal, acceptance, pinned, AGENTS.md head) always admitted; a global must overrun is flagged `must-over-budget`, never silently trimmed. (c) Cross-zone near-duplicate suppression (normalized-line + word-shingle, deterministic; keep higher-trust/score/specific, drop with reason; a component's first line is its structural label and is never swallowed). (d) Index-noise cut: auto-maintained outcome/model-stats/task-failures index lines are not admitted as index (still reachable via recall). (e) Reminder carries only the delta vs the brief. (f) Global budget by score density; zone budgets become caps; stable-prefix order preserved; same inputs produce byte-identical packs.
+- **Measured, not asserted.** `eval/dup_measure.py` (new, fixed fixture, no model) on the same fixture pre/post: fresh pack 316 -> 210 tokens, index noise 106 -> 0, shingle-dup share 0.183 -> 0, reminder-dup 1.0 -> 0; retry 554 -> 409; group_child 499 -> 393.
+- **Inventory test is the teeth.** `tests/test_arbiter.py` (39 tests): a context source bypassing the arbiter fails (17 failures under mutation), disabling near-dup/trust-gate/index-noise each fails its counterpart; suite errors at import on pristine 0.3.6. Full suite on InstaBox 1629 passed / 1 pre-existing env failure / 99 skipped (0.3.6 baseline 1590/1/99, delta exactly the 39 new); targeted arbiter/provenance/executor/statemachine 98 passed (manager re-ran).
+- Known next: single-task and group-task flows unify into one pipeline (a group is multiple single tasks, concurrent) with an explore brake — owner direction 2026-12-15.
+
 ## 0.3.6 — 2026-12-14
 
 Structural step 3: provenance + trust (`agentkit/provenance.py`, new). Worker output is untrusted by default; only a clean pass or a human acceptance promotes it — and now that fact lives in one record for every kind of persistent output, not in per-kind "provisional" conventions. Steps 1 and 2 made task state and execution structural; this makes trust structural.

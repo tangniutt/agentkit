@@ -362,7 +362,15 @@ def prepare_dispatch(ctx: dict, context: Optional[str] = None, *,
         if estimate(text) > 0:
             parts.append(text)
             snap_meta = {"tokens": estimate(text)}
-    text = "\n\n".join(p for p in parts if p)
+    # Structural step 4: the seam is the other place where the same fact arrives twice -- the
+    # parent handover, an evidence pack, the group scratchpad and a retry snapshot all name the
+    # same files/verdicts. One cross-component rule (the arbiter's `join_blocks`) keeps the first
+    # statement in render order and records what it dropped. With no duplicate the joined text is
+    # the plain concatenation it always was, byte for byte.
+    from . import arbiter as A
+
+    text, seam_dups = A.join_blocks([(f"part{i}", p) for i, p in enumerate(parts) if p])
+    dropped.extend({"source": "dedup", **row} for row in seam_dups)
     pack = {
         "text": text,
         "reference": None,
