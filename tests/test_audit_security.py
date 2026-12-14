@@ -84,11 +84,11 @@ class _FakeTasks:
         self.created, self.decided, self._n = [], [], 0
         self.records = {}
 
-    def create(self, ctx, a):
+    def create(self, ctx, a, **extra):
         self._n += 1
         tid = f"t{self._n:06x}"
         rec = {"id": tid, "status": "queued", "goal": a.goal, "checks": a.check, "allow": a.allow,
-               "model": getattr(a, "model", None), "tokens": 0}
+               "model": getattr(a, "model", None), "tokens": 0, **extra}
         self.created.append(rec)
         self.records[tid] = rec
         return {"id": tid, "status": "queued", "deduped": False, "budget": {}}

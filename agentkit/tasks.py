@@ -1275,7 +1275,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
     are whitelisted here so a typo cannot silently land in task.json."""
     from . import images as I, models as M
 
-    allowed = {"dispatch_context", "dispatch_estimate"}
+    allowed = {"dispatch_context", "dispatch_estimate", "dispatch_explore", "dispatch_first_edit",
+               "dispatch_role"}
     unknown = sorted(set(extra) - allowed)
     if unknown:
         raise AKError(f"unknown create field(s): {', '.join(unknown)}", f"allowed: {', '.join(sorted(allowed))}",
@@ -1379,6 +1380,31 @@ def create(ctx: Ctx, a, **extra) -> dict:
         if spec.key_env and not os.environ.get(spec.key_env):
             raise AKError(f"environment variable {spec.key_env} is not set", f"model '{spec.name}' reads its key from it",
                           f"export {spec.key_env}=...  then  agentkit model test {spec.name}")
+    # One pipeline (owner 2026-12-15): a single task is a group of one. Unless the caller already
+    # prepared context through the seam (a group/plan dispatch hands its own), this dispatch goes
+    # through the SAME ``dispatch.prepare_single`` a group child's preparation uses: the explore
+    # trigger (a pre-read when paths are empty or over the limit), the fresh/stale evidence rule,
+    # and the one prepare_dispatch -> resume zone. The worker never re-reads from zero.
+    prepared = None
+    if not extra.get("dispatch_context") and _pack.enabled(cfg):
+        # ([pack] enabled=false keeps the 0.2.9 assembly byte-for-byte: there is no resume zone
+        # for a seam section to ride, so a seam-prepared context would be lost, not delivered.)
+        from . import dispatch as _dispatch_seam
+
+        try:
+            prepared = _dispatch_seam.prepare_single(
+                root, cfg, goal=goal_text, declared_paths=a.allow or [], role="write",
+                pinned_channel=str(model_name or ""))
+        except Exception:  # noqa: BLE001 -- preparation must never block a dispatch
+            prepared = None
+    if prepared:
+        applied = {}
+        if prepared["pack"]["text"]:
+            applied = {"dispatch_context": prepared["pack"]["text"],
+                       "dispatch_estimate": _dispatch_seam.estimate_record(prepared["pack"])}
+        applied = {**applied, "dispatch_explore": prepared["explore"], "dispatch_first_edit": True,
+                   "dispatch_role": prepared["role"]}
+        extra = {**extra, **applied}
     attachment_specs = I.inspect_attachments(root, list(getattr(a, "attach", None) or []))
     if attachment_specs and (backend != "builtin" or not spec.vision):
         raise AKError("model or backend does not support image attachments",
@@ -1502,6 +1528,16 @@ def create(ctx: Ctx, a, **extra) -> dict:
             t["dispatch_context"] = str(extra["dispatch_context"])[:20000]
         if isinstance(extra.get("dispatch_estimate"), dict):
             t["dispatch_estimate"] = dict(extra["dispatch_estimate"])
+        if isinstance(extra.get("dispatch_explore"), dict):
+            t["dispatch_explore"] = dict(extra["dispatch_explore"])
+        if extra.get("dispatch_first_edit"):
+            # Files-first default: the pack states the first-edit expectation structurally (a
+            # must-zone line), never as per-brief prose. Only a seam-prepared dispatch gets it.
+            t["dispatch_first_edit"] = True
+        if extra.get("dispatch_role"):
+            # The worker's dispatch role (write|readonly|explore|review): the zero-edit brake only
+            # presses a write worker; a readonly helper is not expected to edit.
+            t["dispatch_role"] = str(extra["dispatch_role"])
         if reviewer:
             t["reviewer"] = reviewer
         from . import sandbox as S
@@ -1773,6 +1809,10 @@ def run_task(root: Path, tid: str) -> None:
     if backend == "builtin" and packed.reminder:   # C-22 5.3 (external backends cannot take mid-task messages)
         worker.reminder = packed.reminder
         worker.reminder_rounds = _pack.settings(cfg).get("reminder_rounds")
+    if backend == "builtin":
+        # One-pipeline mid-run steer (owner 2026-12-15): the same delta-only delivery channel as
+        # the zero-edit brake. Only a built-in worker can take a message mid-task.
+        worker.steer_poll = lambda: _take_midrun_steering(root, tid)
     if t.get("resumes"):
         events.emit("resumed", step=worker.rounds, resume=t["resumes"])
     code = None
@@ -2884,12 +2924,40 @@ def steer(root: Path, tid: str, text: str) -> dict:
         raise AKError("steer needs text", "", "agentkit task steer ID 'constraint'", code="AK-USAGE")
     with locked(root):
         t = load(root, tid)
-        if t["status"] not in {"queued", "paused", "interrupted", "stopped"}:
-            raise AKError(f"task {tid} is {t['status']}", "steer is allowed before start or while paused", None, code="AK-TASK-STATE")
+        if t["status"] not in {"queued", "paused", "interrupted", "stopped", "running"}:
+            raise AKError(f"task {tid} is {t['status']}", "steer is allowed before start, while paused, "
+                          "or mid-run on a built-in worker", None, code="AK-TASK-STATE")
         t["goal"] = t["goal"] + "\nSTEER: " + text
         t.setdefault("steering", []).append(text)
+        if t["status"] == "running" and str(t.get("backend") or "builtin") == "builtin":
+            # One-pipeline mid-run steer (owner 2026-12-15): the running built-in worker polls
+            # this queue and delivers each item as one append-only user message on its next turn
+            # -- the same channel the zero-edit brake uses. External backends cannot take a
+            # mid-run message; for them the goal edit above is all there is (unchanged behaviour).
+            pending = list(t.get("midrun_steering") or [])
+            if text not in pending:
+                pending.append(text)
+            t["midrun_steering"] = pending
         save(root, t)
     return {"id": tid, "status": t["status"], "steering": t["steering"][-3:]}
+
+
+def _take_midrun_steering(root: Path, tid: str) -> list:
+    """Pop the steers a manager queued for a RUNNING built-in worker. Called by the worker loop.
+
+    The record is the channel: ``task steer`` on a running built-in appends under the task lock,
+    and the worker takes them here between turns. Entries are removed as they are taken, so a
+    steer is delivered exactly once. Never raises: a missing/locked record simply yields []."""
+    try:
+        with locked(root):
+            t = load(root, tid)
+            pending = [str(x) for x in (t.get("midrun_steering") or []) if str(x).strip()]
+            if pending:
+                t["midrun_steering"] = []
+                save(root, t)
+            return pending
+    except Exception:  # noqa: BLE001 -- the steer channel must never break the worker loop
+        return []
 
 
 def _approve_mcp_request(t: dict, question: dict, text: str, cfg: dict) -> dict:

@@ -99,6 +99,13 @@ STYLE_MIN_FILES = 40       # auto style: repos with at least this many tracked f
 STYLE_AFTER_CHARS = 4000   # auto style: otherwise append it once the transcript beyond the prefix is this long
 STUCK_ROUNDS = 25          # no-progress rounds before the worker is stopped as stuck (anti-loop guard)
 EXPLORE_LIMIT = 13         # rounds without any edit before the explore nudge (hard stop 3 rounds later)
+ZERO_EDIT_BRAKE = 25       # tool calls without a file edit before ONE steering reminder (owner: 2026-12-15)
+EDIT_TOOLS = frozenset({"edit", "create", "delete", "rename"})   # a call that is a file edit
+BRAKE_ROLES = frozenset({"write"})  # the brake is for write workers; an explore worker must not be pushed to edit
+BRAKE_TEXT = ("Brake: you have made {n} tool calls without a single file edit. Stop surveying: open the "
+              "1-3 files your goal names and make the first edit now (a small complete change beats more "
+              "reading). This is a reminder, not a stop.")
+
 
 STYLE_TERSE = """- Output style: terse; text between tool calls at most one short sentence. Keep code, paths, errors exact.
 - Tool results are compressed: old ones become one-line [aged] summaries, repeats say same_as_turn; run again
@@ -275,6 +282,22 @@ class Worker:
         self.stuck_explicit = "stuck_rounds" in cfg
         self.stuck_rounds = int(cfg["stuck_rounds"]) if self.stuck_explicit else STUCK_ROUNDS
         self.explore_limit = int(cfg.get("explore_limit", EXPLORE_LIMIT))
+        # One-pipeline zero-edit brake (owner 2026-12-15): N tool calls with no file edit -> ONE
+        # steering reminder. 0 disables it. It never stops the worker; the no-progress token-burn
+        # guard below is unchanged and stays the only stop.
+        self.zero_edit_brake = int(cfg.get("zero_edit_brake", ZERO_EDIT_BRAKE) or 0)
+        self.tool_calls = 0
+        self._braked = False
+        # A readonly helper (explore/review/readonly) is not expected to write; the brake only
+        # presses a write worker. ``dispatch_role`` is set by the single/group dispatch seam.
+        self.role = str(task.get("dispatch_role") or task.get("role") or "write")
+        # The mid-run steer channel. A manager's steer message is delivered the same way the brake
+        # is: one append-only user message on the worker's next turn (delta only, never a rewrite).
+        self.steers: list = []
+        self._steer_queued = 0
+        # A caller (tasks.run_task) sets this to a poll function that returns steers queued for
+        # this task while it runs; the loop drains it on every turn through the same channel.
+        self.steer_poll: Optional[Callable[[], list]] = None
         self.check_commands = [str(c) for c in (task.get("checks") or []) if str(c).strip()]
         self.same_error_limit = int(cfg.get("same_error_limit", 3))
         self.max_format_errors = int(cfg.get("max_format_errors", 3))
@@ -334,6 +357,15 @@ class Worker:
         from .backends import builtin_capabilities
 
         return builtin_capabilities()
+
+    def steer(self, text: str) -> None:
+        """Queue one management steer for the next turn (the brake's own delivery channel).
+
+        Append-only: the next loop turn adds a single user message, so the cached prefix is never
+        rewritten. Empty text is ignored. The stop still belongs to budgets and the stall guards."""
+        text = " ".join(str(text or "").split())
+        if text:
+            self.steers.append(text)
 
     # ---------------------------------------------------------- helpers
     def stats(self) -> dict:
@@ -635,6 +667,27 @@ class Worker:
             self.cc.age(self.messages)  # C-08 progressive aging (batched; never touches the prefix)
             self._maybe_late_style()
             self.maybe_compact()
+            # One-pipeline steer channel (owner 2026-12-15): a queued manager steer rides exactly
+            # the same append-only delivery as the zero-edit brake below. Delta only; never a stop.
+            if self.steer_poll is not None:
+                try:
+                    for text in self.steer_poll() or []:
+                        self.steer(text)
+                except Exception:  # noqa: BLE001 -- the channel must never break the loop
+                    pass
+            while self._steer_queued < len(self.steers):
+                text = self.steers[self._steer_queued]
+                self._steer_queued += 1
+                self._add({"role": "user", "content": "STEER from the manager: " + text})
+                self._ev("steer", "worker", what=f"round {self.rounds + 1}")
+            # Zero-edit brake: N tool calls, not one of them a file edit -> ONE steering reminder.
+            # It fires once, never stops the worker, and the no-progress guard keeps its own budget.
+            if self.zero_edit_brake and not self._braked and self.tool_calls >= self.zero_edit_brake \
+                    and not changed_once and self.role in BRAKE_ROLES:
+                self._braked = True
+                self._add({"role": "user", "content": BRAKE_TEXT.format(n=self.tool_calls)})
+                self._ev("zero_edit_brake", "worker", what=f"round {self.rounds + 1}",
+                         tool_calls=self.tool_calls, limit=self.zero_edit_brake)
             if self.budget_tokens and self.tokens_in + self.tokens_out + self.est_tokens() > self.budget_tokens:
                 return Outcome("stopped", "token budget would be exceeded by the next call", stopped="budget")
             reminder = getattr(self, "reminder", None)
@@ -751,6 +804,8 @@ class Worker:
             saw_plan = False
             for tc, name, args in prepared:
                 self.item_id = str(tc.get("id") or self.item_id)
+                # the zero-edit brake counts tool calls without a file edit; an edit resets it
+                self.tool_calls = 0 if name in EDIT_TOOLS else self.tool_calls + 1
                 stop = self.check_stop()
                 if stop:
                     # still answer the call so the transcript stays well-formed

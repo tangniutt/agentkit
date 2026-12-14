@@ -481,11 +481,13 @@ class _FakeTasks:
         self._n = 0
         self.records = {}
 
-    def create(self, ctx, a):
+    def create(self, ctx, a, **extra):
+        # ``extra`` is the dispatch seam's structural record (dispatch_context, dispatch_role, ...)
+        # -- the real ``tasks.create`` signature already takes it.
         self._n += 1
         tid = f"t{self._n:06x}"
         rec = {"id": tid, "status": "queued", "goal": a.goal, "checks": a.check, "allow": a.allow,
-               "model": getattr(a, "model", None), "tokens": 0, "created": time.time()}
+               "model": getattr(a, "model", None), "tokens": 0, "created": time.time(), **extra}
         self.created.append(rec)
         self.records[tid] = rec
         return {"id": tid, "status": "queued", "deduped": False, "budget": {}}
@@ -646,11 +648,11 @@ def test_a_failed_subtask_is_not_dispatched_again(tmp_path, group_home, fake_tas
 
     calls = []
 
-    def flaky(ctx, a):
+    def flaky(ctx, a, **extra):
         calls.append(a.goal)
         if len(calls) == 1:
             raise AKError("model endpoint refused", "", None, code="AK-MODEL-NETWORK")
-        return fake_tasks.create(ctx, a)
+        return fake_tasks.create(ctx, a, **extra)
 
     from agentkit import tasks
 
@@ -671,7 +673,7 @@ def test_dispatch_failure_marks_the_subtask_failed(tmp_path, group_home, fake_ta
 
     from agentkit import groups as GG
 
-    def refuse(ctx, a):
+    def refuse(ctx, a, **extra):
         raise AKError("direct mode: no worker model configured", "", None, code="AK-MODEL-NONE")
 
     from agentkit import tasks

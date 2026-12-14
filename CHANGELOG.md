@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.8 — 2026-12-15
+
+One pipeline: single task = group of one (owner direction 2026-12-15 — a group is just multiple single tasks running concurrently). Explore pre-read, evidence, the dispatch seam and files-first were group/plan-only, so single-task workers re-read the codebase from zero; now every dispatch runs the same preparation. Built by a direct Claude Code session under manager supervision.
+
+- **Same preparation for every dispatch.** Single-task dispatch routes through `dispatch.prepare_dispatch` like groups/plans, the `evidence.needs_explore` rule decides an explore pre-read, and the fresh staleness-stamped evidence pack is admitted through the arbiter. What remains group-only is only multi-member: dependency order, joint budget allocation, choosing which sibling's handover to route, shared scratchpad lifecycle (its feeding path is shared).
+- **Explore brake.** `[worker] zero_edit_brake` (default 25, `0` off): N tool calls with no edit/create/delete/rename injects exactly one steering reminder on the next turn and records the event; resets on edit, write role only, never stops anything.
+- **Mid-run steer channel.** `agentkit task steer` on a running built-in task now lands as one manager message on the next turn, delivered exactly once (external backends unchanged; finished tasks still raise `AK-TASK-STATE`).
+- **Files-first default.** Seam-prepared dispatches carry a must-zone first-edit line structurally; plain packs without the flag are byte-unchanged.
+- Verification: 15 new tests in `tests/test_one_pipeline.py` (11 fail on pristine 0.3.7; dummy seam bypass fails 3; brake disabled fails its test — worker sabotage, manager re-ran targeted 161 passed); box full suite 1644P/1F/99S (0.3.7 baseline 1629/1/99, delta exactly the 15 new); manual budgets hold (overview 1719, `--all` 4946).
+
 ## 0.3.7 — 2026-12-15
 
 Structural step 4: context arbiter (`agentkit/arbiter.py`, new). Zones propose, the arbiter disposes: every context item that reaches a worker brief is admitted by one decision point, with the decision logged in the pack manifest. Built by direct Claude Code sessions under manager supervision (owner paused agentkit-dispatch dogfood for its own development on 2026-12-14).

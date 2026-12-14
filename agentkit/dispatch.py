@@ -393,6 +393,119 @@ def prepare_dispatch(ctx: dict, context: Optional[str] = None, *,
 context = dispatch_context
 
 
+# ---------------------------------------------------------------- one pipeline: a single task is a group of one
+#
+# Owner direction (2026-12-15): a single task and a group member take the SAME preparation path.
+# A group differs only by having several members with a dependency order, one shared
+# scratchpad/budget pool and concurrency. So the single-task path gets, through this module:
+#   * the ``evidence.needs_explore`` rule (no evidence and paths empty or > limit -> pre-read),
+#   * a fresh, staleness-stamped pre-read pack when it fires, admitted into the SAME resume zone
+#     through :func:`prepare_dispatch` (the arbiter's cross-component dedup included),
+#   * the same refusal of a stale pack a group child gets (never admitted, always recorded).
+# The pre-read is deterministic and offline (the repo's own chunk index), never a model call: a
+# single task has no explore worker to run, so the cheapest honest explore is the local index.
+
+SINGLE_PRE_READ_FINDINGS = 12     # findings one pre-read may carry
+SINGLE_PRE_READ_FILES = 600       # cap of files indexed by a pre-read (big repos: sorted head)
+PRE_READ_SOURCE = "pre-read"
+
+
+def _pre_read(root: Path, goal: str, declared_paths, limit: int) -> tuple:
+    """A stamped evidence pack from the local chunk index, or ``(None, 0)`` when nothing ranks."""
+    from .core import Ctx
+    from .fsutil import list_files
+
+    ctx = Ctx(root=root, cwd=root)
+    paths = [str(p) for p in declared_paths or [] if str(p).strip()]
+    if paths:
+        files = []
+        for rel in paths:
+            try:
+                target = ctx.resolve(rel)
+            except Exception:  # noqa: BLE001 -- an unusable declared path is simply not indexed
+                continue
+            if target.is_dir():
+                try:
+                    files += [f for f in list_files(ctx, target) if f.endswith(E.CODE_EXT)]
+                except Exception:  # noqa: BLE001
+                    continue
+            elif rel.endswith(E.CODE_EXT):
+                files.append(rel)
+    else:
+        files = [f for f in list_files(ctx) if f.endswith(E.CODE_EXT)][:SINGLE_PRE_READ_FILES]
+    if not files:
+        return None, 0
+    chunks = E.index(ctx, files)
+    findings, seen = [], set()
+    for i in E.rank(goal, chunks)[: int(limit)]:
+        c = chunks[i]
+        key = (c["path"], c["start"])
+        if key in seen:
+            continue
+        seen.add(key)
+        first = next((ln.strip() for ln in str(c.get("text") or "").splitlines() if ln.strip()), "")
+        claim = f"{c['symbol']}: {first}" if c.get("symbol") else first
+        if not claim:
+            continue
+        findings.append({"file": c["path"], "line": c["start"], "claim": claim})
+    pack = E.make_pack(root, PRE_READ_SOURCE, findings) if findings else None
+    return pack, len(findings)
+
+
+def prepare_single(root, cfg, *, goal: str = "", declared_paths=(), evidence_packs=None,
+                   upstream_handovers=None, scratchpad=None, retry_snapshot=None, role: str = "write",
+                   task_id: str = "", attempt: int = 1, pinned_channel: str = "", supplier_alias: str = "",
+                   required=(), hard_token_cap: Optional[int] = None, handover_cap: int = DEFAULT_HANDOVER_TOKENS,
+                   evidence_cap: Optional[int] = None, scratchpad_cap: Optional[int] = None,
+                   pre_read: bool = True) -> dict:
+    """Prepare ONE dispatch (a single task, or a group of one) through the group's own pipeline.
+
+    Returns ``{"pack", "explore", "stale"}``: the ContextPack from :func:`prepare_dispatch`, what
+    the explore rule decided (``triggered``/``why``/``findings``), and the packs refused as stale.
+    The caps default to the ``[groups]`` settings, so a single task and a group child are budgeted
+    by the same knobs. Nothing here runs a task or writes state: the caller records the result."""
+    from .config import group_settings
+
+    s = group_settings(cfg or {})
+    ev_cap = int(s["evidence_tokens"]) if evidence_cap is None else int(evidence_cap)
+    sp_cap = int(s["scratchpad_tokens"]) if scratchpad_cap is None else int(scratchpad_cap)
+    hcap = int(s["handover_tokens"]) if hard_token_cap is None else int(hard_token_cap)
+    paths = [str(p) for p in declared_paths or [] if str(p).strip()]
+    fresh, stale = [], []
+    for pack in evidence_packs or []:
+        if not isinstance(pack, dict):
+            continue
+        bad, why = E.is_stale(pack, root)
+        if bad:
+            stale.append({"source": str(pack.get("source") or ""), "reason": why})
+            continue
+        fresh.append(pack)
+    triggered, why, found = False, "", 0
+    limit = int(s["explore_path_limit"])
+    if (role == "write" and pre_read and s.get("explore_auto", True) and not fresh
+            and E.needs_explore({"paths": paths}, None, path_limit=limit)):
+        # The owner rule fired. A single task has no explore worker to dispatch, so the pre-read
+        # is the local ranker's pack -- stamped now, so a file changing before use expires it.
+        why = "no paths declared" if not paths else f"{len(paths)} paths (limit {limit})"
+        triggered = True
+        pack, found = _pre_read(root, goal, paths, SINGLE_PRE_READ_FINDINGS)
+        if pack:
+            fresh.append(pack)
+    dctx = dispatch_context(task_id=task_id, subtask_id=task_id, attempt=attempt, role=role,
+                            declared_paths=paths,
+                            upstream_handovers=list(upstream_handovers or []),
+                            evidence_packs=fresh, scratchpad=scratchpad, retry_snapshot=retry_snapshot,
+                            hard_token_cap=hcap, pinned_channel=pinned_channel,
+                            supplier_alias=supplier_alias, required=required)
+    out = prepare_dispatch(dctx, evidence_cap=ev_cap, scratchpad_cap=sp_cap, handover_cap=handover_cap)
+    for row in stale:
+        # Saying WHY it was refused is part of the record, exactly as a group child records it.
+        out["dropped_items"].append({"source": f"evidence:{row['source']}", "reason": "stale",
+                                     "why": row["reason"]})
+    return {"pack": out, "explore": {"triggered": triggered, "why": why, "findings": found},
+            "stale": stale, "role": str(role or "write")}
+
+
 # ---------------------------------------------------------------- estimate reconciliation
 
 

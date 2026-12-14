@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1723 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4950 tokens).
+JSON form: `agentkit manual` (overview, ~1719 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4946 tokens).
 
 ## Quick start (supervisor)
 
@@ -672,7 +672,7 @@ budgeted diff
 
 ### `agentkit task steer`
 
-add constraint (queued/paused)
+add constraint (queued/paused/running: mid-run built-in)
 
 | arg | type | default | notes |
 |---|---|---|---|

@@ -42,7 +42,7 @@ def _goal(repo, **kw):
 def test_goal_create_registers_one_underlying_task(repo, monkeypatch):
     calls = []
 
-    def create(ctx, a):
+    def create(ctx, a, **extra):
         calls.append(a)
         return {"id": "t123abc", "status": "queued"}
 

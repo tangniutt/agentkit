@@ -202,15 +202,21 @@ def previous_handover(ctx: Ctx, plan: dict, sl: dict) -> Optional[dict]:
 
 
 def _seam(ctx: Ctx, plan: dict, sl: dict) -> dict:
-    """The context the dispatch seam prepares for this slice (same entry the group dispatcher uses)."""
+    """The context the dispatch seam prepares for this slice (the same entry every path uses).
+
+    A plan slice is a group member of one: it goes through ``dispatch.prepare_single`` exactly as
+    a single task and a group child do. ``pre_read`` is off here because a plan slice is the
+    manager's own decomposition -- it declares its boundaries, and the plan is the survey. It is
+    also measured on every step, so a filesystem pre-read would be paid per measurement."""
     from . import dispatch as D
 
     prev = _previous_accepted(plan, sl)
     handover = previous_handover(ctx, plan, sl)
     upstream = [(f"slice-{prev['n']}", handover)] if handover and prev else []
-    return D.prepare_dispatch(D.context(subtask_id=f"slice-{sl['n']}", role="write",
-                                        declared_paths=sl.get("boundaries") or [],
-                                        upstream_handovers=upstream))
+    return D.prepare_single(ctx.root, ctx.config or {}, goal=slice_goal(plan, sl),
+                            declared_paths=sl.get("boundaries") or [], role="write",
+                            upstream_handovers=upstream, task_id=f"slice-{sl['n']}",
+                            pre_read=False)["pack"]
 
 
 # ---------------------------------------------------------------- runner
@@ -263,6 +269,9 @@ def _dispatch(ctx: Ctx, plan: dict, sl: dict, a) -> dict:
     if seam["text"]:
         applied = {"dispatch_context": seam["text"],
                    "dispatch_estimate": D.estimate_record(seam)}
+    # The same structural facts a single/group dispatch records: role and the files-first line.
+    applied["dispatch_role"] = "write"
+    applied["dispatch_first_edit"] = True
     out = tasks.create(ctx, args, **applied)
     if seam["handovers"]:
         sl["handover_from"] = seam["handovers"][-1]["subtask"]

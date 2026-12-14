@@ -1041,20 +1041,34 @@ def _dispatch(ctx: Ctx, state: dict, sid: str, records: dict, gdir: Path) -> dic
     args = build_parser().parse_args(argv)
     packs, stale = _routed_evidence(state, sid, ctx.root, gdir, settings)
     scratch, scratch_stale = _scratchpad_for(state, sid, goal, ctx.root, gdir, settings)
-    dctx = D.context(subtask_id=sid, attempt=int(sub.get("attempts") or 0) + 1, role=sub.get("role") or "write",
-                     declared_paths=sub.get("paths") or [],
-                     upstream_handovers=[(parent, handover)] if handover else [],
-                     evidence_packs=packs, scratchpad=scratch,
-                     retry_snapshot=sub.get("restart_snapshot") if sub.get("restarts_used") else None,
-                     pinned_channel=sub.get("model") or "", supplier_alias=alias or "",
-                     hard_token_cap=int(settings["handover_tokens"]),
-                     required=("commands_run", "checks") if handover else ())
-    pack = D.prepare_dispatch(dctx, evidence_cap=int(settings["evidence_tokens"]),
-                              scratchpad_cap=int(settings["scratchpad_tokens"]))
+    # One pipeline (owner 2026-12-15): a group member is a single task plus routing inputs. It
+    # calls the SAME ``prepare_single`` a single dispatch does; the only differences are what a
+    # group can supply -- the parent handover, routed evidence, the shared scratchpad, a restart
+    # snapshot, the supplier alias and required fields -- and the fact that a group already has
+    # fresh/stale packs routed for it, so the explore pre-read is not needed here (``pre_read``).
+    prepared = D.prepare_single(
+        ctx.root, ctx.config, goal=goal, declared_paths=sub.get("paths") or [],
+        evidence_packs=packs, scratchpad=scratch,
+        upstream_handovers=[(parent, handover)] if handover else [],
+        retry_snapshot=sub.get("restart_snapshot") if sub.get("restarts_used") else None,
+        role=sub.get("role") or "write", task_id=sid, attempt=int(sub.get("attempts") or 0) + 1,
+        pinned_channel=sub.get("model") or "", supplier_alias=alias or "",
+        hard_token_cap=int(settings["handover_tokens"]),
+        evidence_cap=int(settings["evidence_tokens"]),
+        scratchpad_cap=int(settings["scratchpad_tokens"]),
+        required=("commands_run", "checks") if handover else (), pre_read=False)
+    pack = prepared["pack"]
+    stale = list(stale) + list(prepared["stale"])
     applied = {}
     if pack["text"]:
         applied = {"dispatch_context": pack["text"],
                    "dispatch_estimate": D.estimate_record(pack)}
+    # Same structural facts a single dispatch records: the role (the brake only presses a write
+    # worker) and the files-first must-zone line. A group write child gets both, exactly like a
+    # single task; they are not group-only behaviour.
+    applied["dispatch_role"] = prepared["role"]
+    if prepared["role"] == "write":
+        applied["dispatch_first_edit"] = True
     out = tasks.create(ctx, args, **applied)
     sub["task_id"] = out["id"]
     sub["attempts"] = int(sub.get("attempts") or 0) + 1

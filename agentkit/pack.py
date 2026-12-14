@@ -906,6 +906,12 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # project: AGENTS.md / CLAUDE.md head (the rules the repo itself states)
     am = memory._agents_md(ctx)
     proj = [Item("project", "language", "### Language\n" + language_directive(cfg), 0.5, True, "L2")]
+    if t.get("dispatch_first_edit"):
+        # One-pipeline files-first default (owner 2026-12-15): stated structurally in the must
+        # zone, not in any per-brief prose. Only a seam-prepared dispatch carries the flag.
+        proj.append(Item("project", "dispatch-first-edit",
+                         "- Files first: make the first edit within the first 3 rounds; do not survey "
+                         "the whole repository before writing.", 0.5, True, "L2"))
     if am:
         secs = _section_items("project", am["path"], am["text"], goal)
         proj += dedup(secs)

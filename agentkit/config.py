@@ -36,6 +36,7 @@ snapshot_tokens = 600  # cap of the compact retry snapshot a retried/resumed tas
 
 [worker]
 supervisor_enabled = true  # external stall detection: a segment with no growth at 2x its expected time is killed and resumed (max 2)
+zero_edit_brake = 25     # zero-edit brake: tool calls without a file edit before one steering reminder (0 = off)
 
 [worktree]
 link = []              # repo-relative dependency dirs that live only in the main checkout (e.g. ["node_modules"]);
@@ -274,7 +275,10 @@ _RULES = {
               # Post-0.3.0 batch 1: cap of the compact retry snapshot; 0 disables it entirely.
               "snapshot_tokens": ("nonnegative_int", "an integer >= 0"),
               "min_free_mb": ("nonnegative_int", "an integer >= 0")},
-    "worker": {"supervisor_enabled": ("bool", "a boolean")},
+    "worker": {"supervisor_enabled": ("bool", "a boolean"),
+               # One-pipeline zero-edit brake: tool calls without a file edit before the single
+               # steering reminder; 0 disables it (the token-burn no-progress guard is untouched).
+               "zero_edit_brake": ("nonnegative_int", "an integer >= 0")},
     "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},

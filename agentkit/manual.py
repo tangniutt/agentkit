@@ -127,7 +127,7 @@ SPEC: dict = {
     "task diff": {"do": "budgeted diff", "out": "task,offset,diff",
                   "err": ["AK-TASK-UNKNOWN", "AK-TASK-STATE", "AK-GIT"], "fx": ["ro"],
                   "ex": "agentkit task diff t1"},
-    "task steer": {"do": "add constraint (queued/paused)", "out": "id,status,steering",
+    "task steer": {"do": "add constraint (queued/paused/running: mid-run built-in)", "out": "id,status,steering",
                    "err": ["AK-TASK-STATE", "AK-USAGE"], "fx": ["state"],
                    "ex": "agentkit task steer t1 'keep API'"},
     "task answer": {"do": "answer worker, resume", "out": "id,status,resumes",
