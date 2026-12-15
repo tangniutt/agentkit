@@ -1610,6 +1610,10 @@ def run_task(root: Path, tid: str) -> None:
     wcfg = dict(cfg.get("worker") or {})
     wcfg["compress"] = dict(cfg.get("compress") or {})  # C-08
     wcfg["codeintel"] = dict(cfg.get("codeintel") or {})
+    # C-26 WP1 item 5: the builtin worker's deferred surface reads the same [pack] settings and
+    # [mcp_servers] registry the packer and mcp-filter use, so one config decides all three.
+    wcfg["pack"] = dict(cfg.get("pack") or {})
+    wcfg["mcp_servers"] = dict(mcp_servers(cfg))
     running = {"status": "running", "started": time.time()}
     if not os.environ.get("AGENTKIT_SANDBOX"):
         running["pid"] = os.getpid()
@@ -1871,6 +1875,12 @@ def run_task(root: Path, tid: str) -> None:
         status, reason, stopped, claim = "failed", f"worker crashed: {type(e).__name__}: {str(e)[:160]}", None, ""
         code = "AK-WORKER-CRASH"
         events.emit("crash", step=worker.rounds, component=worker.last_component, error_code=code, log=f"crash-{tid}.log")
+    finally:
+        # C-26 WP1 item 5: a deferred MCP server the builtin worker spawned lives only as long as
+        # its segment; close it before the verifier runs in a clean worktree.
+        deferred = getattr(worker, "deferred", None)
+        if deferred is not None:
+            deferred.close()
     with lock:
         state["finalizing"] = True
     kill_active()

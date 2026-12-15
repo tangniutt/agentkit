@@ -99,6 +99,8 @@ ERRORS: dict = {
                              "grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID"),
     "AK-MCP-FILTER-CALL": ("the wrapped MCP server returned an error for a forwarded tool call",
                            "read the MCP error; fix the tool arguments or the server"),
+    "AK-TOOL-DEFERRED": ("the builtin worker tried to load a deferred tool the task was not granted",
+                         "grant it (--mcp server:tool) or let --mcp-auto select it, then re-dispatch"),
     # C-26 WP6 slice 2: task groups (schema, scheduling, state)
     "AK-GROUP": ("unknown or malformed group id / definition", "agentkit group list"),
     "AK-GROUP-SCHEMA": ("group.json is missing, unreadable or has a malformed field",

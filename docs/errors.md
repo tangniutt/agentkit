@@ -74,6 +74,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-MCP-TOOL-UNKNOWN` | tool name is not in the server's catalog tools/list | agentkit tools list --server NAME (names are case-sensitive) |
 | `AK-MCP-FILTER-DENIED` | mcp-filter refused a tool the packer did not select for this task | grant it (--mcp server:tool) or let --mcp-auto select it; agentkit tools export --task ID |
 | `AK-MCP-FILTER-CALL` | the wrapped MCP server returned an error for a forwarded tool call | read the MCP error; fix the tool arguments or the server |
+| `AK-TOOL-DEFERRED` | the builtin worker tried to load a deferred tool the task was not granted | grant it (`--mcp server:tool`) or let `--mcp-auto` select it, then re-dispatch |
 | `AK-GROUP` | unknown or malformed group id / definition | agentkit group list |
 | `AK-GROUP-SCHEMA` | group.json is missing, unreadable or has a malformed field | fix the file against `agentkit manual group create` |
 | `AK-GROUP-SIZE` | a group declares more than 8 subtasks (or more than budget.max_tasks) | split the work into two groups |

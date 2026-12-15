@@ -330,6 +330,20 @@ class Worker:
             for script_name in sorted(self.script_grants):
                 self.tools.append(script_tool_schema(script_name, purposes.get(script_name, "")))
         self.tool_names = set(TOOL_NAMES) | {SCRIPT_TOOL_PREFIX + name for name in self.script_grants}
+        # C-26 WP1 item 5: the builtin worker's deferred tool surface. The task's tools zone
+        # selection is advertised as a one-line directory; MCP schemas load on first use and an
+        # ungranted tool can never load. Disabled (the default) leaves this surface exactly as
+        # it was before: no tool_search, no directory, no extra request bytes.
+        from .deferred import Tools
+
+        self.deferred = Tools(self, cfg)
+        if self.deferred.enabled:
+            self.tools.append(self.deferred.tool_search_schema())
+            self.tool_names.add("tool_search")
+            # a name the directory advertises is callable by its exact name too: the first call
+            # loads the schema (budgeted, grant-checked), so an exact-name call never means "unknown".
+            self.tool_names |= {self.deferred.surface_name(server, tool)
+                                for server, tool in self.deferred.advertised}
         from .context import TranscriptCompressor
 
         self.ccfg = dict(cfg.get("compress") or {})
@@ -622,9 +636,15 @@ class Worker:
     # ---------------------------------------------------------- loop
     def run(self, brief: str, resume: Optional[str] = None) -> Outcome:
         t = self.task
+        self.deferred.attach(self.events)
         sysmsg = SYSTEM.format(goal=goal_text(t), checks="\n".join(f"- {c}" for c in t.get("checks") or []) or "- (none given)",
                                allow=", ".join(t.get("allow") or []) or "(any)", brief=brief or "(none)",
                                style=STYLE_TERSE if self._style_at_start() else "")
+        # C-26 WP1 item 5: the deferred directory is APPENDED, so SYSTEM stays the exact frame
+        # (and the exact bytes) tests and operators already know when nothing is deferred.
+        directory = self.deferred.section()
+        if directory:
+            sysmsg += "\n" + directory
         if resume:
             self._log({"role": "_resume", "content": f"resumed at round {self.rounds}"})
         if self.attachments:
@@ -841,7 +861,12 @@ class Worker:
                     ran_check = True
                     self._ran_check = True
                 tt = time.monotonic()
-                env = self.run_tool(name, args)
+                if self.deferred.enabled and self.deferred.handles(name):
+                    # C-26 WP1 item 5: tool_search / a deferred MCP tool. Loading happens inside,
+                    # is budgeted, and refuses anything outside the task's grants (recorded event).
+                    env = self.deferred.run(name, args)
+                else:
+                    env = self.run_tool(name, args)
                 self._ev("tool", f"tool:{name}", time.monotonic() - tt,
                          None if env.get("ok") else (env.get("error") or {}).get("code"))
                 content = redact_text(dumps(env))

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.11 — 2026-12-15
+
+Builtin deferred tool loading (C-26 WP1 item 5) — closes the gap recorded in the original C-26 WP1 entry. Dispatched through agentkit itself (task te862f5, 337 rounds, ~95 min, verdict needs_review for its own test + a hardcoded-return false positive on the schema builder; manager re-ran deferred+manual 124 passed).
+
+- **The builtin worker consumes the tools zone.** `agentkit/deferred.py` (new) reads the same `pack.select_tools` selection `mcp-filter` and `tools export` already use: the worker's own core tools stay loaded, every selected MCP tool is advertised in the system prompt as `server:tool` plus its one-line description only, and no MCP JSON schema enters the initial surface. Gated by `[pack] tools_deferred` (still off by default) AND an active tools zone, so a plain task's prompt and tool surface are byte-unchanged.
+- **Loading on first use.** `tool_search(query, k)` BM25-ranks the tools this task is GRANTED, loads the full schema of its hits into the model tool list for the next round, and returns compact signatures. An advertised name is also callable directly: the call loads the schema first. Loading is capped by the tools zone budget (`[pack] tools_tokens`, default 1500) and refused with a recorded reason past it; the list only grows within a run (prefix-stable).
+- **Grants stay structural.** The load gate is the packer's own `pack.in_scope` — the same rule `mcp-filter` enforces — so an ungranted tool cannot be loaded, searched, or smuggled back in. Every load and every refusal is one `tool_load` task event (`status=loaded|refused`); a refusal carries `AK-TOOL-DEFERRED` (new code, documented in `docs/errors.md`). Calls forward to the real server through `mcp_stdio`, spawned lazily on the first call and closed at the end of the run.
+- **Determinism.** Advertisement, initial surface and the directory text are sorted and clock-free: the same pack yields byte-identical bytes.
+- Inventory test `tests/test_builtin_deferred.py` (17 tests) fails on pristine 0.3.10 (`agentkit.deferred` absent), fails on an eager up-front surface, and fails on a bypassed grant gate. Verification: box full suite numbers + manual budgets in the task record.
+
 ## 0.3.10 — 2026-12-15
 
 Scheduler-for-direct-mode, context half (`agentkit/direct.py`, new) — owner idea 2026-12-10, tools half landed in C-26 WP1. **First slice dispatched through agentkit itself after the owner lifted the pause-dogfood order** (task tfb7bbc, 587 rounds, ~2h25m, verdict needs_review only for its own new inventory test, check pass, baseline fail as required).
@@ -108,7 +118,7 @@ Released 2026-12-12. C-26 tools zone + task groups (WP0-WP6) and the decision-mo
 - C-26 WP5: eval gate harness. Frozen 10-slice corpus (half tuning, half held-out), pre-registered non-inferiority epsilon 0.05, offline harness only -- no real-model run and no default change without the owner triggering it (runbook `eval/README-c26.md`).
 - C-26 WP0: gateway per-task usage accounting. Read-only aggregation of the gateway log ledger, attributed by token name + model + window; unmeasured stays unmeasured, never estimated.
 - C-26 WP4: must-inject audit + seven-field completion report. `[pack] must_tokens` reserve with manifest must-inject roll-up; completion reports carry status/changed files/commands_run with exit codes/checks/dead ends/open questions/next step (`report.json`).
-- C-26 WP1: pack tools zone + toolcat + mcp-filter. Tool catalog with per-tool MCP grants, a budgeted tools zone in the pack, and `tools export` for the direct claude-gw line. Known gap: builtin deferred loading not implemented (flag off).
+- C-26 WP1: pack tools zone + toolcat + mcp-filter. Tool catalog with per-tool MCP grants, a budgeted tools zone in the pack, and `tools export` for the direct claude-gw line. The builtin worker's deferred loading landed later (see Unreleased).
 - C-26 WP3: manager-side MCP core profile. `mcp_server` core profile exposes 39 tools at 2,139 schema tokens vs 7,994 full; full mode byte-identical.
 - C-26 WP2: script grants wired into the worker (builtin + MCP shim), closing acceptance-exam item D.
 

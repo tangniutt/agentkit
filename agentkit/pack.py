@@ -1144,8 +1144,14 @@ def _tools_items(cfg: dict, task: dict, selection: dict, root, backend: str = ""
         return []
     text = "\n".join(lines)
     if backend and backend not in EXTERNAL:
-        text += ("\n(These MCP tools are not directly callable from this worker; "
-                 "use the supervisor's mcp_request flow to reach a server.)")
+        if settings(cfg).get("tools_deferred") and selection.get("mode") != "all":
+            # C-26 WP1 item 5: with deferred loading on the builtin worker really can reach these
+            # tools (tool_search loads a granted schema, the call is forwarded), so say that.
+            text += ("\n(Deferred loading is on: load one with tool_search, then call it. "
+                     "A tool outside this selection needs the supervisor's mcp_request flow.)")
+        else:
+            text += ("\n(These MCP tools are not directly callable from this worker; "
+                     "use the supervisor's mcp_request flow to reach a server.)")
     from .script_shim import SCRIPT_SERVER
 
     if any(r["server"] == SCRIPT_SERVER for r in selection.get("selected") or []):

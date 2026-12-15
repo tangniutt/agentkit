@@ -176,3 +176,26 @@ recommendation that was not applied is a named `AK-GROUP-DECISION` warning.
 **One off switch.** `[groups] explore_auto=false` turns the whole explore engine off: neither
 the deterministic trigger nor the decision seat is consulted, so a group created with it behaves
 exactly as one without `[decision]` at all.
+
+## Builtin worker deferred loading (C-26 WP1 item 5)
+
+`agentkit/deferred.py` gives the builtin worker the same tools-zone selection the external
+backends get through `mcp-filter`. It runs only when `[pack] tools_deferred = true` AND the task
+has an active tools zone; otherwise the worker's surface and system prompt are byte-unchanged.
+
+* **Core up front, the rest advertised.** The worker's own tools (`read`, `edit`, `run`,
+  `finish`, granted `script__<name>`, ...) are loaded from round 1. Every tool the scheduler
+  selected is a one-line directory entry -- `server:tool -- description` -- in the system prompt;
+  no MCP `input_schema` is in the initial request body.
+* **Load on first use.** `tool_search(query, k)` BM25-ranks the tools the task is granted, loads
+  the full schema of its hits into the model tool list, and returns compact signatures. An
+  advertised name is callable directly too: the call loads first, then forwards through
+  `mcp_stdio` to the real server (spawned lazily, closed with the run).
+* **Grants are structural.** The gate is `pack.in_scope`, the same rule `mcp-filter` enforces, so
+  a tool outside the task's grants cannot be loaded, found by search, or smuggled back in. A
+  refused load is one `tool_load` event with `AK-TOOL-DEFERRED`.
+* **Budgeted and prefix-stable.** Loading is capped by `[pack] tools_tokens` (the tools zone
+  budget, default 1500); crossing it refuses the load with a recorded reason. Within a run the
+  tool list only grows, so the cached prefix keeps its hit until the worker compacts.
+* **Deterministic.** Advertisement order, the directory text and the initial surface are sorted
+  and clock-free: the same pack produces byte-identical bytes.
