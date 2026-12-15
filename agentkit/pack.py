@@ -66,7 +66,17 @@ NATIVE_CLI_KEYWORDS = (
 # the guarantee -- not render position. Only two things were genuinely missing and are added here:
 # the explicit must budget slot ([pack] must_tokens) and the manifest roll-up
 # (manifest["must_inject"]). Do not re-audit from zero; extend those tests instead.
-_MUST_HEAD = re.compile(r"(must|rules?|hard rules|constraints?|never|always|必须|约束|规则|硬规则|禁止)", re.I)
+# C-27: a section heading marks binding content by vocabulary alone. The set is explicit on
+# purpose (no fuzzy/ML matching): a term on this list makes the section must-keep, nothing else
+# does. te44129 evidence: "## 硬规矩" was dropped while a weaker section was kept, because the
+# old vocabulary knew 硬规则 but not 硬规矩.
+_MUST_HEAD = re.compile(
+    r"(must|rules?|hard rules|ground rules|polic(?:y|ies)\b|mandatory|non-negotiable|constraints?|"
+    r"red lines?|never|always|必须|约束|规则|硬规则|禁止|硬规矩|规矩|铁律|红线|底线|纪律|准则)", re.I)
+# C-27: a section dropped for budget still leaves one line saying it exists and can be fetched.
+# The allowance is a small, bounded addition on top of the zone budget (never a budget change),
+# spent only on those index lines and only when a section was really dropped.
+INDEX_ALLOWANCE = 120
 _PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
 _TICK_RE = re.compile(r"`([^`\n]{1,120})`")
 
@@ -248,6 +258,37 @@ def split_sections(text: str) -> list:
     return out
 
 
+def _dropped_index(items: list, dropped: list, allowance: int) -> list:
+    """C-27: one L0 index line per section the budget refused (heading + source label).
+
+    te44129 evidence: a dropped section existed only in ``manifest["dropped"]``; the model was
+    never told it existed, so it could not fetch it. The line is a pointer, not a summary: the
+    heading and its source label, nothing from the body. Lines are spent against a small fixed
+    ``allowance`` (``INDEX_ALLOWANCE``) on top of the zone -- the zone budget itself is unchanged.
+    Only section items (``label#ordinal:heading``) qualify; decisions and memory entries already
+    have their own L0/index mechanisms."""
+    by_id = {it.id: it for it in items}
+    out, used = [], 0
+    for r in dropped:
+        if r.get("reason") != "budget":
+            continue
+        it = by_id.get(r.get("id"))
+        if it is None or "#" not in it.id:
+            continue
+        head = it.text.splitlines()[0].lstrip("# ").strip()
+        if head in ("(top)", ""):
+            continue
+        text = f"- {head} ({it.source} section, dropped for budget; fetch on demand)"
+        n = estimate(text)
+        if used + n > allowance:
+            break
+        used += n
+        # must=True so neither budget nor a zone cap can refuse the pointer; the allowance above
+        # is what bounds it. It is excluded from the must_inject roll-up (it binds nothing).
+        out.append(Item(it.zone, f"{it.id}!index", text, 0.0, True, "index", it.source))
+    return out
+
+
 def _section_items(zone: str, label: str, text: str, goal: str) -> list:
     secs = split_sections(text)
     scores = bm25_scores(goal, [h + "\n" + b for h, b in secs]) if secs else []
@@ -415,7 +456,7 @@ def _must_rollup(manifest: dict, budget: dict, reserve) -> dict:
     routing, only a roll-up a reader (manager, duty officer, WP6) can trust without walking
     ``kept``. ``over_budget`` is true when the must items alone cost more than their zone's
     budget -- the same situation the per-row flag records, said once."""
-    rows = [k for k in manifest.get("kept") or [] if k.get("must")]
+    rows = [k for k in manifest.get("kept") or [] if k.get("must") and k.get("level") != "index"]
     by_zone: dict = {}
     for row in rows:
         z = row.get("zone") or "?"
@@ -925,6 +966,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                 "path": am["path"], "origin_task": rec.get("origin_task"),
                 "promoted_by": rec.get("promoted_by"), "trust": rec.get("trust")}
     zones["project"] = _fill(proj, budget["project"], manifest)
+    # C-27: a section the project budget refused still leaves one L0 index line so the model can
+    # fetch it on demand. The allowance is spent on top of the zone budget, never taken from it.
+    zones["project"] += _dropped_index(
+        proj, [r for r in manifest["dropped"] if r["zone"] == "project"], INDEX_ALLOWANCE)
 
     # skills / docs mounted for this task (pack mode stores mounts, not text in the goal)
     for zone, key in (("skills", "skill"), ("docs", "doc")):

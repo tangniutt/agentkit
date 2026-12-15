@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.13 — 2026-12-15
+
+Prompt-scheduler must-heading recognition + dropped-item index lines. Found by auditing a real task pack (te44129): AGENTS.md "硬规矩" was dropped by the project-zone cap because _MUST_HEAD matched 硬规则 but not 硬规矩 — heading vocabulary was the defect, _fill's must-first/score-fill/degrade machinery already existed. Synonym set extended （规矩/铁律/红线/底线/纪律/准则 + English), dropped sections now leave a one-line L0 index entry so the model knows they exist, regression test reproduces the te44129 pack shape. No budget numbers changed; semantic recall stays behind the eval gate. Task t772346 (278 rounds, check pass; manager re-ran must-heading+manual 147 passed; pack audit: 572 tok, Bash-heavy 135 calls — worker verification loops, noted).
+
 ## 0.3.12 — 2026-12-15
 
 Corpus harvest automation. Harvest was a manual command nobody ran, so the eval corpus starved at 16 entries. Now acceptance/promotion through the single promote() seam harvests the task into `eval/corpus_real.json`: idempotent by content-hash id, new entries always split="tuning" (never heldout without a recorded split decision), estimates never recorded as measurements, harvester read-only over the task store, and harvest failure never blocks acceptance but is recorded. Manual CLI path unchanged, same merge seam. Task t109f4a on InstaBox (133 rounds, check pass, needs_review only for its own test; manager re-ran harvest+manual 115 passed). Local full-body attempt (te44129) was killed 5x by VM replacement — recovery machinery held, host did not; owner moved the slice to InstaBox.
