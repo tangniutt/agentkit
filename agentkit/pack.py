@@ -1219,6 +1219,37 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
     from .core import AKError, Result
     from .tasks import load as task_load, tpath
 
+    if getattr(a, "goal", None) is not None and (getattr(a, "task", None) or getattr(a, "query", None)):
+        raise AKError("pack needs one source",
+                      "--goal prepares a direct session's pack; --task / --query are the other views",
+                      "agentkit pack --goal 'TEXT' --path FILE", code="AK-USAGE")
+    if getattr(a, "goal", None) is not None:
+        # Owner idea 2026-12-10 (context half): a direct session gets the SAME pack a dispatch of
+        # these inputs gets -- dispatch.prepare_single + pack.build, rendered by agentkit/direct.py.
+        # No second assembly lives here; this branch only selects inputs and writes the file.
+        from . import direct, tasks
+
+        goal = str(a.goal or "")
+        if not goal.strip():
+            raise AKError("pack --goal needs a goal", "the opening context is prepared from a brief",
+                          "agentkit pack --goal 'fix add() in calc.py' --path calc.py", code="AK-USAGE")
+        # The tools half's export, as a direct session names it: `--mcp NAME` declares a scope
+        # the packer picks tools inside (the auto grant), `--mcp NAME:TOOL` pins one tool. No
+        # flag means no tools zone, so an offline pack never hands shakes an MCP server.
+        names = [str(n) for n in (getattr(a, "mcp", None) or []) if str(n).strip()]
+        exact = [n for n in names if ":" in n]
+        scope = [n.split(":", 1)[0] for n in names if ":" not in n]
+        grants = tasks.dispatch_mcp_grants(ctx.config, exact, ctx.root)
+        if scope:
+            grants += tasks.dispatch_auto_grants(ctx.config, scope, ctx.root)
+        out = direct.build(ctx.root, ctx.config, goal=goal, declared_paths=a.path or [],
+                           checks=a.check or [], summary=getattr(a, "goal_summary_en", "") or "",
+                           mcp_grants=grants)
+        if getattr(a, "out", None):
+            target = ctx.resolve(a.out)
+            atomic_write(target, out["text"].encode("utf-8"))
+            out["out"] = ctx.rel(target)
+        return Result(out, next="paste data.text as the session's opening message")
     if getattr(a, "query", None):
         from . import evidence
 
@@ -1233,8 +1264,8 @@ def cmd_pack(ctx: Ctx, a) -> "Result":
             data["text"] = ev["text"]
         return Result(data)
     if not getattr(a, "task", None):
-        raise AKError("pack needs --task ID or --query TEXT", "", "agentkit pack --query 'fix retry in fetch()'",
-                      code="AK-USAGE")
+        raise AKError("pack needs --task ID, --query TEXT or --goal TEXT", "",
+                      "agentkit pack --goal 'fix retry in fetch()' --path src/fetch.py", code="AK-USAGE")
     try:
         t = task_load(ctx.root, a.task)
     except AKError as e:

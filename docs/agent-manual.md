@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + an optional cheap worker whose claims are 
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1719 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4946 tokens).
+JSON form: `agentkit manual` (overview, ~1721 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4969 tokens).
 
 ## Quick start (supervisor)
 
@@ -1281,21 +1281,26 @@ gated slices; retry 2x
 
 ### `agentkit pack`
 
-task context | code evidence
+task context | code evidence | direct session
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `--task` | str |  | task id |
+| `--goal` | str |  | direct session: the brief/goal its opening context is prepared from |
+| `--path` | str |  | repeatable; direct session: declared path, repeatable |
+| `--check` | str |  | repeatable; direct session: acceptance check, repeatable |
+| `--goal-summary-en` | str |  | direct session: English summary beside the goal |
+| `--mcp` | str |  | repeatable; direct session: NAME scope (packer picks tools) or NAME:TOOL, repeatable |
 | `--query` | str |  | task text for a code evidence pack (file:line passages) |
 | `--tokens` | int | `2000` | evidence pack budget |
-| `--out` | str |  | write the evidence pack here (mount it with task create --doc FILE) |
+| `--out` | str |  | write the evidence pack (or a direct session's text) here |
 | `--raw` | bool |  | the uncondensed 0.2.9 assembly instead |
 | `--manifest` | bool |  | print the pack.json manifest |
 
-- **Output `data`:** `task,enabled,tokens,goal,brief,resume? | manifest`
-- **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
-- **Side effects:** ro
-- **Example:** `agentkit pack --task t1`
+- **Output `data`:** `task,enabled,tokens,goal,brief,resume? | direct,goal,text,tokens,estimate,explore | manifest`
+- **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id), `AK-USAGE` (bad command line arguments)
+- **Side effects:** ro, state
+- **Example:** `agentkit pack --goal 'fix add()' --path calc.py`
 
 ### `agentkit script list`
 

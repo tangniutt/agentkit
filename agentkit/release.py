@@ -30,7 +30,7 @@ _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-
 _REQUIRED_MODULES = (
     "__init__.py", "__main__.py", "arbiter.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py",
     "config.py", "context.py", "core.py", "credentials.py", "curator.py", "decision.py", "diag.py",
-    "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py", "executor.py",
+    "direct.py", "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py", "executor.py",
     "fsutil.py",
     "goals.py", "groups.py", "images.py", "isolation.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "model_ledger.py", "toolcat.py",

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.10 — 2026-12-15
+
+Scheduler-for-direct-mode, context half (`agentkit/direct.py`, new) — owner idea 2026-12-10, tools half landed in C-26 WP1. **First slice dispatched through agentkit itself after the owner lifted the pause-dogfood order** (task tfb7bbc, 587 rounds, ~2h25m, verdict needs_review only for its own new inventory test, check pass, baseline fail as required).
+
+- **Direct sessions eat scheduler output.** A direct-session pack command produces the same pack a dispatched task would get — prepare_single pipeline (explore rule, evidence, arbiter, files-first, tools zone, stable prefix) rendered as opening context with manifest + token estimate, instead of a manager hand-written brief.
+- **One assembly path.** Reuses prepare_single/pack.build; inventory test fails a second pack assembly implementation. Determinism (same inputs, byte-identical) and must-content equality vs the dispatched pack are test-proven.
+- Verification: 13 new tests in `tests/test_scheduler_direct.py`; manager re-ran targeted scheduler/one-pipeline/manual 135 passed on the box worktree; manual regenerated, budgets hold.
+
 ## 0.3.9 — 2026-12-15
 
 Structural step 5: eval gate corpus from real tasks (`eval/agate.py` + `eval/corpus_real.json`, new) — the final step of the 2026-12-13 structural sequence. Feature changes are settled by paired measurement on real tasks, not reasoning; the corpus refuses fabrication. Built by a direct Claude Code session under manager supervision.
