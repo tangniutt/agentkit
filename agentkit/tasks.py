@@ -45,7 +45,7 @@ from typing import Optional
 from . import supervisor as SV
 from . import statemachine as SM
 from . import verify as V
-from .config import config_error, load_config, mcp_servers, model_configured, saved_credentials_allowed
+from .config import config_error, load_config, mcp_servers, model_configured, saved_credentials_allowed, task_settings
 from .core import AKError, Ctx, Result, atomic_write, dumps, fill_lines, require_config, room_for
 from .executor import EXECUTOR, SpawnPolicy
 from .events import ERRORS, EventLog
@@ -1969,10 +1969,24 @@ def run_task(root: Path, tid: str) -> None:
     state_out = SM.classify(final, final_fields.get("verdict"),
                             str(final_fields.get("error_code") or code or ""),
                             timed_out=timed_out_check, stopped=stopped)
-    update_state(root, tid, state_out, **final_fields)
+    # Zero-change self-exit guard: a run that changed no file AND failed its check is requeued
+    # once with the steering brief. It runs INSIDE the same locked write as the terminal state,
+    # so no `task wait`/`task status` observer can see a terminal `fail` that is about to be
+    # requeued. Passing zero-change runs, needs_review, paused/cancelled, timed-out/infra
+    # failures and budget stops are untouched (the guard re-checks the report).
+    guard = None
+    if state_out == SM.FAILED and rep and final_fields.get("verdict") == "fail":
+        try:
+            guard = zero_change_guard(root, tid, rep, cfg=cfg, final_fields=final_fields)
+        except Exception:  # noqa: BLE001 -- the guard must never break the run boundary
+            guard = None
+    if guard is None:
+        update_state(root, tid, state_out, **final_fields)
     sandbox_state = ("completed" if final == "done" else "cancelled" if final == "cancelled" else
                      "paused" if final in ("paused", "stopped", "interrupted") else "failed")
     _set_sandbox_state(root, tid, sandbox_state)
+    if guard is not None:
+        return  # the task is queued again; nothing else at this boundary
     # S5: no learning at finish. Auto memory (outcome, model stats, usage attribution) waits for
     # ``decide(accept=True)``; until then the task's work is unaccepted and must not shape prompts.
     try:
@@ -3160,6 +3174,107 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
 
 def _ids(root: Path, ids: list) -> list:
     return [load(root, i)["id"] for i in ids]
+
+
+# ---------------------------------------------------------------- zero-change self-exit guard
+
+ZERO_CHANGE_EVENT = "zero_change_resume"
+
+
+def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = None,
+                      final_fields: Optional[dict] = None) -> Optional[dict]:
+    """Resume ONCE a task that ended with no file changes and a failing check.
+
+    Evidence (task t9ec52f, 2026-12-15): a worker explored for 59 rounds and exited with zero
+    edits; the verdict was honestly ``fail``, but the mid-run zero-edit brake cannot stop a
+    worker that simply returns. This is the structural brake at the terminal boundary: the
+    first unchanged failed run is requeued with a steering brief (``SV.ZERO_CHANGE_STEER``)
+    and one visible ``zero_change_resume`` task event; the cap (``[tasks]
+    zero_change_resumes``, default 1) is a counted field, never a loop. A passing zero-change
+    run is untouched, and needs_review/accept paths never call this.
+
+    ``final_fields`` is the runner's terminal field set (worker_status, reason, counters...).
+    When given, the decision is made and the requeue persisted under one lock, so the terminal
+    state is never written first: a `task wait` observer can never see the fail that is about
+    to be requeued. Returns the event payload when a resume was queued, else None.
+    """
+    t = load(root, tid)
+    changed = bool(rep.get("changed"))
+    verdict = str(rep.get("verdict") or t.get("verdict") or "")
+    if str(t.get("stopped") or "") == "budget":
+        return None  # an exhausted budget is the manager's decision, not a zero-edit accident
+    # Only a write worker is expected to edit; an explore/review/readonly helper exiting with
+    # no diff is its normal result (the zero-edit brake uses the same role gate).
+    if str(t.get("dispatch_role") or "write") != "write":
+        return None
+    # A caller that owns the terminal write supplies its live field set; otherwise the verdict
+    # already on the record is the state being requeued (lazy/observer callers).
+    terminal = dict(final_fields or {})
+    settings = task_settings(cfg if cfg is not None else load_config(root))
+    cap = int(settings.get("zero_change_resumes", 1))
+    # The terminal state must be `failed` for this to be the evidence shape; when no fields are
+    # given, trust the record's own derived state.
+    if final_fields is None and SM.derive_state(t) != SM.FAILED:
+        return None
+    decision = SV.zero_change_decision(t, changed=changed, verdict=verdict, cap=cap)
+    if decision.get("action") != "resume":
+        return None
+    with locked(root):
+        t = load(root, tid)
+        # Re-decide under the lock: another observer must not double-resume the same run.
+        if final_fields is None and SM.derive_state(t) != SM.FAILED:
+            return None
+        decision = SV.zero_change_decision(t, changed=changed, verdict=verdict, cap=cap)
+        if decision.get("action") != "resume":
+            return None
+        SV.record_zero_change_resume(t, decision)
+        steer_text = str(decision["steer"])
+        d = tpath(root, tid)
+        wt = root / t["worktree"]
+        # Same segment-boundary hook a manual resume runs, and it must read report.json --
+        # so build the retry snapshot BEFORE the report is removed below.
+        try:
+            from . import resumepack
+
+            if wt.exists():
+                resumepack.retry_snapshot({**t, "resumed_from": verdict}, wt, d,
+                                          int(settings["snapshot_tokens"]))
+        except Exception:  # noqa: BLE001 -- a snapshot must never block the guard
+            pass
+        t.update(terminal)  # the finished run's fields (worker_status, counters, reason...)
+        t["goal"] = str(t.get("goal") or "") + "\nSTEER: " + steer_text
+        t.setdefault("steering", []).append(steer_text)
+        t["auto_resumed_at"] = time.time()
+        prior = {"tokens_in": t.get("tokens_in", t.get("tokens", 0)), "tokens_out": t.get("tokens_out", 0),
+                 "usd": t.get("usd", 0.0), "rounds": t.get("rounds", 0), "worker_s": t.get("worker_s", 0),
+                 "credits": t.get("credits", 0.0), "round_details": t.get("round_details") or []}
+        _enter(t, SM.QUEUED, reason="zero-change auto-resume: the run changed no file and its check failed")
+        for k in ("verdict", "ended", "error_code", "component", "stopped", "claim", "worker_status", "pid",
+                  "started", "stopped_at", "stop_requested_at", "last_step"):
+            t.pop(k, None)
+        t.update(status="queued", reason=None, prior=prior, resumed_from=verdict,
+                 resumes=int(t.get("resumes") or 0) + 1)
+        # The finished run closed its credential binding; a resume rebinds before it can dispatch
+        # (resume() does the same). Without this the queued task fails as AK-CONFIG.
+        try:
+            t.update(_bind_task_credential(t, cfg if cfg is not None else load_config(root),
+                                           str(t.get("backend") or "builtin"), str(t.get("model") or ""), root,
+                                           str(t.get("backend_session") or "")))
+        except Exception:  # noqa: BLE001 -- a keyless setup has nothing to bind
+            pass
+        save(root, t)
+        (d / "report.json").unlink(missing_ok=True)
+    try:
+        EventLog(root, tid, "task").emit(ZERO_CHANGE_EVENT, step=t.get("rounds"), component="supervisor",
+                                         verdict=verdict, zero_change_resumes=decision["zero_change_resumes"])
+    except Exception:  # noqa: BLE001 -- the event must never break the guard
+        pass
+    try:
+        schedule(root)
+    except Exception:
+        pass
+    return {"id": tid, "event": ZERO_CHANGE_EVENT, "verdict": verdict,
+            "zero_change_resumes": decision["zero_change_resumes"]}
 
 
 # ---------------------------------------------------------------- external stall supervisor (fix C part 2b, #34)

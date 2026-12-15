@@ -33,6 +33,7 @@ retain_days = 7        # .agentkit/logs older than this are deleted automaticall
 concurrency = 2        # global worker limit
 max_handoffs = 2       # model switches per task
 snapshot_tokens = 600  # cap of the compact retry snapshot a retried/resumed task gets (0 = off)
+zero_change_resumes = 1  # a task that ends with zero file changes and a failing check is auto-resumed once (0 = off)
 
 [worker]
 supervisor_enabled = true  # external stall detection: a segment with no growth at 2x its expected time is killed and resumed (max 2)
@@ -274,6 +275,9 @@ _RULES = {
               "max_handoffs": ("nonnegative_int", "an integer >= 0"),
               # Post-0.3.0 batch 1: cap of the compact retry snapshot; 0 disables it entirely.
               "snapshot_tokens": ("nonnegative_int", "an integer >= 0"),
+              # Zero-change self-exit guard: automatic resumes after a run that changed no file
+              # and failed its check; 0 disables it (the cap is structural, never a loop).
+              "zero_change_resumes": ("nonnegative_int", "an integer >= 0"),
               "min_free_mb": ("nonnegative_int", "an integer >= 0")},
     "worker": {"supervisor_enabled": ("bool", "a boolean"),
                # One-pipeline zero-edit brake: tool calls without a file edit before the single
@@ -616,17 +620,21 @@ def repo_config_path(root: Path) -> Path:
     return root / ".agentkit" / "config.toml"
 
 
-TASK_DEFAULTS = {"snapshot_tokens": 600}
+TASK_DEFAULTS = {"snapshot_tokens": 600, "zero_change_resumes": 1}
 
 
 def task_settings(cfg: dict) -> dict:
-    """[tasks] in effect: the retry-snapshot cap (default 600; 0 disables the feature)."""
+    """[tasks] in effect: the retry-snapshot cap (default 600; 0 disables the feature) and the
+    zero-change resume cap (default 1; 0 disables the auto-resume)."""
     raw = (cfg or {}).get("tasks")
     raw = raw if isinstance(raw, dict) else {}
     out = dict(TASK_DEFAULTS)
     value = raw.get("snapshot_tokens")
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         out["snapshot_tokens"] = value
+    cap = raw.get("zero_change_resumes")
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0:
+        out["zero_change_resumes"] = cap
     return out
 
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.14 — 2026-12-15
+
+Zero-change self-exit guard (found in real task t9ec52f, 2026-12-15: a worker explored 59 rounds and ended its own session with zero file changes; the verdict was honestly `fail`, but the 0.3.8 zero-edit brake only steers mid-run and cannot stop a worker that simply returns). The manager had to relaunch it by hand with a harder brief.
+
+- **Terminal brake.** When a dispatched task reaches terminal with zero changed files AND its check fails, the supervisor resumes it ONCE with a steering brief: first edit within 10 tool calls, create the check's test file first, the task ends only when the check passes. The resume is a visible, countable `zero_change_resume` task event and re-runs the normal segment boundary (retry snapshot, credential rebind, `prior` counters, `resumes`), so the next segment is a first-class retry.
+- **Structural cap, never a loop.** `[tasks] zero_change_resumes` (default 1, `0` off) counts the auto-resumes on the record. A second zero-change terminal performs no resume: the `fail` verdict stands and the manager decides. The guard only fires for write-role tasks; a budget stop, a READONLY/explore/review worker, an `invalid`/`needs_review`/`pass` verdict, or any run that changed a file is untouched.
+- Inventory test `tests/test_zero_change_guard.py` (11 tests) fails on pristine 0.3.13 (`agentkit.tasks.zero_change_guard` / `agentkit.supervisor.zero_change_decision` absent), fails on an unbounded resume, and fails on resume-on-pass. The requeue is applied in the same locked write as the terminal state, so a `task wait` poll never observes a `fail` that is about to be resumed.
+
 ## 0.3.13 — 2026-12-15
 
 Prompt-scheduler must-heading recognition + dropped-item index lines. Found by auditing a real task pack (te44129): AGENTS.md "硬规矩" was dropped by the project-zone cap because _MUST_HEAD matched 硬规则 but not 硬规矩 — heading vocabulary was the defect, _fill's must-first/score-fill/degrade machinery already existed. Synonym set extended （规矩/铁律/红线/底线/纪律/准则 + English), dropped sections now leave a one-line L0 index entry so the model knows they exist, regression test reproduces the te44129 pack shape. No budget numbers changed; semantic recall stays behind the eval gate. Task t772346 (278 rounds, check pass; manager re-ran must-heading+manual 147 passed; pack audit: 572 tok, Bash-heavy 135 calls — worker verification loops, noted).

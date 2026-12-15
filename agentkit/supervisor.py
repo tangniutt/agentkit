@@ -30,6 +30,7 @@ from typing import Callable, Iterable, Optional
 
 MAX_SUPERVISOR_RESUMES = 2  # at most two automatic supervisor resumes per task
 STALL_FACTOR = 2.0  # a segment is checked at 2x its expected elapsed time
+ZERO_CHANGE_RESUME_CAP = 1  # a zero-change failed task is steered ONE more time, never a loop
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,52 @@ def record_resume(task: dict, decision: dict) -> int:
         raise ValueError("cannot record a supervisor resume past the cap")
     task["supervisor_resumes"] = int(decision["supervisor_resumes"])
     return task["supervisor_resumes"]
+
+
+ZERO_CHANGE_STEER = (
+    "The previous attempt ended with ZERO file changes while its check failed. "
+    "Do not survey again. Make the first file edit within the first 10 tool calls, and create the "
+    "test file the check names FIRST (write it even before the fix). The task ends only when the "
+    "check passes; an attempt that changes nothing is a failure, not a finish."
+)
+
+
+def zero_change_resumes(task: dict) -> int:
+    """How many automatic zero-change resumes this task has already used."""
+    try:
+        return max(0, int((task or {}).get("zero_change_resumes") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def zero_change_decision(task: dict, *, changed: bool, verdict: Optional[str], cap: int = ZERO_CHANGE_RESUME_CAP) -> dict:
+    """Decide whether a terminal run with no file changes earns ONE steering resume.
+
+    Fires only for an unchanged worktree whose check FAILED (``verdict == "fail"``). A
+    passing zero-change run is untouched, ``invalid`` (a missing/broken check command) is
+    a configuration problem, not a zero-edit run, and needs_review is the manager's. Past
+    ``cap`` the answer stays ``none``: the verdict stands and the manager decides. This
+    function is pure; the caller records the resume.
+    """
+    try:
+        limit = max(0, int(cap))
+    except (TypeError, ValueError):
+        limit = ZERO_CHANGE_RESUME_CAP
+    if changed or verdict != "fail":
+        return {"action": "none", "zero_change_resumes": zero_change_resumes(task)}
+    used = zero_change_resumes(task)
+    if used >= limit:
+        return {"action": "none", "zero_change_resumes": used}
+    return {"action": "resume", "zero_change_resumes": used + 1, "steer": ZERO_CHANGE_STEER}
+
+
+def record_zero_change_resume(task: dict, decision: dict) -> int:
+    """Persist an allowed zero-change resume on the task record; return the new count."""
+    if decision.get("action") != "resume":
+        raise ValueError("cannot record a zero-change resume past the cap")
+    task["zero_change_resumes"] = int(decision["zero_change_resumes"])
+    task["zero_change_steer"] = str(decision.get("steer") or ZERO_CHANGE_STEER)
+    return task["zero_change_resumes"]
 
 
 def log_tail(path, lines: int = 40, max_bytes: int = 65536) -> str:
