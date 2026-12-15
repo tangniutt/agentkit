@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.12 — 2026-12-15
+
+Corpus harvest automation. Harvest was a manual command nobody ran, so the eval corpus starved at 16 entries. Now acceptance/promotion through the single promote() seam harvests the task into `eval/corpus_real.json`: idempotent by content-hash id, new entries always split="tuning" (never heldout without a recorded split decision), estimates never recorded as measurements, harvester read-only over the task store, and harvest failure never blocks acceptance but is recorded. Manual CLI path unchanged, same merge seam. Task t109f4a on InstaBox (133 rounds, check pass, needs_review only for its own test; manager re-ran harvest+manual 115 passed). Local full-body attempt (te44129) was killed 5x by VM replacement — recovery machinery held, host did not; owner moved the slice to InstaBox.
+
 ## 0.3.11 — 2026-12-15
 
 Builtin deferred tool loading (C-26 WP1 item 5) — closes the gap recorded in the original C-26 WP1 entry. Dispatched through agentkit itself (task te862f5, 337 rounds, ~95 min, verdict needs_review for its own test + a hardcoded-return false positive on the schema builder; manager re-ran deferred+manual 124 passed).

@@ -303,7 +303,29 @@ def promote(ctx_or_root, task_id: str, *, actor: str = "system", now: Optional[f
         memory.promote_task(ctx, task_id)
     except Exception:  # noqa: BLE001 -- a memory read must never undo an accepted promotion
         pass
+    # The corpus follows acceptance: an accepted task is harvested into eval/corpus_real.json
+    # through the single merge seam. Harvest failure is recorded and visible, but it must never
+    # block or roll back an acceptance that already happened.
+    _harvest_accepted(ctx.root, task_id)
     return moved
+
+
+def _harvest_accepted(root, task_id: str) -> None:
+    """Best-effort auto-harvest of one accepted task; never raises into the acceptance."""
+    try:
+        from eval import agate
+    except ImportError:  # installed without the eval package: nothing to feed
+        return
+    root = Path(root)
+    if not (root / ".agentkit" / "tasks").is_dir():  # no store: nothing to harvest, no file made
+        return
+    try:
+        got = agate.auto_harvest(root)
+    except Exception as e:  # noqa: BLE001 -- harvest must never block or roll back acceptance
+        agate.record_harvest_event(root, ok=False, task=task_id, error=str(e)[:300])
+        return
+    agate.record_harvest_event(root, ok=True, task=task_id, added=got["added"],
+                               total=got["total"])
 
 
 def revoke(ctx_or_root, task_id: str, *, actor: str = "system", now: Optional[float] = None,

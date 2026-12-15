@@ -29,6 +29,7 @@ Usage::
 
   python -m eval.agate --seed --repo . --out eval/corpus_real.json   # freeze the seed
   python -m eval.agate --harvest --repo . --out /tmp/harvest.json    # read-only over task stores
+  # acceptance-time: provenance.promote() -> auto_harvest() -> merge_corpus() (same merge seam)
   python -m eval.agate --dry                                         # plan + report, no model
   python -m eval.agate --records run.json --corpus eval/corpus_real.json --out gate.json
   python -m eval.agate --real --repo . --backend builtin --model NAME --base-url URL \\
@@ -354,6 +355,69 @@ def harvest_task_store(root) -> dict:
     return {"entries": sorted(entries.values(), key=lambda e: e["id"]),
             "read": read, "skipped": skipped, "skip_reasons": skip_reasons,
             "read_only": True}
+
+
+def merge_corpus(path, incoming, *, extra: Optional[dict] = None,
+                 read_from=None, write: bool = True) -> dict:
+    """The ONE merge seam: existing entries kept, new ones enter ``tuning`` idempotently.
+
+    A new task is never held out without a recorded split decision, so the split is assigned
+    here and nowhere else -- whatever a caller passed on an incoming entry is overwritten. The
+    merged corpus is validated *before* the file is touched, so a bad entry (say an estimate
+    recorded as a measurement) leaves the corpus exactly as it was. Both the manual
+    ``--harvest`` CLI and the acceptance-time auto-harvest call this; there is no second copy.
+    ``read_from`` reads a different file than the one written (``--corpus`` in, ``--out``
+    out); ``write=False`` merges and validates in memory only.
+    """
+    path = Path(path)
+    src = Path(read_from) if read_from else path
+    existing: dict = {}
+    if src.is_file():
+        existing = json.loads(src.read_text(encoding="utf-8"))
+    merged = {e["id"]: e for e in existing.get("entries") or []}
+    added = 0
+    for entry in incoming:
+        if entry["id"] in merged:
+            continue  # content id: the same task harvested twice is one entry
+        entry["split"] = "tuning"
+        merged[entry["id"]] = entry
+        added += 1
+    data = {**existing, **(extra or {}), "schema_version": "2.0", "epsilon": EPSILON,
+            "entries": sorted(merged.values(), key=lambda e: e["id"])}
+    data.setdefault("frozen", time.strftime("%Y-%m-%d"))
+    data.setdefault("split_rule", "seed split is fixed; harvested tasks enter tuning until a "
+                                 "held-out decision is recorded")
+    if data["entries"]:
+        data = validate_corpus(data)
+    if write and (added or (not path.is_file() and data["entries"])):
+        _write(path, data)
+    return {"added": added, "total": len(data["entries"]), "corpus": str(path)}
+
+
+def auto_harvest(root, corpus_path=None) -> dict:
+    """Acceptance-time harvest: read the task store, merge into the repo's corpus. Never writes
+    the store (the harvester raises if a byte moves); writes only the corpus file.
+
+    The corpus is the repo's own ``eval/corpus_real.json`` under ``root`` -- not this module's
+    frozen file -- so a task store and the corpus it feeds always travel together.
+    """
+    root = Path(root)
+    corpus = Path(corpus_path) if corpus_path else root / "eval" / "corpus_real.json"
+    got = harvest_task_store(root)
+    merged = merge_corpus(corpus, got["entries"],
+                          extra={"harvested": time.strftime("%Y-%m-%d")})
+    return {**merged, "read": got["read"], "skipped": got["skipped"],
+            "read_only": got["read_only"]}
+
+
+def record_harvest_event(root, *, ok: bool, **fields) -> None:
+    """A harvest outcome is always recorded, success or failure: never silent."""
+    try:
+        from agentkit.events import EventLog
+
+        EventLog(Path(root), "corpus-harvest", "eval").emit("corpus_harvest", ok=ok, **fields)
+    except Exception:  # noqa: BLE001 -- logging must never break an acceptance
+        pass
 
 
 # ------------------------------------------------------------------ history seed
@@ -744,30 +808,11 @@ def main(argv=None) -> int:
 
     if a.harvest:
         got = harvest_task_store(a.repo)
-        incoming = got["entries"]
-        existing = {"entries": []}
-        if Path(a.corpus).is_file():
-            existing = json.loads(Path(a.corpus).read_text(encoding="utf-8"))
-        merged = {e["id"]: e for e in existing.get("entries") or []}
-        added = 0
-        for entry in incoming:
-            if entry["id"] in merged:
-                continue
-            entry["split"] = "tuning"  # a new task is never held out without a split decision
-            merged[entry["id"]] = entry
-            added += 1
-        data = {**existing, "schema_version": "2.0", "epsilon": EPSILON,
-                "entries": sorted(merged.values(), key=lambda e: e["id"])}
-        data.setdefault("frozen", time.strftime("%Y-%m-%d"))
-        data.setdefault("split_rule", "seed split is fixed; harvested tasks enter tuning until a "
-                                     "held-out decision is recorded")
-        if data["entries"]:
-            data = validate_corpus(data)
-        if a.out:
-            _write(a.out, data)
-        print(f"harvest: {len(incoming)} real entries read from {got['read']} task records "
-              f"({got['skipped']} skipped, read-only); {added} new; corpus now "
-              f"{len(data['entries'])} entries; wrote {a.out or '(stdout only)'}")
+        merged = merge_corpus(a.out or a.corpus, got["entries"], read_from=a.corpus,
+                              write=bool(a.out))
+        print(f"harvest: {len(got['entries'])} real entries read from {got['read']} task records "
+              f"({got['skipped']} skipped, read-only); {merged['added']} new; corpus now "
+              f"{merged['total']} entries; wrote {a.out or '(stdout only)'}")
         return 0
 
     corpus = load_corpus(a.corpus)
