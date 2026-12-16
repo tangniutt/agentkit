@@ -3141,14 +3141,17 @@ class ExternalBrakeObserver:
 
     def __init__(self, root: Path, tid: str, wt: Path, cfg: dict, events: EventLog, *,
                  rounds, stop=None, goal: str = "", interval: float = 1.0):
+        from .worker import CORE_EDIT_STEER, CORE_EDIT_STOP, TEST_EDIT_GRACE
+
         w = dict((cfg or {}).get("worker") or {})
         self.root, self.tid, self.wt, self.events = Path(root), tid, Path(wt), events
         self.rounds = rounds
         self.stop = stop
         self.goal = goal
-        self.steer_at = int(w.get("core_edit_steer") or 0)
-        self.stop_at = int(w.get("core_edit_stop") or 0)
-        self.grace_rounds = int(w.get("test_edit_grace") or 0)
+        # Absent keys mean "the builtin loop's default", not "off" (see external_brake_observer).
+        self.steer_at = int(w.get("core_edit_steer", CORE_EDIT_STEER) or 0)
+        self.stop_at = int(w.get("core_edit_stop", CORE_EDIT_STOP) or 0)
+        self.grace_rounds = int(w.get("test_edit_grace", TEST_EDIT_GRACE) or 0)
         self.interval = interval
         self.base = int(rounds() or 0)
         self._last_rounds = None
@@ -3228,11 +3231,20 @@ class ExternalBrakeObserver:
 
 def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backend: str,
                             events: EventLog, rounds, stop=None, goal: str = ""):
-    """The observer for an external backend, or None (builtin loop brakes itself; 0 = off)."""
+    """The observer for an external backend, or None (builtin loop brakes itself; 0 = off).
+
+    A config that never mentions ``[worker] core_edit_steer/core_edit_stop`` means "use the
+    defaults", exactly as the builtin loop reads them; treating the absent keys as 0 silently
+    disabled the observer for every real dispatch (0.3.33, task tcef62b: zero brake events).
+    An explicit ``0`` still turns that brake off.
+    """
     if backend == "builtin":
         return None
+    from .worker import CORE_EDIT_STEER, CORE_EDIT_STOP
+
     w = dict((cfg or {}).get("worker") or {})
-    if not int(w.get("core_edit_steer") or 0) and not int(w.get("core_edit_stop") or 0):
+    if not int(w.get("core_edit_steer", CORE_EDIT_STEER) or 0) \
+            and not int(w.get("core_edit_stop", CORE_EDIT_STOP) or 0):
         return None
     return ExternalBrakeObserver(root, tid, wt, cfg, events, rounds=rounds, stop=stop, goal=goal)
 
