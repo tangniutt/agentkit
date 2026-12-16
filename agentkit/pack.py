@@ -104,6 +104,16 @@ def _default_memory_floor() -> float:
 
 
 MEMORY_FLOOR = _default_memory_floor()
+# Relevance floor for the PROCEDURES zone (0.3.21), an exact mirror of the memory zone's gate.
+# The 0.3.20 zone ablation (26 corpus briefs) showed the procedures cap of 400 is binding: a cap of
+# 200 would cut 181 tok of mean pack with zero must-item loss -- so the zone is spending budget on
+# items it keeps "by score fill", where the score is ``1.0 + 0.1 * len(evidence)``, a seniority
+# proxy, never relevance to THIS task. A procedure the recall only grazed at a deep rank is kept
+# whenever the zone still has room, exactly the te44129 shape that motivated ``memory_floor``.
+# The floor sits on the recall fusion's OWN scale (see ``MEMORY_FLOOR`` above), so the default is
+# the same ``1 / (RRF_K + 1)``: a procedure must clear one top-ranked lexical or anchor hit.
+# ``[pack] procedures_floor`` overrides it; 0 disables the floor (the pre-0.3.21 behavior).
+PROCEDURES_FLOOR = MEMORY_FLOOR
 _PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
 _TICK_RE = re.compile(r"`([^`\n]{1,120})`")
 
@@ -125,11 +135,16 @@ def settings(cfg: dict) -> dict:
     keep = raw.get("tools_native_keep")
     must_tokens = raw.get("must_tokens")
     floor = raw.get("memory_floor")
+    proc_floor = raw.get("procedures_floor")
     snapshot = raw.get("memory_snapshot")
     return {"enabled": enabled is not False, "budget": budget,
             # te44129: relevance floor for the memory zone (see MEMORY_FLOOR for the scale).
             "memory_floor": (float(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool)
                              and floor >= 0 else MEMORY_FLOOR),
+            # 0.3.21: the same gate for the procedures zone (see PROCEDURES_FLOOR).
+            "procedures_floor": (float(proc_floor) if isinstance(proc_floor, (int, float))
+                                 and not isinstance(proc_floor, bool) and proc_floor >= 0
+                                 else PROCEDURES_FLOOR),
             # Pack portability: a host with no local store reads its entries from this JSON file
             # (``agentkit memory export`` on the manager, ``memory import`` on the worker).
             "memory_snapshot": snapshot.strip() if isinstance(snapshot, str) else "",
@@ -1112,11 +1127,14 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # and index lines never enter this gate (they are built elsewhere or must=True). With no score
     # (recall failed, or the entry was never ranked) nothing is refused.
     floor = st["memory_floor"]
+    proc_floor = st["procedures_floor"]
     try:
-        rel = _memory_relevance(ctx, mems, goal, touched, index=store_state == "ok") if floor > 0 and mems else {}
+        rel = (_memory_relevance(ctx, mems, goal, touched, index=store_state == "ok")
+               if (floor > 0 or proc_floor > 0) and mems else {})
     except Exception:  # noqa: BLE001 -- a relevance read must never break context assembly
         rel = {}
     below_floor: list = []
+    proc_below_floor: list = []
 
     dec_items, mem_items = [], []
     used_ids: set = set()
@@ -1156,6 +1174,12 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
             mem_items.append(Item("memory", f"page:{page['id']}", text, 4.0, False, "L2", page["id"],
                                   alt=[("L0", f"- page {page['id']}: agentkit memory show page:{page['id']}")]))
     # C-22 5.2 procedures whose applies_to matches this task type
+    # 0.3.21: a procedure filler has to earn its zone budget exactly as a memory filler does. The
+    # item score below (``1.0 + 0.1 * len(evidence)``) is seniority, not relevance, so it cannot
+    # decide admission on its own; the recall's RRF score against this task's goal does. A
+    # procedure below ``[pack] procedures_floor`` is refused even with room left, recorded
+    # ``below-floor`` with its score, and put back into the L0 index pass below. Items recall
+    # never scored (no evidence either way) and index lines are admitted, as in the memory zone.
     ttype = str(t.get("type") or "")
     proc_items = []
     for m in mems:
@@ -1164,12 +1188,43 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         applies = [str(x) for x in (m.get("applies_to") or [])]
         if applies and ttype not in applies and "*" not in applies:
             continue
+        r = rel.get(m["id"])
+        if proc_floor > 0 and r is not None and r < proc_floor:
+            proc_below_floor.append({"id": m["id"], "score": round(r, 5),
+                                     "tokens": estimate(_entry_text(m))})
+            used_ids.add(m["id"])
+            continue
         proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
                                False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
         used_ids.add(m["id"])
     zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest,
                                reserve=st["must_tokens"] or 0)
     zones["procedures"] = _fill(dedup(proc_items), budget["procedures"], manifest)
+    for row in proc_below_floor:
+        manifest["dropped"].append({"zone": "procedures", "id": row["id"], "tokens": row["tokens"],
+                                    "reason": "below-floor", "score": row["score"]})
+    if proc_floor > 0:
+        manifest["procedures_floor"] = proc_floor
+    if proc_below_floor:
+        # 0.3.13's rule, mirrored from the memory index: refused from the prompt is not invisible.
+        # Must=True (neither budget nor the arbiter may refuse the pointer), level "index" so the
+        # must_inject roll-up counts it as a pointer, not as binding content.
+        room = max(budget["procedures"] - sum(i.tokens for i in zones["procedures"]), 60)
+        zones["procedures"].append(Item("procedures", "index:hint", "Other procedures "
+                                        "(read one with: agentkit memory show ID):", 0.0, True, "index"))
+        listed, cut = [], 0
+        for row in proc_below_floor:
+            m = by_id.get(row["id"]) or {}
+            ln = _entry_l0(m) if m else f"- {row['id']}: (procedure)"
+            if estimate("\n".join(listed + [ln])) > room:
+                cut += 1
+                continue
+            listed.append(ln)
+            zones["procedures"].append(Item("procedures", f"index:{row['id']}", ln, 0.0, True, "index",
+                                            str(m.get("source") or "")))
+        if cut:
+            zones["procedures"].append(Item("procedures", "index:more",
+                                            f"(+{cut} more: agentkit memory list)", 0.0, True, "index"))
     zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
     # te44129: a memory filler refused by the floor is recorded with the score that refused it, so
     # a reader can see the gate rather than guess. It stays out of the brief but is put back at the
