@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1635 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4953 tokens).
+JSON form: `agentkit manual` (overview, ~1634 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4962 tokens).
 
 ## Quick start (supervisor)
 
@@ -429,16 +429,17 @@ memory snapshot JSON out
 
 ### `agentkit memory import`
 
-memory snapshot in (idempotent)
+merge snapshot in; local wins conflicts
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `path` | str |  |  |
+| `--theirs` | bool |  | on a same-id conflict, overwrite the local entry with the snapshot copy |
 
-- **Output `data`:** `path,imported,skipped`
+- **Output `data`:** `path,added,replaced,conflicts,skipped,counts`
 - **Errors:** only the common ones
 - **Side effects:** state
-- **Example:** `agentkit memory import snap.json`
+- **Example:** `agentkit memory import snap.json --theirs`
 
 ### `agentkit memory curate`
 

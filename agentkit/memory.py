@@ -183,20 +183,30 @@ def load_snapshot(path: str) -> list:
     return sorted(out, key=lambda m: m["id"])
 
 
-def import_snapshot(ctx: Ctx, path: str) -> dict:
-    """Write snapshot entries into this host's store, keyed by entry id (idempotent).
+def import_snapshot(ctx: Ctx, path: str, theirs: bool = False) -> dict:
+    """Merge snapshot entries into this host's store, keyed by entry id.
 
-    A missing id is created, a changed entry is rewritten in place, an identical one is skipped;
-    importing the same file twice therefore leaves the store byte-identical after the first run."""
-    imported, skipped = [], 0
+    Return merge (box -> local): a missing id is added, an identical one is skipped, and an id that
+    exists locally with different content is a conflict. Conflicts keep the local copy by default
+    (``theirs=True`` overwrites it), so importing the same file twice changes nothing the second time.
+    """
+    added, replaced, conflicts, skipped = [], [], [], 0
     for m in load_snapshot(path):
         existing = _memory_path(ctx, m["id"])
-        if existing.exists() and _same_entry(_parse(existing), m):
-            skipped += 1
-            continue
+        if existing.exists():
+            if _same_entry(_parse(existing), m):
+                skipped += 1
+                continue
+            if not theirs:
+                conflicts.append(m["id"])
+                continue
+            replaced.append(m["id"])
+        else:
+            added.append(m["id"])
         _write(ctx, m)
-        imported.append(m["id"])
-    return {"imported": imported, "skipped": skipped}
+    return {"added": added, "replaced": replaced, "conflicts": conflicts, "skipped": skipped,
+            "counts": {"added": len(added), "replaced": len(replaced),
+                       "conflicts": len(conflicts), "skipped": skipped}}
 
 
 PAGES = ("architecture", "constraints", "rejected", "verification")
@@ -1015,7 +1025,7 @@ def cmd_memory(ctx: Ctx, a) -> Result:
         doc = export_snapshot(ctx, a.path)
         return Result({"path": a.path, "entries": len(doc["entries"]), "version": doc["version"]})
     if sub == "import":
-        return Result({"path": a.path, **import_snapshot(ctx, a.path)})
+        return Result({"path": a.path, **import_snapshot(ctx, a.path, theirs=getattr(a, "theirs", False))})
     if sub == "curate":
         from . import curator
 

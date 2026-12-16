@@ -111,18 +111,19 @@ def test_snapshot_round_trip_is_idempotent_by_id(tmp_path):
     dst.mkdir()
     dctx = Ctx(root=dst, cwd=dst)
     first = memory.import_snapshot(dctx, str(out))
-    assert sorted(first["imported"]) == ["corpus-harvest", "owner-style"]
+    assert sorted(first["added"]) == ["corpus-harvest", "owner-style"]
     got = {m["id"]: m for m in memory.load_all(dctx)}
     assert got["corpus-harvest"]["body"].rstrip() == HARVEST_BODY
     assert got["owner-style"]["pinned"] is True
 
     # a second import is a no-op: entries are keyed by id, never duplicated or rewritten
     second = memory.import_snapshot(dctx, str(out))
-    assert second["imported"] == [] and second["skipped"] == 2
+    assert second["added"] == [] and second["skipped"] == 2
     assert len(memory.load_all(dctx)) == 2
 
 
-def test_import_updates_an_existing_entry_in_place(tmp_path):
+def test_import_keeps_the_local_entry_unless_theirs(tmp_path):
+    """Return merge (0.3.28): a same-id different-content entry is a conflict; local wins by default."""
     src = _seed(tmp_path / "src")
     ctx = Ctx(root=src, cwd=src)
     memory.add(ctx, "Corpus harvest", HARVEST_BODY, "lessons", mid="corpus-harvest",
@@ -137,7 +138,10 @@ def test_import_updates_an_existing_entry_in_place(tmp_path):
     memory.add(dctx, "Corpus harvest", "old body", "lessons", mid="corpus-harvest",
                anchors=["eval/agate.py"])
     r = memory.import_snapshot(dctx, str(out))
-    assert r["imported"] == ["corpus-harvest"]
+    assert r["conflicts"] == ["corpus-harvest"]
+    assert memory.get(dctx, "corpus-harvest")["body"].rstrip() == "old body"
+    r2 = memory.import_snapshot(dctx, str(out), theirs=True)
+    assert r2["replaced"] == ["corpus-harvest"]
     assert memory.get(dctx, "corpus-harvest")["body"].rstrip() == HARVEST_BODY
 
 

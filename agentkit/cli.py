@@ -154,8 +154,10 @@ def build_parser() -> argparse.ArgumentParser:
     ms.add_parser("brief")
     me = ms.add_parser("export", help="export memory entries to a snapshot JSON file")
     me.add_argument("path")
-    mi = ms.add_parser("import", help="import memory entries from a snapshot JSON file (idempotent by id)")
+    mi = ms.add_parser("import", help="merge a snapshot JSON file into memory by entry id; local wins")
     mi.add_argument("path")
+    mi.add_argument("--theirs", action="store_true",
+                    help="on a same-id conflict, overwrite the local entry with the snapshot copy")
     mc = ms.add_parser("curate", help="propose memory maintenance; --apply FILE writes the changes")
     mw = mc.add_mutually_exclusive_group()
     mw.add_argument("--since", help="window mode: tasks finished on/after 7d / 24h / 30m or 2026-12-01")
