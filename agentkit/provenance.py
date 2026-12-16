@@ -313,6 +313,9 @@ def promote(ctx_or_root, task_id: str, *, actor: str = "system", now: Optional[f
 def _harvest_accepted(root, task_id: str) -> None:
     """Best-effort auto-harvest of one accepted task; never raises into the acceptance."""
     try:
+        import sys as _sys
+        if str(root) not in _sys.path:
+            _sys.path.insert(0, str(root))
         from eval import agate
     except ImportError:  # installed without the eval package: nothing to feed
         return

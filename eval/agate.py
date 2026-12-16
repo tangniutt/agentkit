@@ -270,16 +270,27 @@ def _measure_tokens(usage) -> dict:
     return out
 
 
-def _task_to_entry(task: dict, report: dict, *, split: str = "tuning") -> Optional[dict]:
+def _checks_passed(report: dict) -> bool:
+    """True when the report records at least one check and every recorded check passed."""
+    checks = (report or {}).get("checks")
+    return bool(checks) and all(isinstance(c, dict) and c.get("result") == "pass"
+                                and c.get("exit", 0) == 0 for c in checks)
+
+
+def _task_to_entry(task: dict, report: dict, *, split: str = "tuning",
+                   verified_elsewhere: bool = False) -> Optional[dict]:
     goal = task.get("goal_summary_en") or task.get("goal_original") or task.get("goal") or ""
-    brief = _one_line(redact_text(" ".join(str(goal).splitlines()[:1])), "task brief")
+    brief = _one_line(redact_text(" ".join(str(goal).splitlines()[:1]))[:BRIEF_MAX], "task brief")
     checks = task.get("checks")
     base = task.get("base")
     verdict = task.get("verdict") or (report or {}).get("verdict")
     if not checks or not base or verdict not in VERDICTS:
         return None
     if task.get("status") != "done" or verdict != "pass":
-        return None  # a task without a verified acceptance has no reusable outcome
+        # Backfill only: a needs_review record is a verified acceptance when its own report says
+        # every check passed. The verdict is kept as recorded, never upgraded to pass.
+        if not (verified_elsewhere and verdict == "needs_review" and _checks_passed(report)):
+            return None  # a task without a verified acceptance has no reusable outcome
     changed = (report or {}).get("changed")
     diff = {"files": len(changed)} if isinstance(changed, list) else None
     rounds = task.get("rounds")
@@ -298,13 +309,18 @@ def _task_to_entry(task: dict, report: dict, *, split: str = "tuning") -> Option
     return entry
 
 
-def harvest_task_store(root) -> dict:
+def harvest_task_store(root, *, backfill: bool = False) -> dict:
     """Read every task record under ``root`` and return corpus entries. Never writes.
 
-    Only a task whose acceptance actually verified (status done, verdict pass) with a check and
-    a base commit is an entry: a rejected or broken task has no reusable outcome to offer the
-    gate. The rest are reported with a reason, never dropped silently. The store is snapshotted
-    before and after the read and a change raises -- the harvester has no business writing.
+    Only a task whose acceptance actually verified with a check and a base commit is an entry: a
+    rejected or broken task has no reusable outcome to offer the gate. The rest are reported with
+    a reason, never dropped silently. The store is snapshotted before and after the read and a
+    change raises -- the harvester has no business writing.
+
+    ``backfill=True`` is the historical-corpus mode: it also admits a ``needs_review`` record
+    whose own report shows every check passing (the honest landing shape -- the verifier flags
+    any task that wrote its own acceptance test). The verdict stays ``needs_review``; nothing is
+    upgraded to ``pass``. The acceptance-time call keeps the strict gate.
     """
     root = Path(root)
     store = root / ".agentkit" / "tasks"  # only what is read: logs/worktrees are not ours to police
@@ -312,6 +328,12 @@ def harvest_task_store(root) -> dict:
     entries: dict[str, dict] = {}
     read = skipped = 0
     skip_reasons: dict[str, int] = {}
+
+    def skip(reason: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
     for td in sorted(store.iterdir()) if store.exists() else []:
         task_file = td / "task.json"
         if not task_file.is_file():
@@ -320,8 +342,7 @@ def harvest_task_store(root) -> dict:
         try:
             task = json.loads(task_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            skipped += 1
-            skip_reasons["unreadable task.json"] = skip_reasons.get("unreadable task.json", 0) + 1
+            skip("unreadable task.json")
             continue
         report = {}
         rp = td / "report.json"
@@ -330,16 +351,25 @@ def harvest_task_store(root) -> dict:
                 report = json.loads(rp.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 report = {}
-        if report.get("suspicious"):
-            skipped += 1
-            skip_reasons["suspicious run"] = skip_reasons.get("suspicious run", 0) + 1
+        if backfill and task.get("rejected"):
+            skip("task was rejected")
             continue
-        entry = _task_to_entry(task, report)
+        if not backfill and report.get("suspicious"):
+            skip("suspicious run")
+            continue
+        entry = _task_to_entry(task, report, verified_elsewhere=backfill)
         if entry is None:
-            skipped += 1
-            reason = "no verified acceptance recorded (done + pass/check/base)"
-            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+            verdict = task.get("verdict") or report.get("verdict")
+            if task.get("status") != "done":
+                reason = f"not terminal-done (status {task.get('status') or 'unknown'})"
+            elif verdict == "needs_review":
+                reason = "needs_review without a passing check in its report"
+            else:
+                reason = "no verified acceptance recorded (done + pass/check/base)"
+            skip(reason)
             continue
+        if backfill and report.get("suspicious"):
+            entry["provenance"]["suspicious"] = report["suspicious"][:4]
         known = entries.get(entry["id"])
         if known is None:
             entries[entry["id"]] = entry
@@ -355,6 +385,19 @@ def harvest_task_store(root) -> dict:
     return {"entries": sorted(entries.values(), key=lambda e: e["id"]),
             "read": read, "skipped": skipped, "skip_reasons": skip_reasons,
             "read_only": True}
+
+
+def backfill_task_store(root) -> dict:
+    """One-shot historical backfill: the same reader over the task store, wider terminal gate.
+
+    Why the corpus stayed at its seed: the acceptance-time harvest only runs from
+    ``decide(accept=True)`` (``provenance.promote``), and the manager lands most slices by
+    merging the branch, not by accepting the task -- and every landed record that wrote its own
+    acceptance test is ``needs_review``, which the strict gate refuses. Backfill reads the same
+    records through ``harvest_task_store(backfill=True)`` and merges them through the one
+    ``merge_corpus`` seam, so shape, tuning split and content-hash idempotency are unchanged.
+    """
+    return harvest_task_store(root, backfill=True)
 
 
 def merge_corpus(path, incoming, *, extra: Optional[dict] = None,
@@ -778,6 +821,9 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", action="store_true", help="derive entries from release history")
     ap.add_argument("--no-verify", action="store_true", help="seed without running the tests at the tag")
     ap.add_argument("--harvest", action="store_true", help="read task stores into corpus entries")
+    ap.add_argument("--backfill", action="store_true",
+                    help="harvest historical terminal tasks in place (also needs_review with all "
+                         "checks passing); idempotent, entries always tuning")
     ap.add_argument("--out", help="write the JSON report/corpus here")
     ap.add_argument("--dry", action="store_true", help="plan every pair; no worker, no quota (default)")
     ap.add_argument("--records", help="run records JSON from a previous real run")
@@ -806,13 +852,17 @@ def main(argv=None) -> int:
               f"skipped {len(data['skipped'])} releases with no added test; wrote {out}")
         return 0
 
-    if a.harvest:
-        got = harvest_task_store(a.repo)
-        merged = merge_corpus(a.out or a.corpus, got["entries"], read_from=a.corpus,
-                              write=bool(a.out))
-        print(f"harvest: {len(got['entries'])} real entries read from {got['read']} task records "
+    if a.harvest or a.backfill:
+        got = harvest_task_store(a.repo, backfill=a.backfill)
+        extra = {"harvested": time.strftime("%Y-%m-%d")} if a.backfill else {}
+        target = a.out or a.corpus
+        # Backfill defaults to writing in place; harvest needs --out (read-only over the corpus).
+        write = bool(a.out) or a.backfill
+        merged = merge_corpus(target, got["entries"], read_from=a.corpus, write=write, extra=extra)
+        label = "backfill" if a.backfill else "harvest"
+        print(f"{label}: {len(got['entries'])} real entries read from {got['read']} task records "
               f"({got['skipped']} skipped, read-only); {merged['added']} new; corpus now "
-              f"{merged['total']} entries; wrote {a.out or '(stdout only)'}")
+              f"{merged['total']} entries; wrote {target if write else '(stdout only)'}")
         return 0
 
     corpus = load_corpus(a.corpus)

@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1624 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4914 tokens).
+JSON form: `agentkit manual` (overview, ~1635 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4953 tokens).
 
 ## Quick start (supervisor)
 
@@ -1144,6 +1144,20 @@ carry facts; stale refused
 - **Errors:** `AK-EVIDENCE-STALE` (an evidence corpus cites files that changed in this tree; the import was refused), `AK-USAGE` (bad command line arguments)
 - **Side effects:** state
 - **Example:** `agentkit evidence import facts.json --into group:g1a2b3c`
+
+### `agentkit eval`
+
+backfill: terminal tasks -> corpus
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `sub` | str | `backfill` | optional; backfill (default): harvest every terminal verified task into the corpus |
+| `--corpus` | str |  | corpus file to merge into (default: eval/corpus_real.json) |
+
+- **Output `data`:** `backfilled,total,read,skipped,skip_reasons,corpus`
+- **Errors:** `AK-USAGE` (bad command line arguments)
+- **Side effects:** repo
+- **Example:** `agentkit eval`
 
 ### `agentkit manual`
 

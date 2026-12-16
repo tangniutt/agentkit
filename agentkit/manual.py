@@ -187,6 +187,8 @@ SPEC: dict = {
     "pack": {"do": "task context | code evidence | direct session",
              "out": "task,enabled,tokens,goal,brief,resume? | direct,goal,text,tokens,estimate,explore | manifest",
              "err": ["AK-TASK-UNKNOWN", "AK-USAGE"], "fx": ["ro", "state"], "ex": "agentkit pack --goal 'fix add()' --path calc.py"},
+    "eval": {"do": "backfill: terminal tasks -> corpus", "out": "backfilled,total,read,skipped,skip_reasons,corpus",
+             "err": ["AK-USAGE"], "fx": ["repo"], "ex": "agentkit eval"},
     "tools refresh": {"do": "cache tool catalog", "out": "servers,refreshed,failed",
                       "err": ["AK-MCP-UNKNOWN", "AK-TOOLCAT-HANDSHAKE"], "fx": ["exec", "state"],
                       "ex": "agentkit tools refresh --server N"},

@@ -7,11 +7,11 @@
  "entries": [
   {
    "split": "tuning",
-   "brief": "Land v0.2.3: the release's acceptance tests must pass at the tag.",
-   "baseline_ref": "f1cdc715f56908ac87d6790287b2ad40aa981541",
-   "landed_ref": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+   "brief": "Post-0.3.1 batch 2: a rolling per-model feedback table, RECORD ONLY (owner decision 2026-12-11: the filtered borrow list's item ③ is downgraded to a ledger the manager reads — personal-scale data is too small for auto-cooling or auto-routing statistics).",
+   "baseline_ref": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
+   "landed_ref": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
    "check": [
-    "tests/test_images.py"
+    "tests/test_model_ledger.py"
    ],
    "outcome": {
     "state": "landed",
@@ -22,40 +22,96 @@
      "source": "unmeasured",
      "reason": "git history records no gateway usage for release slices"
     },
-    "verified_at": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+    "verified_at": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
     "runs": [
      {
-      "check": "tests/test_images.py",
+      "check": "tests/test_model_ledger.py",
       "exit": 0
      }
     ]
    },
    "provenance": {
     "source": "git-history",
-    "ref": "v0.2.3",
+    "ref": "v0.3.2",
     "recorded": "2026-12-14",
-    "note": "release v0.2.3 on top of v0.2.2; check = test files the release added"
+    "note": "release v0.3.2 on top of v0.3.1; check = test files the release added"
    },
-   "id": "ec_cc8f99821524344e"
+   "id": "ec_0b11bc769cd1b451"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 1: explicit task state machine (`agentkit/statemachine.py`, new). Worker output is untrusted by default; only a clean verification or a human decision promotes it — now as structure, not convention. First slice dispatched THROUGH agentkit itself (task ta6e7ac, mig",
+   "baseline_ref": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+   "landed_ref": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+   "check": [
+    "tests/test_statemachine.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+    "runs": [
+     {
+      "check": "tests/test_statemachine.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.4",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.4 on top of v0.3.3; check = test files the release added"
+   },
+   "id": "ec_0ef49272962295b7"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 2: single Executor gate (`agentkit/executor.py`, new). Execution is now a policy decision, not a per-call-site habit: every spawn that runs code influenced by a worker, a project, a configured server or a model goes through one gate with an immutable `SpawnPolicy`",
+   "baseline_ref": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
+   "landed_ref": "c39de8b63824f760d98b0049e39e576e8be85e26",
+   "check": [
+    "tests/test_executor.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "c39de8b63824f760d98b0049e39e576e8be85e26",
+    "runs": [
+     {
+      "check": "tests/test_executor.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.5",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.5 on top of v0.3.4; check = test files the release added"
+   },
+   "id": "ec_13b943a1e319df9f"
   },
   {
    "split": "tuning",
-   "brief": "Land v0.2.6: the release's acceptance tests must pass at the tag.",
-   "baseline_ref": "9e5f284953297aab804fdb15c67407b69ba0ee80",
-   "landed_ref": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+   "brief": "Released 2026-12-12. Post-0.3.0 batch 1: compact retry snapshots and a bounded group known-findings scratchpad.",
+   "baseline_ref": "030cca2d4fa927d6bcc79087470deb0e13046369",
+   "landed_ref": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
    "check": [
-    "tests/test_acceptance_freeze.py",
-    "tests/test_claude_code_backend.py",
-    "tests/test_claude_code_task.py",
-    "tests/test_config_failclosed.py",
-    "tests/test_config_validate.py",
-    "tests/test_memory_unit.py",
-    "tests/test_reviewer_hook.py",
-    "tests/test_run_bounded.py",
-    "tests/test_run_interrupt.py",
-    "tests/test_skill_doc_mount.py",
-    "tests/test_supervisor.py",
-    "tests/test_supervisor_wiring.py"
+    "tests/test_group_scratchpad.py",
+    "tests/test_retry_snapshot.py"
    ],
    "outcome": {
     "state": "landed",
@@ -66,65 +122,449 @@
      "source": "unmeasured",
      "reason": "git history records no gateway usage for release slices"
     },
-    "verified_at": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+    "verified_at": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
     "runs": [
      {
-      "check": "tests/test_acceptance_freeze.py",
+      "check": "tests/test_group_scratchpad.py",
       "exit": 0
      },
      {
-      "check": "tests/test_claude_code_backend.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_claude_code_task.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_config_failclosed.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_config_validate.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_memory_unit.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_reviewer_hook.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_run_bounded.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_run_interrupt.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_skill_doc_mount.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_supervisor.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_supervisor_wiring.py",
+      "check": "tests/test_retry_snapshot.py",
       "exit": 0
      }
     ]
    },
    "provenance": {
     "source": "git-history",
-    "ref": "v0.2.6",
+    "ref": "v0.3.1",
     "recorded": "2026-12-14",
-    "note": "release v0.2.6 on top of v0.2.4; check = test files the release added"
+    "note": "release v0.3.1 on top of v0.3.0; check = test files the release added"
    },
-   "id": "ec_c8243448f5269744"
+   "id": "ec_2fdac09879890d16"
+  },
+  {
+   "split": "tuning",
+   "brief": "Fix C part 1 tests (issue #34): add the three contract tests for the handoff loop that just landed on main (commit 8fe8273). The code change is already in main - do NOT modify agentkit/tasks.py or any source file; this task is tests only. Make the FIRST edit within 5 rounds.",
+   "baseline_ref": "8fe827375f0830b23bbdd5cc338888d802bc3489",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_m2_tasks.py tests/test_handoff_unit.py -q"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 1
+    },
+    "rounds": 21,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "tf3808e"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/tf3808e/",
+    "suspicious": [
+     {
+      "flag": "tests_modified",
+      "paths": [
+       "tests/test_m2_tasks.py"
+      ]
+     },
+     {
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_m2_tasks.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_433067c896ef5283"
+  },
+  {
+   "split": "heldout",
+   "brief": "One pipeline: single task = group of one (owner direction 2026-12-15 — a group is just multiple single tasks running concurrently). Explore pre-read, evidence, the dispatch seam and files-first were group/plan-only, so single-task workers re-read the codebase from zero; now every",
+   "baseline_ref": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+   "landed_ref": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
+   "check": [
+    "tests/test_one_pipeline.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
+    "runs": [
+     {
+      "check": "tests/test_one_pipeline.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.8",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.8 on top of v0.3.7; check = test files the release added"
+   },
+   "id": "ec_4a9a5234a0229333"
+  },
+  {
+   "split": "tuning",
+   "brief": "Released 2026-12-12. C-26 tools zone + task groups (WP0-WP6) and the decision-model seats.",
+   "baseline_ref": "ff28506b22d3e4593d4d0872b57bafb59f717125",
+   "landed_ref": "030cca2d4fa927d6bcc79087470deb0e13046369",
+   "check": [
+    "tests/test_c26_eval.py",
+    "tests/test_completion_report.py",
+    "tests/test_decision_seat.py",
+    "tests/test_dispatch_seam.py",
+    "tests/test_group_presets.py",
+    "tests/test_group_scheduler5.py",
+    "tests/test_groups.py",
+    "tests/test_isolation.py",
+    "tests/test_mcp_server_core.py",
+    "tests/test_must_inject.py",
+    "tests/test_script_grants.py",
+    "tests/test_tools_zone.py",
+    "tests/test_usage.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "030cca2d4fa927d6bcc79087470deb0e13046369",
+    "runs": [
+     {
+      "check": "tests/test_c26_eval.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_completion_report.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_decision_seat.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_dispatch_seam.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_group_presets.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_group_scheduler5.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_groups.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_isolation.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_mcp_server_core.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_must_inject.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_script_grants.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_tools_zone.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_usage.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.0",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.0 on top of v0.2.15; check = test files the release added"
+   },
+   "id": "ec_4d8aa21dccf3d2bb"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 4: context arbiter (`agentkit/arbiter.py`, new). Zones propose, the arbiter disposes: every context item that reaches a worker brief is admitted by one decision point, with the decision logged in the pack manifest. Built by direct Claude Code sessions under manage",
+   "baseline_ref": "54000852d73a4e409ddce43d1ae5aedaa707db78",
+   "landed_ref": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+   "check": [
+    "tests/test_arbiter.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
+    "runs": [
+     {
+      "check": "tests/test_arbiter.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.7",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.7 on top of v0.3.6; check = test files the release added"
+   },
+   "id": "ec_51d92535986914ac"
+  },
+  {
+   "split": "tuning",
+   "brief": "Security audit slice (0.3.3 candidate). Six findings, each with a sabotage-checkable test in `tests/test_audit_security.py` (all fail on the 0.3.2 tree).",
+   "baseline_ref": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
+   "landed_ref": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+   "check": [
+    "tests/test_audit_security.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
+    "runs": [
+     {
+      "check": "tests/test_audit_security.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.3.3",
+    "recorded": "2026-12-14",
+    "note": "release v0.3.3 on top of v0.3.2; check = test files the release added"
+   },
+   "id": "ec_59524c0a562fc15f"
+  },
+  {
+   "split": "tuning",
+   "brief": "Declared worktree links: a project config `[worktree] link = [\"node_modules\"]` makes task worktrees and verify's clean copy symlink dependency directories from the main checkout. Declared links are environment, never worker changes (a real replacement at the same path is still an",
+   "baseline_ref": "8a8f756bf48ec9eaf789fcab4f10cde0221c061c",
+   "landed_ref": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+   "check": [
+    "tests/test_worktree_links.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+    "runs": [
+     {
+      "check": "tests/test_worktree_links.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.9",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.9 on top of v0.2.8; check = test files the release added"
+   },
+   "id": "ec_6a16a6acc7c9faaa"
+  },
+  {
+   "split": "tuning",
+   "brief": "Two small repairs on main after the FD2b landing. (1) Error ordering in agentkit/tasks.py create(): the builtin-sandbox availability check (_require_builtin_sandbox, ~line 1130) currently fires BEFORE memory-pack resolution (memory_pack = _select_memory_pack(ctx, a), ~line 1145), so 'task create --memory <unknown-id>' on a machine without bubblewrap reports AK-SANDBOX-UNAVAILABLE instead of AK-USA",
+   "baseline_ref": "f3cc52f30efe903496f6506e841e4637359f0436",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_manual.py tests/test_memory_unit.py \"tests/test_m2_tasks.py::test_create_rejects_unknown_memory_id\" -q"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 4
+    },
+    "rounds": 43,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "tda4ece"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/tda4ece/",
+    "suspicious": [
+     {
+      "flag": "outside_allow",
+      "paths": [
+       "agentkit/cli.py",
+       "agentkit/manual.py",
+       "agentkit/tasks.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_708c0c9d4c000547"
+  },
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.12: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "ef10414fce0ae3de03060a47e1395bf4e039a776",
+   "landed_ref": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
+   "check": [
+    "tests/test_duty_officer.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
+    "runs": [
+     {
+      "check": "tests/test_duty_officer.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.12",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.12 on top of v0.2.11; check = test files the release added"
+   },
+   "id": "ec_7a78d0c43ddea166"
+  },
+  {
+   "split": "tuning",
+   "brief": "# Brief: fix the claude_code backend mid-stream worker-death hang",
+   "baseline_ref": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_claude_code_backend.py::test_worker_death_mid_stream_fails_fast -q && /home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_claude_code_backend.py tests/test_claude_code_task.py -q"
+   ],
+   "outcome": {
+    "state": "accepted",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 2
+    },
+    "rounds": 78,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "ta6ef6a"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/ta6ef6a/",
+    "suspicious": [
+     {
+      "flag": "tests_modified",
+      "paths": [
+       "tests/test_claude_code_backend.py"
+      ]
+     },
+     {
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_claude_code_backend.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_80fda982dbfcfa3c"
+  },
+  {
+   "split": "tuning",
+   "brief": "MUST-READ (mounted by the supervisor; binding for this task):",
+   "baseline_ref": "49666af02c7594446144089481dd304d039c9a0f",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_mcp_grants.py tests/test_config_validate.py tests/test_config_failclosed.py -q"
+   ],
+   "outcome": {
+    "state": "accepted",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 10
+    },
+    "rounds": 284,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "td12e84"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/td12e84/",
+    "suspicious": [
+     {
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_mcp_grants.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_918d3c6bd918cda8"
   },
   {
    "split": "tuning",
@@ -161,11 +601,47 @@
   },
   {
    "split": "tuning",
-   "brief": "Declared worktree links: a project config `[worktree] link = [\"node_modules\"]` makes task worktrees and verify's clean copy symlink dependency directories from the main checkout. Declared links are environment, never worker changes (a real replacement at the same path is still an",
-   "baseline_ref": "8a8f756bf48ec9eaf789fcab4f10cde0221c061c",
-   "landed_ref": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+   "brief": "Fix C part 1 (issue #34): wire rounds/stuck stops into the handoff machinery, with a retry-rounds floor. Owner-approved contract; do NOT build the Part 2 external supervisor - that is a separate task. Make the FIRST edit within 3 rounds; do not spend rounds re-reading the whole file - the locations are given.",
+   "baseline_ref": "1df31ac6d52b0b1d638db4835a061a91702bf86b",
+   "landed_ref": null,
    "check": [
-    "tests/test_worktree_links.py"
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_m2_tasks.py tests/test_handoff_unit.py -q"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 0
+    },
+    "rounds": 41,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "t65b7df"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/t65b7df/",
+    "suspicious": [
+     {
+      "flag": "no_diff",
+      "paths": []
+     }
+    ]
+   },
+   "id": "ec_b465a560710eba4e"
+  },
+  {
+   "split": "heldout",
+   "brief": "Structural step 3: provenance + trust (`agentkit/provenance.py`, new). Worker output is untrusted by default; only a clean pass or a human acceptance promotes it — and now that fact lives in one record for every kind of persistent output, not in per-kind \"provisional\" conventions",
+   "baseline_ref": "c39de8b63824f760d98b0049e39e576e8be85e26",
+   "landed_ref": "54000852d73a4e409ddce43d1ae5aedaa707db78",
+   "check": [
+    "tests/test_provenance.py"
    ],
    "outcome": {
     "state": "landed",
@@ -176,21 +652,65 @@
      "source": "unmeasured",
      "reason": "git history records no gateway usage for release slices"
     },
-    "verified_at": "d3e3e5f87f2341d421d38a6c93508b4e1ec9e00b",
+    "verified_at": "54000852d73a4e409ddce43d1ae5aedaa707db78",
     "runs": [
      {
-      "check": "tests/test_worktree_links.py",
+      "check": "tests/test_provenance.py",
       "exit": 0
      }
     ]
    },
    "provenance": {
     "source": "git-history",
-    "ref": "v0.2.9",
+    "ref": "v0.3.6",
     "recorded": "2026-12-14",
-    "note": "release v0.2.9 on top of v0.2.8; check = test files the release added"
+    "note": "release v0.3.6 on top of v0.3.5; check = test files the release added"
    },
-   "id": "ec_6a16a6acc7c9faaa"
+   "id": "ec_bd9529702ab7b9fa"
+  },
+  {
+   "split": "tuning",
+   "brief": "Fix C part 2a (issue #34): external stall supervisor CORE as a pure module + unit tests. Owner-approved contract (contract-fixC-issue34.md part 2); the wiring into the scheduler is a separate follow-up task - do NOT wire it into schedule()/run_task here. Make the FIRST edit within 5 rounds.",
+   "baseline_ref": "a8e51ee2cd1760a13d31ecd06547944f19b6f3fe",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_supervisor.py -q"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 2
+    },
+    "rounds": 32,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "t4c7c61"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/t4c7c61/",
+    "suspicious": [
+     {
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_supervisor.py"
+      ]
+     },
+     {
+      "flag": "tests_skipped",
+      "paths": [
+       "tests/test_supervisor.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_c19bb9ba6a978235"
   },
   {
    "split": "tuning",
@@ -287,6 +807,246 @@
   },
   {
    "split": "tuning",
+   "brief": "Apply the lock-file exclusion to agentkit/verify.py and add its unit tests (fix B, parts 1-2). Reference implementation exists in /home/hatch/workspace/repos/agentkit/.agentkit/worktrees/t30b4b0/agentkit/verify.py - mirror it exactly: add a _LOCK_BASENAMES frozenset (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, poetry.lock, Pipfile.lock, Cargo.lock, go.sum, composer.lock) and",
+   "baseline_ref": "cfacad6d24d0661071d4df10d0f9bc080ef4d179",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_verify_memory.py -k \"not test_doctor\" -q"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 2
+    },
+    "rounds": 36,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "tca51d7"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/tca51d7/",
+    "suspicious": [
+     {
+      "flag": "tests_modified",
+      "paths": [
+       "tests/test_verify_memory.py"
+      ]
+     },
+     {
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_verify_memory.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_c817d1b04c37a78b"
+  },
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.6: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "9e5f284953297aab804fdb15c67407b69ba0ee80",
+   "landed_ref": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+   "check": [
+    "tests/test_acceptance_freeze.py",
+    "tests/test_claude_code_backend.py",
+    "tests/test_claude_code_task.py",
+    "tests/test_config_failclosed.py",
+    "tests/test_config_validate.py",
+    "tests/test_memory_unit.py",
+    "tests/test_reviewer_hook.py",
+    "tests/test_run_bounded.py",
+    "tests/test_run_interrupt.py",
+    "tests/test_skill_doc_mount.py",
+    "tests/test_supervisor.py",
+    "tests/test_supervisor_wiring.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+    "runs": [
+     {
+      "check": "tests/test_acceptance_freeze.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_claude_code_backend.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_claude_code_task.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_config_failclosed.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_config_validate.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_memory_unit.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_reviewer_hook.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_run_bounded.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_run_interrupt.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_skill_doc_mount.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_supervisor.py",
+      "exit": 0
+     },
+     {
+      "check": "tests/test_supervisor_wiring.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.6",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.6 on top of v0.2.4; check = test files the release added"
+   },
+   "id": "ec_c8243448f5269744"
+  },
+  {
+   "split": "tuning",
+   "brief": "Fix D part 2a (FD2a): persistent FTS index + task-based memory selection in agentkit/memory.py. Verified terrain (do not re-derive): _fts_search (memory.py ~158) currently DROPs and re-CREATEs the FTS5 virtual table in index.sqlite and re-inserts every entry on EVERY call, then ranks with bm25(); _grep_search (~179) is the fallback when _fts_search returns None; load_all/get/add are the entry acce",
+   "baseline_ref": "74014bd4e141cf6b5cfbcb75c87e7125b91e4c9f",
+   "landed_ref": null,
+   "check": [
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_memory_unit.py -q"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "needs_review",
+    "diff": {
+     "files": 2
+    },
+    "rounds": 22,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "tff69b5"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/tff69b5/",
+    "suspicious": [
+     {
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_memory_unit.py"
+      ]
+     },
+     {
+      "flag": "outside_allow",
+      "paths": [
+       "agentkit/memory.py",
+       "tests/test_memory_unit.py"
+      ]
+     }
+    ]
+   },
+   "id": "ec_c9366aa952de626f"
+  },
+  {
+   "split": "tuning",
+   "brief": "Land v0.2.3: the release's acceptance tests must pass at the tag.",
+   "baseline_ref": "f1cdc715f56908ac87d6790287b2ad40aa981541",
+   "landed_ref": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+   "check": [
+    "tests/test_images.py"
+   ],
+   "outcome": {
+    "state": "landed",
+    "verdict": "pass",
+    "diff": null,
+    "rounds": null,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "git history records no gateway usage for release slices"
+    },
+    "verified_at": "0eefc521b697495326d0d5f93ad000d8f34f8b58",
+    "runs": [
+     {
+      "check": "tests/test_images.py",
+      "exit": 0
+     }
+    ]
+   },
+   "provenance": {
+    "source": "git-history",
+    "ref": "v0.2.3",
+    "recorded": "2026-12-14",
+    "note": "release v0.2.3 on top of v0.2.2; check = test files the release added"
+   },
+   "id": "ec_cc8f99821524344e"
+  },
+  {
+   "split": "tuning",
+   "brief": "Create CHANGELOG.md at the repo root with a '## 0.2.6' section: one bullet each for the Claude Code backend, fix B (accept --force and lock-file flags), fix C (handoff routing and the external supervisor), builtin worker v2 (watchdog scaling, plan artifact, self-test gate), and fix D (learn outcome entries, persistent memory index, dispatch memory packs). Use the memory pack attached to this task",
+   "baseline_ref": "a7c47d29e4decd99c22b67a16f0524b83b26e872",
+   "landed_ref": null,
+   "check": [
+    "python3 -c \"import pathlib; t = pathlib.Path('CHANGELOG.md').read_text(); assert '## 0.2.6' in t and 'Claude Code backend' in t and 'memory pack' in t and 'self-test gate' in t and 'supervisor' in t, 'changelog incomplete'\""
+   ],
+   "outcome": {
+    "state": "accepted",
+    "verdict": "pass",
+    "diff": {
+     "files": 1
+    },
+    "rounds": 6,
+    "tokens": {
+     "source": "unmeasured",
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "td7e50e"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/td7e50e/"
+   },
+   "id": "ec_d3f097fd1a344e31"
+  },
+  {
+   "split": "tuning",
    "brief": "Land v0.2.11: the release's acceptance tests must pass at the tag.",
    "baseline_ref": "f60981a1868ea6b8feb2f9e851404c9105da62b4",
    "landed_ref": "ef10414fce0ae3de03060a47e1395bf4e039a776",
@@ -330,398 +1090,41 @@
   },
   {
    "split": "tuning",
-   "brief": "Land v0.2.12: the release's acceptance tests must pass at the tag.",
-   "baseline_ref": "ef10414fce0ae3de03060a47e1395bf4e039a776",
-   "landed_ref": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
+   "brief": "Fix C part 2b REDO (issue #34): wire the stall supervisor into the task-wait loop. The previous attempt (te2259a) produced zero edits in 49 rounds - the design is now DONE for you below; implement it, do not redesign or re-explore. Make the FIRST edit within 5 rounds.",
+   "baseline_ref": "2fd8ba3346a437c31b8819e260f0224b68d108b7",
+   "landed_ref": null,
    "check": [
-    "tests/test_duty_officer.py"
+    "/home/hatch/workspace/tools/agentkit-repo-venv/bin/python -m pytest tests/test_supervisor.py tests/test_supervisor_wiring.py -q"
    ],
    "outcome": {
     "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
+    "verdict": "needs_review",
+    "diff": {
+     "files": 3
+    },
+    "rounds": 79,
     "tokens": {
      "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "de4a0038735366ba26ad3a333f730766ed4b9c6a",
-    "runs": [
+     "reason": "no gateway usage recorded"
+    }
+   },
+   "provenance": {
+    "source": "task-store",
+    "refs": [
+     "t281547"
+    ],
+    "recorded": "2026-12-16",
+    "note": "harvested from .agentkit/tasks/t281547/",
+    "suspicious": [
      {
-      "check": "tests/test_duty_officer.py",
-      "exit": 0
+      "flag": "check_script_modified",
+      "paths": [
+       "tests/test_supervisor_wiring.py"
+      ]
      }
     ]
    },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.2.12",
-    "recorded": "2026-12-14",
-    "note": "release v0.2.12 on top of v0.2.11; check = test files the release added"
-   },
-   "id": "ec_7a78d0c43ddea166"
-  },
-  {
-   "split": "tuning",
-   "brief": "Released 2026-12-12. C-26 tools zone + task groups (WP0-WP6) and the decision-model seats.",
-   "baseline_ref": "ff28506b22d3e4593d4d0872b57bafb59f717125",
-   "landed_ref": "030cca2d4fa927d6bcc79087470deb0e13046369",
-   "check": [
-    "tests/test_c26_eval.py",
-    "tests/test_completion_report.py",
-    "tests/test_decision_seat.py",
-    "tests/test_dispatch_seam.py",
-    "tests/test_group_presets.py",
-    "tests/test_group_scheduler5.py",
-    "tests/test_groups.py",
-    "tests/test_isolation.py",
-    "tests/test_mcp_server_core.py",
-    "tests/test_must_inject.py",
-    "tests/test_script_grants.py",
-    "tests/test_tools_zone.py",
-    "tests/test_usage.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "030cca2d4fa927d6bcc79087470deb0e13046369",
-    "runs": [
-     {
-      "check": "tests/test_c26_eval.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_completion_report.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_decision_seat.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_dispatch_seam.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_group_presets.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_group_scheduler5.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_groups.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_isolation.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_mcp_server_core.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_must_inject.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_script_grants.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_tools_zone.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_usage.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.0",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.0 on top of v0.2.15; check = test files the release added"
-   },
-   "id": "ec_4d8aa21dccf3d2bb"
-  },
-  {
-   "split": "tuning",
-   "brief": "Released 2026-12-12. Post-0.3.0 batch 1: compact retry snapshots and a bounded group known-findings scratchpad.",
-   "baseline_ref": "030cca2d4fa927d6bcc79087470deb0e13046369",
-   "landed_ref": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
-   "check": [
-    "tests/test_group_scratchpad.py",
-    "tests/test_retry_snapshot.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
-    "runs": [
-     {
-      "check": "tests/test_group_scratchpad.py",
-      "exit": 0
-     },
-     {
-      "check": "tests/test_retry_snapshot.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.1",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.1 on top of v0.3.0; check = test files the release added"
-   },
-   "id": "ec_2fdac09879890d16"
-  },
-  {
-   "split": "tuning",
-   "brief": "Post-0.3.1 batch 2: a rolling per-model feedback table, RECORD ONLY (owner decision 2026-12-11: the filtered borrow list's item ③ is downgraded to a ledger the manager reads — personal-scale data is too small for auto-cooling or auto-routing statistics).",
-   "baseline_ref": "61c20c219b359caa86cd6787d0ca4590b1714b2f",
-   "landed_ref": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
-   "check": [
-    "tests/test_model_ledger.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
-    "runs": [
-     {
-      "check": "tests/test_model_ledger.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.2",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.2 on top of v0.3.1; check = test files the release added"
-   },
-   "id": "ec_0b11bc769cd1b451"
-  },
-  {
-   "split": "tuning",
-   "brief": "Security audit slice (0.3.3 candidate). Six findings, each with a sabotage-checkable test in `tests/test_audit_security.py` (all fail on the 0.3.2 tree).",
-   "baseline_ref": "55044ff157d883a3e6850911156d0cd1f0d6cb18",
-   "landed_ref": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
-   "check": [
-    "tests/test_audit_security.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
-    "runs": [
-     {
-      "check": "tests/test_audit_security.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.3",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.3 on top of v0.3.2; check = test files the release added"
-   },
-   "id": "ec_59524c0a562fc15f"
-  },
-  {
-   "split": "heldout",
-   "brief": "Structural step 1: explicit task state machine (`agentkit/statemachine.py`, new). Worker output is untrusted by default; only a clean verification or a human decision promotes it — now as structure, not convention. First slice dispatched THROUGH agentkit itself (task ta6e7ac, mig",
-   "baseline_ref": "91a9ffd9c3e4a4dfc4049c9c69830c6c57a2edb3",
-   "landed_ref": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
-   "check": [
-    "tests/test_statemachine.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
-    "runs": [
-     {
-      "check": "tests/test_statemachine.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.4",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.4 on top of v0.3.3; check = test files the release added"
-   },
-   "id": "ec_0ef49272962295b7"
-  },
-  {
-   "split": "heldout",
-   "brief": "Structural step 2: single Executor gate (`agentkit/executor.py`, new). Execution is now a policy decision, not a per-call-site habit: every spawn that runs code influenced by a worker, a project, a configured server or a model goes through one gate with an immutable `SpawnPolicy`",
-   "baseline_ref": "d9f96e1bfbcd8e39e22a1f6e1f1fb3e045acf843",
-   "landed_ref": "c39de8b63824f760d98b0049e39e576e8be85e26",
-   "check": [
-    "tests/test_executor.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "c39de8b63824f760d98b0049e39e576e8be85e26",
-    "runs": [
-     {
-      "check": "tests/test_executor.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.5",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.5 on top of v0.3.4; check = test files the release added"
-   },
-   "id": "ec_13b943a1e319df9f"
-  },
-  {
-   "split": "heldout",
-   "brief": "Structural step 3: provenance + trust (`agentkit/provenance.py`, new). Worker output is untrusted by default; only a clean pass or a human acceptance promotes it — and now that fact lives in one record for every kind of persistent output, not in per-kind \"provisional\" conventions",
-   "baseline_ref": "c39de8b63824f760d98b0049e39e576e8be85e26",
-   "landed_ref": "54000852d73a4e409ddce43d1ae5aedaa707db78",
-   "check": [
-    "tests/test_provenance.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "54000852d73a4e409ddce43d1ae5aedaa707db78",
-    "runs": [
-     {
-      "check": "tests/test_provenance.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.6",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.6 on top of v0.3.5; check = test files the release added"
-   },
-   "id": "ec_bd9529702ab7b9fa"
-  },
-  {
-   "split": "heldout",
-   "brief": "Structural step 4: context arbiter (`agentkit/arbiter.py`, new). Zones propose, the arbiter disposes: every context item that reaches a worker brief is admitted by one decision point, with the decision logged in the pack manifest. Built by direct Claude Code sessions under manage",
-   "baseline_ref": "54000852d73a4e409ddce43d1ae5aedaa707db78",
-   "landed_ref": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
-   "check": [
-    "tests/test_arbiter.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
-    "runs": [
-     {
-      "check": "tests/test_arbiter.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.7",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.7 on top of v0.3.6; check = test files the release added"
-   },
-   "id": "ec_51d92535986914ac"
-  },
-  {
-   "split": "heldout",
-   "brief": "One pipeline: single task = group of one (owner direction 2026-12-15 — a group is just multiple single tasks running concurrently). Explore pre-read, evidence, the dispatch seam and files-first were group/plan-only, so single-task workers re-read the codebase from zero; now every",
-   "baseline_ref": "fc30ee06aed73762488a4116b3e1ec3b3ca748ba",
-   "landed_ref": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
-   "check": [
-    "tests/test_one_pipeline.py"
-   ],
-   "outcome": {
-    "state": "landed",
-    "verdict": "pass",
-    "diff": null,
-    "rounds": null,
-    "tokens": {
-     "source": "unmeasured",
-     "reason": "git history records no gateway usage for release slices"
-    },
-    "verified_at": "a06d0378e4d3d1d97f02d408e2fcf32014894b97",
-    "runs": [
-     {
-      "check": "tests/test_one_pipeline.py",
-      "exit": 0
-     }
-    ]
-   },
-   "provenance": {
-    "source": "git-history",
-    "ref": "v0.3.8",
-    "recorded": "2026-12-14",
-    "note": "release v0.3.8 on top of v0.3.7; check = test files the release added"
-   },
-   "id": "ec_4a9a5234a0229333"
+   "id": "ec_ed432ba795aef48f"
   }
  ],
  "skipped": [
@@ -1083,5 +1486,6 @@
     }
    ]
   }
- }
+ },
+ "harvested": "2026-12-16"
 }

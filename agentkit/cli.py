@@ -14,6 +14,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import traceback
 
 from . import __version__
@@ -423,6 +424,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="group:GID to append into its scratchpad, or task:TID (needs --doc)")
     evi.add_argument("--doc", metavar="FILE", help="with --into task:TID: write a mountable doc here")
 
+    evl = sub.add_parser("eval", help="real-task eval corpus: backfill terminal task records (idempotent)")
+    evl.add_argument("sub", nargs="?", choices=["backfill"], default="backfill",
+                     help="backfill (default): harvest every terminal verified task into the corpus")
+    evl.add_argument("--corpus", metavar="FILE", help="corpus file to merge into (default: eval/corpus_real.json)")
+
     mn = sub.add_parser("manual", help="manual for the supervising AI: overview | <command> | --all")
     mn.add_argument("words", nargs="*", help="a command or group, e.g. task create")
     mn.add_argument("--all", action="store_true", help="every command in full (≈5k tokens; may need --budget)")
@@ -559,6 +565,7 @@ def _handlers():
         "plan": _plan_cmd,
         "group": _group_cmd,
         "evidence": _evidence_cmd,
+        "eval": _eval_cmd,
         "tools": _tools_cmd,
     }
 
@@ -595,6 +602,32 @@ def _evidence_cmd(ctx, a):
     from . import evidence_cli
 
     return evidence_cli.cmd_evidence(ctx, a)
+
+
+def _eval_cmd(ctx, a):
+    """`eval backfill`: historical terminal task records -> the corpus, via the one merge seam.
+
+    The acceptance-time harvest only runs inside ``decide(accept=True)``; slices landed by
+    merging the branch never feed the corpus, and every landed record that wrote its own
+    acceptance test is ``needs_review``, which the strict gate refuses. Backfill reads the same
+    task store with that wider terminal gate; entries are always ``tuning`` and the content id
+    keeps a re-run idempotent."""
+    import sys as _sys
+    if str(ctx.root) not in _sys.path:
+        _sys.path.insert(0, str(ctx.root))
+    from eval import agate
+
+    cmd = getattr(a, "sub", None) or "backfill"
+    if cmd != "backfill":
+        raise AKError(f"unknown eval subcommand {cmd!r}", "only 'backfill' exists",
+                      "agentkit eval backfill", code="AK-USAGE")
+    corpus = a.corpus or str(ctx.root / "eval" / "corpus_real.json")
+    got = agate.backfill_task_store(ctx.root)
+    merged = agate.merge_corpus(corpus, got["entries"],
+                                extra={"harvested": time.strftime("%Y-%m-%d")})
+    return Result({"backfilled": merged["added"], "total": merged["total"],
+                   "read": got["read"], "skipped": got["skipped"],
+                   "skip_reasons": got["skip_reasons"], "corpus": corpus, "read_only": True})
 
 
 def _tools_cmd(ctx, a):
