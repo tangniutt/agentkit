@@ -1786,9 +1786,17 @@ def run_task(root: Path, tid: str) -> None:
     signal.signal(signal.SIGUSR1, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
     minutes = float(budget.get("minutes") or 0)
+    # External backends carry no brakes of their own: the supervisor observes the worktree diff
+    # (core_edit_observed / core_edit_brake / core_edit_stop). None for the builtin loop.
+    brake_obs = None
 
     def watchdog():
         while not state["finalizing"]:
+            if brake_obs is not None:
+                try:
+                    brake_obs.poll()  # also works while the external stream is silent
+                except Exception:
+                    pass
             if minutes and time.monotonic() - t0 > minutes * 60:
                 request_stop("budget")
             if (d / "cancel").exists():
@@ -1838,6 +1846,17 @@ def run_task(root: Path, tid: str) -> None:
     capabilities = worker.capabilities()
     update(root, tid, backend_capabilities=capabilities)
     events.emit("backend_capabilities", step=worker.rounds, component=backend, capabilities=capabilities)
+    if backend != "builtin":
+        # Supervisor-side brake signals (external backends only). The hard stop goes through the
+        # existing request_stop path (kill_active + SIGUSR1), which is what a budget stop uses.
+        brake_obs = external_brake_observer(root, tid, wt, cfg, backend=backend, events=events,
+                                            rounds=lambda: worker.rounds,
+                                            stop=lambda reason: request_stop("no_core_edit"),
+                                            goal=str(t.get("goal") or ""))
+        if brake_obs is not None:
+            events.emit("brake_observer_started", step=worker.rounds, component="supervisor",
+                        core_edit_steer=brake_obs.steer_at, core_edit_stop=brake_obs.stop_at,
+                        midrun_steer_supported=False)
     # C-22 P1: the single funnel for worker context (memory, mounts, resume) - every backend takes it from here
     from . import pack as _pack
 
@@ -1905,7 +1924,8 @@ def run_task(root: Path, tid: str) -> None:
             t = load(root, tid)
     except StopWorker as e:
         status, reason, stopped, claim = "stopped", f"stopped: {e.reason}", e.reason, ""
-        code = "AK-TASK-CANCELLED" if e.reason == "cancelled" else "AK-BUDGET"
+        code = ("AK-TASK-CANCELLED" if e.reason == "cancelled" else
+                CORE_EDIT_CODE if e.reason == "no_core_edit" else "AK-BUDGET")
     except Exception as e:  # never die silently; traceback to a log file, not to the AI
         import traceback
 
@@ -3098,6 +3118,123 @@ def _take_midrun_steering(root: Path, tid: str) -> list:
             return pending
     except Exception:  # noqa: BLE001 -- the steer channel must never break the worker loop
         return []
+
+
+CORE_EDIT_CODE = "AK-WORKER-NO-CORE-EDIT"  # same code the builtin core-edit brake stops with
+
+
+class ExternalBrakeObserver:
+    """Supervisor-side brake signals for an external-backend task (claude_code and friends).
+
+    External backends cannot take a mid-run message and their loops (``agentkit/backends.py``)
+    carry no brakes of their own, so the supervisor observes the worktree diff instead and
+    records what the builtin loop would have done:
+
+    - ``core_edit_observed`` once, at the first change to non-test source;
+    - ``core_edit_brake`` at ``core_edit_steer`` rounds without a core edit, recorded with
+      ``injected=False`` / ``midrun_steer_supported=False`` (record-only: nothing to inject
+      into an external CLI session);
+    - ``core_edit_stop`` at ``core_edit_stop`` (plus one ``test_edit_grace`` when only test
+      files moved) only when a safe stop callback exists; otherwise the event carries
+      ``stop_skipped=True`` so the record says the stop was not applied.
+    """
+
+    def __init__(self, root: Path, tid: str, wt: Path, cfg: dict, events: EventLog, *,
+                 rounds, stop=None, goal: str = "", interval: float = 1.0):
+        w = dict((cfg or {}).get("worker") or {})
+        self.root, self.tid, self.wt, self.events = Path(root), tid, Path(wt), events
+        self.rounds = rounds
+        self.stop = stop
+        self.goal = goal
+        self.steer_at = int(w.get("core_edit_steer") or 0)
+        self.stop_at = int(w.get("core_edit_stop") or 0)
+        self.grace_rounds = int(w.get("test_edit_grace") or 0)
+        self.interval = interval
+        self.base = int(rounds() or 0)
+        self._last_rounds = None
+        self._last_poll = 0.0
+        self._core_seen = False
+        self._steered = False
+        self._stopped = False
+        self._grace = 0
+        self._grace_applied = False
+
+    def _changed_files(self) -> list:
+        """Changed + untracked worktree paths (simplest option: ``git status --porcelain``)."""
+        try:
+            r = subprocess.run(["git", "-C", str(self.wt), "status", "--porcelain", "-z",
+                                "--untracked-files=all"], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if r.returncode != 0:
+            return []
+        out, skip_next = [], False
+        for raw in r.stdout.split(b"\0"):
+            if not raw:
+                continue
+            entry = os.fsdecode(raw)
+            if skip_next:  # the old path of a rename/copy entry
+                skip_next = False
+                continue
+            if len(entry) < 4:
+                continue
+            status, path = entry[:2], entry[3:]
+            if "R" in status or "C" in status:
+                skip_next = True
+            if path.startswith(".agentkit/"):
+                continue
+            out.append(path)
+        return sorted(set(out))
+
+    def poll(self) -> None:
+        """One observation tick. Cheap when neither the round nor the interval advanced."""
+        now = time.monotonic()
+        r = int(self.rounds() or 0)
+        if r == self._last_rounds and now - self._last_poll < self.interval:
+            return
+        self._last_rounds, self._last_poll = r, now
+        from .worker import is_core_target, is_test_path
+
+        files = self._changed_files()
+        core = [p for p in files if is_core_target(p, self.goal)]
+        if core and not self._core_seen:
+            self._core_seen = True
+            self.events.emit("core_edit_observed", step=r, component="supervisor",
+                             path=core[0], files=len(files), why="first non-test change")
+            return
+        if self._core_seen:
+            return
+        n = max(r - self.base, 0)
+        if (not self._grace_applied and self.grace_rounds
+                and any(is_test_path(p) for p in files)):
+            self._grace_applied = True
+            self._grace = self.grace_rounds
+        threshold = self.stop_at + self._grace if self.stop_at else 0
+        if threshold and n >= threshold and not self._stopped:
+            self._stopped = True
+            skipped = self.stop is None
+            self.events.emit("core_edit_stop", step=r, component="supervisor",
+                             error_code=CORE_EDIT_CODE, rounds=n, limit=self.stop_at,
+                             grace=self._grace, stop_skipped=skipped)
+            if not skipped:
+                self.stop("no_core_edit")
+            return
+        if self.steer_at and not self._steered and n >= self.steer_at:
+            self._steered = True
+            self.events.emit("core_edit_brake", step=r, component="supervisor", rounds=n,
+                             limit=self.steer_at, injected=False,
+                             midrun_steer_supported=False, record_only=True)
+
+
+def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backend: str,
+                            events: EventLog, rounds, stop=None, goal: str = ""):
+    """The observer for an external backend, or None (builtin loop brakes itself; 0 = off)."""
+    if backend == "builtin":
+        return None
+    w = dict((cfg or {}).get("worker") or {})
+    if not int(w.get("core_edit_steer") or 0) and not int(w.get("core_edit_stop") or 0):
+        return None
+    return ExternalBrakeObserver(root, tid, wt, cfg, events, rounds=rounds, stop=stop, goal=goal)
 
 
 def _approve_mcp_request(t: dict, question: dict, text: str, cfg: dict) -> dict:
