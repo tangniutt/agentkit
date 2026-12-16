@@ -118,7 +118,16 @@ def _ensure_record(ctx: Ctx, m: dict) -> None:
 def load_all(ctx: Ctx) -> list:
     # read-only: opening a pack on a host with no store must not create one (see store_state)
     d = _dir(ctx, create=False)
-    return [_parse(p) for p in sorted(d.glob("*.md"))] if d.is_dir() else []
+    if not d.is_dir():
+        return []
+    out = []
+    for p in sorted(d.glob("*.md")):
+        m = _parse(p)
+        if not m.get("anchors"):
+            # entries written before anchors were derived still get them, without a store rewrite
+            m["anchors"] = derive_anchors(ctx, m.get("title"), m.get("body"))
+        out.append(m)
+    return out
 
 
 # ---------------------------------------------------------------- portable snapshot
@@ -288,6 +297,29 @@ def make_anchor(ctx: Ctx, spec: str) -> dict:
     return a
 
 
+def derive_anchors(ctx: Ctx, *texts: str, limit: int = 6) -> list:
+    """Anchors inferred from the file paths an entry's own text names.
+
+    Explicit ``--anchor`` specs always win (callers only fall back to this); entries written by
+    tools that never pass an anchor -- outcome records, curator entries -- otherwise carry none
+    and the anchor arm is inert for them. Only paths that resolve to a real file in the repo are
+    kept; anything else (versions like ``0.2.6``, ``12.5M``) is dropped. No embeddings."""
+    seen, out = set(), []
+    for text in texts:
+        for spec in _QPATH.findall(str(text or "")):
+            rel = spec.strip("./")
+            if not rel or rel in seen:
+                continue
+            seen.add(rel)
+            try:
+                out.append(make_anchor(ctx, rel))
+            except AKError:
+                continue
+            if len(out) >= limit:
+                return out
+    return out
+
+
 def stale_anchors(ctx: Ctx, m: dict) -> list:
     out = []
     for a in m.get("anchors") or []:
@@ -400,6 +432,9 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
     explicit_id = mid is not None
     mid = mid or slugify(title)
     made_anchors = [make_anchor(ctx, a) for a in (anchors or [])]
+    if not made_anchors:
+        # no explicit anchor: keep the paths the entry itself names, so the anchor arm can fire
+        made_anchors = derive_anchors(ctx, title, body)
     merged_note = None
     # C-22 4.1 write-time merge: only for new host/curator entries without an explicit id
     if merge and not explicit_id and source != "auto" and not _memory_path(ctx, mid).exists():
@@ -435,6 +470,8 @@ def add(ctx: Ctx, title: str, body: str, category: str, pinned=False, related=No
     old = None
     if existing.exists():
         old = _parse(existing)
+        if not made_anchors:  # a rewrite that names no path keeps the anchors it had
+            made_anchors = old.get("anchors") or []
         if old.get("title") == title or mid == old.get("id"):
             created = old.get("created", now)  # same topic: newer memory replaces older (conflict rule)
     clean, masked = _mask(ctx, mid, title=title, body=body)
@@ -668,6 +705,53 @@ RRF_K = 60
 # (recall@5 0.77 vs 0.96 BM25-only); as a tie-breaker it helps
 RRF_WEIGHTS = {"fts": 1.0, "anchor": 1.0, "recency": 0.1}
 _QPATH = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.\w{1,8}(?![\w/])")
+_WORD = re.compile(r"\w+", flags=re.UNICODE)
+
+
+def _anchor_stem(path: str) -> str:
+    """The bare file stem an anchor path matches on (``agentkit/memory.py`` -> ``memory``)."""
+    name = str(path).rstrip("/").rsplit("/", 1)[-1]
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return stem.lower()
+
+
+def anchor_hits(anchors, paths, words, unique_stems=frozenset()) -> int:
+    """How many of an entry's anchors the query names.
+
+    A spelled path (the brief, or the touched files) is exact evidence and always counts. A bare
+    file stem counts only when the query names no path AND the stem is distinctive in the store
+    (see ``_unique_stems``): real briefs say "the handler" more often than ``widget/handler.py``,
+    and without the guess the anchor arm only fired on fully spelled paths. Generic stems
+    ("verify", "tasks") are shared, so guessing on them turned the arm into noise -- measured on
+    eval/retrieval_bench it cost 0.10 MRR -- hence the distinctiveness requirement."""
+    n = 0
+    guess = not paths
+    for a in _anchor_set(anchors):
+        if any(a == p or a.startswith(p.rstrip("/") + "/") or p.startswith(a.rstrip("/") + "/")
+               or a.endswith("/" + p) or p.endswith("/" + a) for p in paths):
+            n += 1
+        elif guess and _anchor_stem(a) in unique_stems and _anchor_stem(a) in words:
+            n += 1
+    return n
+
+
+def _unique_stems(mems) -> frozenset:
+    """Stems safe to guess from a pathless query: one entry is anchored to it and at most one
+    *other* entry's text mentions it. "handler" is distinctive; "verify" and "tasks" are not --
+    guessing on a shared stem ranked a generic entry over the right one."""
+    words = [{w.lower() for w in _WORD.findall(str(m.get("title") or "") + " " + str(m.get("body") or ""))}
+             for m in mems]
+    owners: dict = {}
+    for m in mems:
+        for stem in {_anchor_stem(a) for a in _anchor_set(m.get("anchors"))}:
+            owners.setdefault(stem, []).append(m["id"])
+    out = set()
+    for stem, ids in owners.items():
+        if len(ids) != 1 or len(stem) < 3:
+            continue
+        if sum(1 for i, w in enumerate(words) if mems[i]["id"] != ids[0] and stem in w) <= 1:
+            out.add(stem)
+    return frozenset(out)
 
 
 def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touched=None) -> list:
@@ -685,15 +769,11 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
     by_id = {m["id"]: m for m in mems}
     fts = [mid for mid, _ in rows if mid in by_id]
     paths = set(touched or []) | set(_QPATH.findall(str(query or "")))
+    words = {w.lower() for w in _WORD.findall(str(query or ""))}
+    unique = _unique_stems(mems)
 
     def hits(m):
-        n = 0
-        for a in _anchor_set(m.get("anchors")):
-            for p in paths:
-                if a == p or a.startswith(p.rstrip("/") + "/") or p.startswith(a.rstrip("/") + "/") \
-                        or a.endswith("/" + p) or p.endswith("/" + a):
-                    n += 1
-        return n
+        return anchor_hits(m.get("anchors"), paths, words, unique)
 
     anchored = sorted([m["id"] for m in mems if hits(m)], key=lambda i: -hits(by_id[i]))
     cands = list(dict.fromkeys(fts + anchored))
