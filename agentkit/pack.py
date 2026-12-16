@@ -35,7 +35,12 @@ from .tokens import estimate
 
 VERSION = 1
 ZONES = ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")
-DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "procedures": 400, "memory": 800,
+# 0.3.22: procedures 400 -> 200 after the 0.3.21 relevance floor landed. The 0.3.20 ablation (26
+# briefs) said a cap of 200 was safe but unmeasured against the floor; re-run on the box corpus
+# (37 briefs, procedures floor on) the zone keeps 296.8 mean tok at 400, 121.6 at 300 and 121.6 at
+# 200 -- so 300 already binds and 200 costs nothing: must-item loss 0 at every cap. Pinned by
+# ``tests/test_procedures_cap.py``.
+DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "procedures": 200, "memory": 800,
                   "resume": 1500, "tools": 1500}
 REMINDER_TOKENS = 200
 EXTERNAL = ("codex", "opencode", "qoder", "cursor", "claude_code")
