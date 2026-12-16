@@ -106,6 +106,132 @@ BRAKE_TEXT = ("Brake: you have made {n} tool calls without a single file edit. S
               "1-3 files your goal names and make the first edit now (a small complete change beats more "
               "reading). This is a reminder, not a stop.")
 
+# Stall slice (2026-12-16): the brakes above key on token burn / a single edit. A worker that
+# writes only a test file, or one that slices files through Bash forever, satisfied both and
+# burned 212 rounds with zero core edits. These counters key on the ABSENCE of core progress.
+CORE_EDIT_STEER = 15       # rounds without a core (non-test) edit before ONE steering reminder
+CORE_EDIT_STOP = 25        # rounds without a core edit before a hard stop (blocked-no-core-edit)
+TEST_EDIT_GRACE = 5        # a test write buys this many extra rounds, once, never a permanent exemption
+READONLY_STEER = 8         # consecutive read-only tool calls (Read/Grep/read-only Bash) before one steer
+BASH_SAME_FILE_LIMIT = 3   # Bash reads of one file before the call is blocked and steered to `read`
+CORE_EDIT_BRAKE_TEXT = ("No core edit: {n} rounds without a change to the non-test source this task is about. "
+                        "Stop polishing tests or surveying: edit core source now or report the blocker (ask).")
+READONLY_STEER_TEXT = ("Read-only loop: {n} consecutive read-only calls. You are looping on reading. Stop: apply "
+                       "what you already know, or use `read`/`search` on the one file the goal names and edit it.")
+READONLY_BLOCK_TEXT = ("Read-only loop: that command was blocked. It targets a path outside the workspace or "
+                       "repeats a Bash read. Work inside the repo; use the `read` tool (path:start-end) for "
+                       "file slices instead of sed/grep/cat through run.")
+CORE_EDIT_CODE = "AK-WORKER-NO-CORE-EDIT"
+
+READONLY_CMDS = frozenset({"sed", "grep", "rg", "cat", "head", "tail", "find", "ls", "wc", "nl", "awk",
+                           "cut", "diff", "stat", "file"})
+_BASH_WRITE_TOKENS = (">", ">>", "tee ", " -i", "--in-place", "-delete", "-exec", "rm ", "mv ", "cp ",
+                      "mkdir ", "touch ", "chmod ", "truncate ", "sed -i")
+_TEST_RUN_TOKENS = ("pytest", "unittest", "nox", "tox", "npm test", "npm run test", "make test",
+                    "make check", "cargo test", "go test", "yarn test", "pnpm test", "gradle test",
+                    "mvn test", "ctest", "check")
+_TEST_PATH_MARKERS = ("/tests/", "/test/", "/testing/", "tests/", "test/", "testing/")
+
+
+def is_test_path(path: str) -> bool:
+    """A test file the worker may write for itself but which is NOT the task's core source."""
+    p = str(path or "").replace("\\", "/").strip().lstrip("./")
+    name = p.rsplit("/", 1)[-1]
+    if name.startswith("test_") or name.endswith("_test.py") or name in ("conftest.py", "tests.py"):
+        return True
+    if name.endswith((".spec.js", ".test.js", ".spec.ts", ".test.ts", ".test.jsx", ".test.tsx")):
+        return True
+    return any(f"/{marker}" in f"/{p}" or f"/{p}".startswith(marker) for marker in _TEST_PATH_MARKERS)
+
+
+def is_core_target(path: str, goal: str = "") -> bool:
+    """True when an edit counts as core-progress: a non-test source file, or a file the brief names."""
+    p = str(path or "").strip()
+    if not p:
+        return False
+    norm = p.replace("\\", "/").lstrip("./")
+    g = str(goal or "").replace("\\", "/")
+    if norm and norm in g:
+        return True  # the brief names this file explicitly: it is a target even if it looks like a test
+    if is_test_path(norm):
+        return False
+    return True
+
+
+def edit_paths(name: str, args: dict) -> list:
+    """The file paths one edit-tool call touches (empty for non-edit tools)."""
+    if name not in EDIT_TOOLS:
+        return []
+    if name == "rename":
+        return [p for p in (str(args.get("src") or ""), str(args.get("dst") or "")) if p]
+    if name == "delete":
+        paths = args.get("paths") or ([args.get("path")] if args.get("path") else [])
+        if isinstance(paths, str):
+            paths = [paths]
+        return [str(p) for p in paths if p]
+    p = str(args.get("path") or "")
+    return [p] if p else []
+
+
+def is_test_run(command: str) -> bool:
+    c = f" {str(command or '').lower()} "
+    return any(tok in c for tok in _TEST_RUN_TOKENS) and not c.strip().startswith("git ")
+
+
+def classify_bash(command: str, root) -> dict:
+    """Classify one `run` command: read-only exploration, the file it reads, an outside path.
+
+    Deliberately lexical and conservative: only the listed read-only tools with no write
+    redirect / in-place flag and no test runner count as exploration. Anything else is left
+    alone (the brakes must never stop a worker that is producing).
+    """
+    cmd = str(command or "").strip()
+    low = cmd.lower()
+    out = {"readonly": False, "path": None, "outside": None}
+    if not cmd or any(tok in low for tok in _BASH_WRITE_TOKENS) or any(c in cmd for c in (";", "|", "&&")):
+        return out
+    if is_test_run(cmd):
+        return out
+    words = cmd.split()
+    if not words or words[0] not in READONLY_CMDS:
+        return out
+    out["readonly"] = True
+    root_s = str(root or "")
+    for tok in words[1:]:
+        if tok.startswith("-"):
+            continue
+        if tok.startswith("/") or tok.startswith(".."):
+            try:
+                inside = str(Path(tok).resolve()).startswith(str(Path(root_s).resolve()))
+            except (OSError, ValueError):
+                inside = False
+            if not inside and out["outside"] is None:
+                out["outside"] = tok
+            if inside and out["path"] is None:
+                out["path"] = tok
+            continue
+        try:
+            if root_s and (Path(root_s) / tok).is_file() and out["path"] is None:
+                out["path"] = tok
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def budget_resume_steer(task: dict) -> Optional[str]:
+    """The steer a resume after a budget stop must carry: resumes are never unchanged.
+
+    Returns None when the task did not stop for budget. Otherwise a concrete instruction
+    naming the stopped run so the resumed segment starts from a changed state.
+    """
+    t = task or {}
+    if str(t.get("stopped") or "") != "budget":
+        return None
+    where = f"round {t.get('rounds', 0)} after {t.get('tokens_in', 0) + t.get('tokens_out', 0)} tokens"
+    return ("The previous attempt stopped on its token budget (" + where + "). Resume with a changed plan: "
+            "re-read your plan, do not repeat the same survey, and make the smallest core edit first "
+            "(edit non-test source, then run the check). Do not resume unchanged.")
+
 
 STYLE_TERSE = """- Output style: terse; text between tool calls at most one short sentence. Keep code, paths, errors exact.
 - Tool results are compressed: old ones become one-line [aged] summaries, repeats say same_as_turn; run again
@@ -160,6 +286,17 @@ class StopWorker(BaseException):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class _NoCoreEdit(BaseException):
+    """Internal: core_edit_stop reached; caught by ``Worker.run`` to build a blocked outcome.
+
+    BaseException (like StopWorker) so no tool-side ``except Exception`` can swallow it.
+    """
+
+    def __init__(self, rounds: int):
+        super().__init__(f"no core edit in {rounds} rounds")
+        self.rounds = rounds
 
 
 class Outcome:
@@ -288,6 +425,25 @@ class Worker:
         self.zero_edit_brake = int(cfg.get("zero_edit_brake", ZERO_EDIT_BRAKE) or 0)
         self.tool_calls = 0
         self._braked = False
+        # Stall slice (2026-12-16): counters that key on the ABSENCE of core progress.
+        # All four are config-gated with the defaults above; 0 disables that brake.
+        self.core_edit_steer = int(cfg.get("core_edit_steer", CORE_EDIT_STEER) or 0)
+        self.core_edit_stop = int(cfg.get("core_edit_stop", CORE_EDIT_STOP) or 0)
+        self.test_edit_grace = int(cfg.get("test_edit_grace", TEST_EDIT_GRACE) or 0)
+        self.readonly_steer = int(cfg.get("readonly_steer", READONLY_STEER) or 0)
+        self.bash_same_file_limit = int(cfg.get("bash_same_file_limit", BASH_SAME_FILE_LIMIT) or 0)
+        self.rounds_no_core = 0     # rounds since the last edit to non-test source
+        self.core_edits = 0         # non-test edits this segment (recorded; not a permanent exemption)
+        self._grace_used = False    # a test write buys TEST_EDIT_GRACE rounds exactly once
+        self._grace_extra = 0       # the stop threshold bump the used grace bought
+        self._core_steered = False
+        self.readonly_streak = 0.0  # consecutive read-only calls; a read of a DISTINCT file counts 0.5
+        self._readonly_steered = False
+        self.bash_reads: dict = {}  # file -> read-only Bash reads of it (to block the 3rd)
+        self._files_read: set = set()
+        self.test_state = ""        # semantic progress: the last observed test/check result signature
+        self._test_state_last: Optional[str] = None
+        self._test_changed_this_round = False
         # A readonly helper (explore/review/readonly) is not expected to write; the brake only
         # presses a write worker. ``dispatch_role`` is set by the single/group dispatch seam.
         self.role = str(task.get("dispatch_role") or task.get("role") or "write")
@@ -566,6 +722,101 @@ class Worker:
                     pass
         return _err(f"unknown tool {name}")
 
+    # ---------------------------------------------------------- stall brakes (slice 2026-12-16)
+    def _readonly_gate(self, name: str, args: dict) -> Optional[dict]:
+        """Block a Bash read that leaves the workspace or repeats one file. None = let it run."""
+        if name != "run" or not self.bash_same_file_limit:
+            return None
+        cmd = str(args.get("command") or "")
+        info = classify_bash(cmd, self.wt)
+        if not info["readonly"]:
+            return None
+        if info["outside"]:
+            self.steer(READONLY_BLOCK_TEXT)
+            self._ev("readonly_brake", "worker", what=f"round {self.rounds + 1}", why="outside-workspace",
+                     path=str(info["outside"])[:120])
+            return _err(f"blocked: {info['outside']!r} is outside the workspace; keep every path inside the repo")
+        if info["path"]:
+            seen = int(self.bash_reads.get(str(info["path"]), 0)) + 1
+            self.bash_reads[str(info["path"])] = seen
+            if seen >= int(self.bash_same_file_limit):
+                self.steer(READONLY_BLOCK_TEXT)
+                self._ev("readonly_brake", "worker", what=f"round {self.rounds + 1}", why="same-file",
+                         path=str(info["path"])[:120], reads=seen)
+                return _err(f"blocked: this is Bash read #{seen} of the same file; use the `read` tool "
+                            f"({info['path']}:START-END) instead")
+        return None
+
+    def _note_progress_call(self, name: str, args: dict, info: Optional[dict] = None) -> None:
+        """Advance or reset the read-only streak after one executed call.
+
+        A read of a DISTINCT file counts 0.5; repeats and searches count 1. Any call that is
+        not read-only (an edit, a test run, plan/finish/ask) resets the streak.
+        """
+        path = None
+        if name == "read":
+            spec = str(args.get("spec") or args.get("path") or "")
+            path = spec.split(":", 1)[0] if spec else None
+        elif name in ("search", "ls", "glob", "repo_map", "memory_search", "memory_show",
+                      "code_search", "code_defs"):
+            pass
+        elif name == "run" and info and info.get("readonly"):
+            path = info.get("path")
+        else:
+            self.readonly_streak = 0.0
+            self._readonly_steered = False
+            return
+        distinct = bool(path) and str(path) not in self._files_read
+        if path:
+            self._files_read.add(str(path))
+        self.readonly_streak += 0.5 if distinct else 1.0
+
+    def _note_test_state(self, env: dict, ran_check: bool) -> bool:
+        """Record a test/check run's result signature; True when it changed since the last run.
+
+        The signature is (exit_code, whether output was truncated, a digest of the tails): a
+        run that produces a NEW result is state change, exactly like a core diff. A run that
+        says the same thing again is not.
+        """
+        data = env.get("data") if isinstance(env.get("data"), dict) else {}
+        body = dumps({"exit": data.get("exit_code"), "timed_out": data.get("timed_out"),
+                      "truncated": env.get("truncated"),
+                      "out": str(data.get("stdout_tail") or "")[-400:],
+                      "err": str(data.get("stderr_tail") or "")[-400:]})
+        sig = hashlib.sha256(body.encode()).hexdigest()[:24]
+        changed = sig != self._test_state_last
+        self._test_state_last = sig
+        self.test_state = sig
+        if changed:
+            self._test_changed_this_round = True
+            self._ev("test_state", "worker", what=f"round {self.rounds}", check=bool(ran_check))
+        return changed
+
+    def _maybe_readonly_steer(self) -> None:
+        if (self.readonly_steer and not self._readonly_steered and self.role in BRAKE_ROLES
+                and self.readonly_streak >= self.readonly_steer):
+            self._readonly_steered = True
+            self.steer(READONLY_STEER_TEXT.format(n=int(self.readonly_streak)))
+            self._ev("readonly_steer", "worker", what=f"round {self.rounds + 1}",
+                     streak=self.readonly_streak, limit=self.readonly_steer)
+
+    def _core_edit_brake(self) -> None:
+        """Steer once at core_edit_steer rounds without a core edit; stop at core_edit_stop.
+
+        A test-only edit raised the stop threshold by ``test_edit_grace`` exactly once
+        (``_grace_extra``); it is a one-time grace, never a permanent exemption.
+        """
+        if self.role not in BRAKE_ROLES:
+            return
+        threshold = self.core_edit_stop + self._grace_extra if self.core_edit_stop else 0
+        if threshold and self.rounds_no_core >= threshold:
+            raise _NoCoreEdit(self.rounds_no_core)
+        if self.core_edit_steer and not self._core_steered and self.rounds_no_core >= self.core_edit_steer:
+            self._core_steered = True
+            self.steer(CORE_EDIT_BRAKE_TEXT.format(n=self.rounds_no_core))
+            self._ev("core_edit_brake", "worker", what=f"round {self.rounds + 1}",
+                     rounds=self.rounds_no_core, limit=self.core_edit_steer)
+
     # ---------------------------------------------------------- style note (C-08 follow-up)
     def _tracked_files(self) -> int:
         try:
@@ -663,6 +914,12 @@ class Worker:
             task_text += "\nAttachments: " + ", ".join(str(item.get("name") or "image") for item in self.attachments)
         if resume:
             self._add({"role": "user", "content": resume})
+            # Stall slice: a resume is never unchanged. A budget-stopped task especially must
+            # carry an explicit delta steer, else it resumes into the same failing plan.
+            steer = budget_resume_steer(t)
+            if steer and self.role in BRAKE_ROLES:
+                self.steer(steer)
+                self._ev("budget_resume_steer", "worker", what="resume after a budget stop")
         else:
             self._add({"role": "user", "content": task_text})
         format_errors = 0
@@ -700,6 +957,18 @@ class Worker:
                 self._steer_queued += 1
                 self._add({"role": "user", "content": "STEER from the manager: " + text})
                 self._ev("steer", "worker", what=f"round {self.rounds + 1}")
+            # Stall slice: a worker whose rounds pass without a core (non-test) edit is steered
+            # once, then stopped. Productive core edits reset the counter, so no round cap is
+            # reintroduced; a test-only worker is exactly what this is for.
+            try:
+                self._core_edit_brake()
+            except _NoCoreEdit as stop:
+                self._ev("core_edit_stop", "worker", what=f"round {self.rounds + 1}",
+                         rounds=stop.rounds, limit=self.core_edit_stop)
+                return Outcome("failed", f"blocked-no-core-edit: {stop.rounds} rounds with no edit to "
+                                         f"non-test source (tests do not count)", stopped="stuck",
+                               code=CORE_EDIT_CODE)
+            self._maybe_readonly_steer()
             # Zero-edit brake: N tool calls, not one of them a file edit -> ONE steering reminder.
             # It fires once, never stops the worker, and the no-progress guard keeps its own budget.
             if self.zero_edit_brake and not self._braked and self.tool_calls >= self.zero_edit_brake \
@@ -860,8 +1129,14 @@ class Worker:
                 if name == "run" and any(cmd and cmd in str(args.get("command") or "") for cmd in self.check_commands):
                     ran_check = True
                     self._ran_check = True
+                # Stall slice (a) + (b): refuse a read outside the repo, or a 3rd Bash read of
+                # the same file, BEFORE running it. The refusal is the call's result plus a steer.
+                bash_info = classify_bash(str(args.get("command") or ""), self.wt) if name == "run" else None
+                blocked = self._readonly_gate(name, args)
                 tt = time.monotonic()
-                if self.deferred.enabled and self.deferred.handles(name):
+                if blocked is not None:
+                    env = blocked
+                elif self.deferred.enabled and self.deferred.handles(name):
                     # C-26 WP1 item 5: tool_search / a deferred MCP tool. Loading happens inside,
                     # is budgeted, and refuses anything outside the task's grants (recorded event).
                     env = self.deferred.run(name, args)
@@ -869,6 +1144,25 @@ class Worker:
                     env = self.run_tool(name, args)
                 self._ev("tool", f"tool:{name}", time.monotonic() - tt,
                          None if env.get("ok") else (env.get("error") or {}).get("code"))
+                # Stall slice (1): only an edit to non-test source (or a file the brief names) is
+                # core progress. A test-only edit buys TEST_EDIT_GRACE rounds, once, never more.
+                if name in EDIT_TOOLS and env.get("ok"):
+                    paths = edit_paths(name, args)
+                    if any(is_core_target(p, str(t.get("goal") or "")) for p in paths):
+                        self.core_edits += 1
+                        self.rounds_no_core = 0
+                    elif paths and not self._grace_used:
+                        self._grace_used = True
+                        self._grace_extra = self.test_edit_grace
+                        self.rounds_no_core = max(0, self.rounds_no_core - self.test_edit_grace)
+                # Stall slice (3): a pytest/check run whose result signature CHANGED is semantic
+                # progress even when the diff did not move (e.g. test-only file writes).
+                if name == "run" and env.get("ok") and (ran_check or is_test_run(str(args.get("command") or ""))):
+                    self._note_test_state(env, ran_check)
+                # Stall slice (2): track the read-only streak. Blocked calls do not count as
+                # progress, so they are left out (the streak is already high by definition).
+                if blocked is None:
+                    self._note_progress_call(name, args, bash_info)
                 content = redact_text(dumps(env))
                 from .context import result_key
 
@@ -908,13 +1202,20 @@ class Worker:
                     continue
                 return Outcome("submitted", "worker called finish", claim=finished)
             fp = self.diff_fingerprint()
+            # Stall slice (1): a round with no core edit moves the core-edit counter. Test-only
+            # edits and read-only exploration both count as "no core edit"; only a non-test
+            # source edit reset it (already done above, during the call).
+            self.rounds_no_core += 1
+            test_changed = self._test_changed_this_round
+            self._test_changed_this_round = False
             if fp != last_fp:
                 last_fp, no_change, changed_once = fp, 0, True
                 last_err, same_err = None, 0
-            elif new_info or ran_check:
+            elif new_info or ran_check or test_changed:
                 # Productive round: new information (a file range/search not seen before, also after the
-                # first edit) or a run of a declared check command resets the no-diff budget. Re-reads and
-                # repeated identical calls stay unproductive.
+                # first edit), a run of a declared check command, or a test run whose RESULT changed
+                # (semantic progress; the diff may only move in test files) resets the no-diff budget.
+                # Re-reads and repeated identical calls stay unproductive.
                 no_change = 0
                 if not changed_once:
                     explore_rounds += 1

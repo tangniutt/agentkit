@@ -54,6 +54,10 @@ ERRORS: dict = {
     "AK-MODEL-BAD-RESPONSE": ("model endpoint did not return an OpenAI chat completion", "check that base_url is OpenAI-compatible"),
     "AK-WORKER-MALFORMED": ("worker produced 3 malformed tool calls in a row", "try a stronger model tier"),
     "AK-WORKER-STUCK": ("worker made no progress (no new diff / same error repeated)", "narrow the goal or use a stronger model"),
+    # Stall slice (2026-12-16): rounds passed with no edit to non-test source. Test-only writes
+    # do not count; the worker was steered once before the stop.
+    "AK-WORKER-NO-CORE-EDIT": ("worker kept working without editing non-test source (tests do not count)",
+                               "point the goal at the source file; a test-only attempt cannot fix the task"),
     # Retired: round caps no longer exist (owner directive 2026-12-05). Kept as a tombstone because
     # codes are API and may never be removed or reused.
     "AK-WORKER-ROUNDS": ("retired: round limits were removed; workers stop only as stuck or by budget",

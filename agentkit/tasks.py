@@ -3686,6 +3686,13 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
         except Exception:
             pass
         retry_from = SM.derive_state(t)
+        # Stall slice (4): a resume is never unchanged. Capture the stop kind before the pop
+        # below clears it; a budget stop must carry an explicit steer on the record.
+        from .worker import budget_resume_steer
+
+        resume_steer = budget_resume_steer({"stopped": t.get("stopped"), "rounds": t.get("rounds", 0),
+                                            "tokens_in": t.get("tokens_in", 0),
+                                            "tokens_out": t.get("tokens_out", 0)})
         # The retry edge for every resumable state goes through the machine; `timed_out` and
         # `failed` are ordinary retries here (a timeout is retried, never learned as a lesson).
         SM.transition(t, SM.QUEUED, "human", reason=f"resume from {retry_from}: {prev}"[:300])
@@ -3694,6 +3701,13 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
             t.pop(k, None)
         t.update(status="queued", budget=budget, prior=prior, resumes=int(t.get("resumes") or 0) + 1,
                  resumed_from=prev, reason=None)
+        # Stall slice (4): a resume is never unchanged. A task that stopped on its budget gets
+        # an explicit steer on the record (goal + steering), so the next segment starts from a
+        # changed state instead of replaying the plan that exhausted the budget.
+        if resume_steer:
+            t["goal"] = str(t.get("goal") or "") + "\nSTEER: " + resume_steer
+            t.setdefault("steering", []).append(resume_steer)
+            t["budget_resumed"] = int(t.get("budget_resumed") or 0) + 1
         if switched:
             history = list(t.get("model_history") or [])
             history.append({"from": old_model, "to": model_name, "reason": prev, "at": time.time()})

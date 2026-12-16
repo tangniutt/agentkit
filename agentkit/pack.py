@@ -77,6 +77,33 @@ _MUST_HEAD = re.compile(
 # The allowance is a small, bounded addition on top of the zone budget (never a budget change),
 # spent only on those index lines and only when a section was really dropped.
 INDEX_ALLOWANCE = 120
+# Relevance floor for the MEMORY zone. te44129 evidence (2026-12-15): memory entry
+# "curator-limits" (323 tok) was 30% of a 1077-tok pack while AGENTS sections were dropped for
+# budget -- it had been recalled lexically because its text grazed a keyword of the goal, not
+# because it said anything about the task. A memory-zone filler therefore has to earn its place:
+# below this floor it is not admitted even when the zone budget is still open.
+#
+# The score scale is the recall fusion's own, never a new one (see ``agentkit/memory.py``:
+# ``score(d) = sum_arms weight / (RRF_K + rank + 1)`` with ``RRF_K = 60`` and weights fts 1.0,
+# anchor 1.0, recency 0.1). Consequently:
+#   * one real arm (text or anchor) at rank r scores 1 / (61 + r)   ->  rank 0 = 1/61 ~= 0.0164
+#   * a text+anchor hit at rank 0 scores 2/61 ~= 0.0328 (the realistic ceiling)
+#   * recency is a tie-breaker: it adds at most 0.1/61 ~= 0.0016 and never admits on its own
+#     (the candidate set is text-or-anchor matches only), so the practical range is (0, ~0.034].
+# The default is the scale's smallest *top-ranked single-arm* score, 1/(RRF_K + 1): conservative
+# by construction -- it clears a top lexical hit, an anchor hit and a text hit near the top of the
+# list (recency co-ranks every candidate, so roughly the first six or seven lexical hits survive)
+# and refuses deep lexical matches, which is the shape of a keyword graze. ``[pack] memory_floor``
+# overrides it; 0 disables the floor (every entry admitted, the pre-0.3.15 behavior). The constant
+# is computed from ``memory.RRF_K`` itself, so an eval-gated change to the scale moves it too.
+# ``tests/test_memory_floor.py`` pins the derivation.
+def _default_memory_floor() -> float:
+    from . import memory
+
+    return 1.0 / (memory.RRF_K + 1)
+
+
+MEMORY_FLOOR = _default_memory_floor()
 _PATH_RE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.\w{1,8}(?![\w/])|(?<![\w/.-])[\w-]+\.(?:py|js|ts|tsx|go|rs|java|md|toml|json|yaml|yml)\b")
 _TICK_RE = re.compile(r"`([^`\n]{1,120})`")
 
@@ -97,7 +124,11 @@ def settings(cfg: dict) -> dict:
     threshold = raw.get("tools_defer_threshold")
     keep = raw.get("tools_native_keep")
     must_tokens = raw.get("must_tokens")
+    floor = raw.get("memory_floor")
     return {"enabled": enabled is not False, "budget": budget,
+            # te44129: relevance floor for the memory zone (see MEMORY_FLOOR for the scale).
+            "memory_floor": (float(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool)
+                             and floor >= 0 else MEMORY_FLOOR),
             # C-26 WP4: the explicit slot the contract predicted. It is not a cap (must items are
             # never refused); it reserves room inside the zone budget so filler cannot take the
             # share binding items are expected to need, and it is recorded in the manifest so a
@@ -406,6 +437,47 @@ def goal_meta(t: dict) -> dict:
             "goal_summary_en_sha256": sha(summary) if summary else None,
             "summary_missing": not bool(summary),
             **({"goal_extra_sha256": sha(extra)} if extra else {})}
+
+
+# ---------------------------------------------------------------- memory relevance (te44129)
+
+
+def _memory_relevance(ctx, mems: list, goal: str, touched) -> dict:
+    """{memory id: RRF score} against this task's goal, on the recall's own scale.
+
+    Mirrors :func:`agentkit.memory.select_for_task` score-for-score -- the same three arms, the
+    same fusion constants read from ``memory.RRF_K`` / ``memory.RRF_WEIGHTS`` (never copied), so
+    an eval-gated reweighting flows through without a pack change. The caller only reads the
+    score; the recall arm itself is not touched here. Any failure returns ``{}``: the floor is
+    then not applied, exactly the pre-0.3.15 admission.
+    """
+    from . import memory
+
+    by_id = {m["id"]: m for m in mems}
+    rows = memory._fts_search(ctx, mems, goal)
+    if rows is None:
+        rows = memory._grep_search(mems, goal)
+    fts = [mid for mid, _ in rows if mid in by_id]
+    paths = set(touched or []) | set(memory._QPATH.findall(str(goal or "")))
+
+    def hits(m):
+        n = 0
+        for a in memory._anchor_set(m.get("anchors")):
+            for p in paths:
+                if a == p or a.startswith(p.rstrip("/") + "/") or p.startswith(a.rstrip("/") + "/") \
+                        or a.endswith("/" + p) or p.endswith("/" + a):
+                    n += 1
+        return n
+
+    anchored = sorted([m["id"] for m in mems if hits(m)], key=lambda i: -hits(by_id[i]))
+    cands = list(dict.fromkeys(fts + anchored))
+    recent = sorted(cands, key=lambda i: str(by_id[i].get("updated") or ""), reverse=True)
+    scores: dict = {}
+    for arm, ranking in (("fts", fts), ("anchor", anchored), ("recency", recent)):
+        weight = float(memory.RRF_WEIGHTS[arm])
+        for r, mid in enumerate(ranking):
+            scores[mid] = scores.get(mid, 0.0) + weight / (memory.RRF_K + r + 1)
+    return scores
 
 
 # ---------------------------------------------------------------- budget fill
@@ -998,6 +1070,19 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m, ctx)]
     by_id = {m["id"]: m for m in mems}
     pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
+    # te44129: a memory filler has to be relevant to THIS task, not merely budget-shaped. The
+    # relevance is the recall's own RRF score against the goal/touched paths; a score below
+    # [pack] memory_floor is refused even if the zone has room, and a one-line L0 index line is
+    # left instead (0.3.13's rule: a dropped memory still tells the model it exists). Must items
+    # and index lines never enter this gate (they are built elsewhere or must=True). With no score
+    # (recall failed, or the entry was never ranked) nothing is refused.
+    floor = st["memory_floor"]
+    try:
+        rel = _memory_relevance(ctx, mems, goal, touched) if floor > 0 else {}
+    except Exception:  # noqa: BLE001 -- a relevance read must never break context assembly
+        rel = {}
+    below_floor: list = []
+
     dec_items, mem_items = [], []
     used_ids: set = set()
     for m in mems:
@@ -1012,6 +1097,18 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                              [m for m in mems if m.get("pinned") and m["id"] not in used_ids and m["id"] not in pack_ids
                               and not _weak_observation(m)]):
         score = 10.0 - rank * 0.1 if m["id"] in pack_ids else 5.0 - rank * 0.01
+        # te44129: the floor is on the RECALL score, never on the ad-hoc fill order above. Only
+        # entries recall actually scored can be refused: an entry recall never ranked (a pinned
+        # host note that matches nothing in the goal) has no relevance evidence either way, exactly
+        # like a build where recall failed, so it is admitted -- the pre-0.3.15 behaviour. Must
+        # items and index lines never reach this loop. A pinned entry is NOT exempt: the machine-
+        # maintained auto entries (model-stats, outcome-*, task-failures) are written pinned, and
+        # exempting them would exempt exactly the noise this gate exists to refuse.
+        r = rel.get(m["id"])
+        if floor > 0 and r is not None and r < floor:
+            below_floor.append({"id": m["id"], "score": round(r, 5), "tokens": estimate(_entry_text(m))})
+            used_ids.add(m["id"])
+            continue
         mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", m["id"],
                               alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
         used_ids.add(m["id"])
@@ -1039,7 +1136,17 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                                reserve=st["must_tokens"] or 0)
     zones["procedures"] = _fill(dedup(proc_items), budget["procedures"], manifest)
     zones["memory"] = _fill(dedup(mem_items), budget["memory"], manifest)
-    rest = [m for m in mems if m["id"] not in used_ids]
+    # te44129: a memory filler refused by the floor is recorded with the score that refused it, so
+    # a reader can see the gate rather than guess. It stays out of the brief but is put back at the
+    # front of the L0 index pass below: dropped from the prompt is not the same as invisible
+    # (0.3.13's rule). `used_ids` keeps it out of the procedures re-proposal.
+    for row in below_floor:
+        manifest["dropped"].append({"zone": "memory", "id": row["id"], "tokens": row["tokens"],
+                                    "reason": "below-floor", "score": row["score"]})
+    if floor > 0:
+        manifest["memory_floor"] = floor
+    rest = [by_id[r["id"]] for r in below_floor if r["id"] in by_id] + \
+           [m for m in mems if m["id"] not in used_ids]
     if rest:
         # Room left after the earlier memory items is a budget, not a per-line test: every index
         # line must fit *cumulatively*, exactly as the pre-arbiter one-line index did. Otherwise a

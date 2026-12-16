@@ -38,6 +38,11 @@ zero_change_resumes = 1  # a task that ends with zero file changes and a failing
 [worker]
 supervisor_enabled = true  # external stall detection: a segment with no growth at 2x its expected time is killed and resumed (max 2)
 zero_edit_brake = 25     # zero-edit brake: tool calls without a file edit before one steering reminder (0 = off)
+core_edit_steer = 15     # rounds without an edit to non-test source before one steering reminder (0 = off)
+core_edit_stop = 25      # rounds without a core edit before a hard stop, error AK-WORKER-NO-CORE-EDIT (0 = off)
+test_edit_grace = 5      # a test-file write buys this many extra rounds once, never a permanent exemption (0 = off)
+readonly_steer = 8       # consecutive read-only tool calls (Read/Grep/read-only Bash) before one steer (0 = off)
+bash_same_file_limit = 3 # Bash reads of one file before the call is blocked and steered to `read` (0 = off)
 
 [worktree]
 link = []              # repo-relative dependency dirs that live only in the main checkout (e.g. ["node_modules"]);
@@ -282,7 +287,15 @@ _RULES = {
     "worker": {"supervisor_enabled": ("bool", "a boolean"),
                # One-pipeline zero-edit brake: tool calls without a file edit before the single
                # steering reminder; 0 disables it (the token-burn no-progress guard is untouched).
-               "zero_edit_brake": ("nonnegative_int", "an integer >= 0")},
+               "zero_edit_brake": ("nonnegative_int", "an integer >= 0"),
+               # Stall slice (2026-12-16): core-edit + read-only loop brakes. Every threshold is
+               # a count; 0 disables that brake. They key on the ABSENCE of core progress, so a
+               # worker editing non-test source is never stopped by them.
+               "core_edit_steer": ("nonnegative_int", "an integer >= 0"),
+               "core_edit_stop": ("nonnegative_int", "an integer >= 0"),
+               "test_edit_grace": ("nonnegative_int", "an integer >= 0"),
+               "readonly_steer": ("nonnegative_int", "an integer >= 0"),
+               "bash_same_file_limit": ("nonnegative_int", "an integer >= 0")},
     "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},
@@ -329,7 +342,9 @@ _RULES = {
              "tools_native_keep": ("str_list", "a list of strings"),
              "tools_deferred": ("bool", "a boolean"),
              # C-26 WP4: room held for must-inject content inside the decisions zone budget.
-             "must_tokens": ("nonnegative_int", "an integer >= 0")},
+             "must_tokens": ("nonnegative_int", "an integer >= 0"),
+             # te44129: memory-zone relevance floor on the recall RRF score scale; 0 disables it.
+             "memory_floor": ("nonnegative_number", "a number >= 0")},
     "compress": {"enabled": ("bool", "a boolean"),
                  "run_filters": ("bool", "a boolean"),
                  "dedup": ("bool", "a boolean"),

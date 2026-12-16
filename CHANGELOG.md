@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.15 — 2026-12-16
+
+Stall brakes (found in real task t719dfb, 2026-12-16: 212 rounds / ~5 h, one 19-line test written first — which satisfied the 0.3.8 zero-edit brake forever — then 128 read-only Bash calls slicing one 1377-line file, 2 Reads and zero core edits, ending in `find /`. The token-burn stall guard never fired because exploring burns tokens, and the budget stop resumed unchanged).
+
+- **Core-edit brake** (`agentkit/worker.py`, extends the zero-edit brake, same trigger seam). Only an edit to non-test source — or a file the goal names — resets the no-core-edit counter. A test-file write buys `test_edit_grace` rounds exactly once, never a permanent exemption. At `core_edit_steer` (15) rounds the worker gets one steering injection ("edit core source now or report the blocker"); at `core_edit_stop` (25) it is stopped with `blocked-no-core-edit`, error code `AK-WORKER-NO-CORE-EDIT` (new, documented in `docs/errors.md`). One early core edit is not an exemption either: the counter is time-since-last-core-edit.
+- **Read-only loop brake.** Bash commands are classified lexically (`sed/grep/rg/cat/head/tail/find/ls/wc/nl/awk/cut/diff/stat/file`, no write token, no test runner). (a) Any absolute or `..` path outside the worktree (`find /`) is blocked before it runs, with the block returned as the call's result plus a steer back inside the repo. (b) The `bash_same_file_limit`-th (3rd) Bash read of one file is blocked and steered to `read path:START-END`. (c) `readonly_steer` (8) consecutive read-only calls (Read/Grep/read-only Bash; a read of a distinct file counts 0.5) triggers one steering injection.
+- **Semantic progress.** Stall detection now also counts a test/check run whose result signature (exit code, truncation, output tails) CHANGED as progress — the diff can move only in test files and the worker is still learning something. A repeated identical result is not progress, as before.
+- **Budget resume gate.** `tasks.resume` records a `budget_resume_steer` on the task (goal `STEER:` line plus `steering` entry) whenever the stop was `budget`; the builtin worker also queues the same steer on resume. A budget stop is never resumed unchanged.
+- **Config.** `[worker] core_edit_steer`, `core_edit_stop`, `test_edit_grace`, `readonly_steer`, `bash_same_file_limit` — all validated as `integer >= 0`, `0` disables each brake; defaults above. No round cap is reintroduced: these key on the absence of core progress only, so a worker editing source or changing test state is never stopped by them.
+- Simplifications chosen where the slice was ambiguous: the "brief-named target file" rule is a literal path-substring match of the normalized path in the goal text; `find` with an absolute path is refused before execution rather than sandboxed; the read-only streak counts blocked calls as 0 (they are answered by the brake, not the tool).
+- Test `tests/test_stall_brakes.py` (13 tests): fails on pristine 0.3.14, a test-file-only worker is stopped, a core-editing worker is never stopped, `find /` is blocked, the same file read through Bash x3 is blocked, and a changing pytest result resets the no-progress counter.
+
+- **Memory-zone relevance floor** (`agentkit/pack.py`, `[pack] memory_floor`, 0 disables): memory items whose recall RRF score is below the floor are dropped from the pack and recorded in the manifest with reason `below-floor` plus score, leaving an L0 index line; must/index items are exempt. Fixes the te44129 pack audit finding (323 tok of curator-limits noise, 30% of the pack). Test `tests/test_memory_floor.py` (10 tests).
+
 ## 0.3.14 — 2026-12-15
 
 Zero-change self-exit guard (found in real task t9ec52f, 2026-12-15: a worker explored 59 rounds and ended its own session with zero file changes; the verdict was honestly `fail`, but the 0.3.8 zero-edit brake only steers mid-run and cannot stop a worker that simply returns). The manager had to relaunch it by hand with a harder brief.
