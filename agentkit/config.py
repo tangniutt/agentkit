@@ -276,6 +276,8 @@ _RULES = {
             "deny": ("regex_list", "a list of strings")},
     "logs": {"retain_days": ("nonnegative_number", "a number >= 0")},
     "tasks": {"lint": ("lint_mode", '"warn", "refuse" or "off"'), "lint_goal_tokens": ("positive_int", "an integer >= 1"),
+              # Brief contract lint: warnings only; "off" silences the LINT-CONTRACT family.
+              "contract_lint": ("contract_lint_mode", '"warn" or "off"'),
               "concurrency": ("positive_int", "an integer >= 1"),
               "max_handoffs": ("nonnegative_int", "an integer >= 0"),
               # Post-0.3.0 batch 1: cap of the compact retry snapshot; 0 disables it entirely.
@@ -391,6 +393,8 @@ def _is_int(value) -> bool:
 def _valid(kind: str, value) -> bool:
     if kind == "lint_mode":
         return value in ("warn", "refuse", "off")
+    if kind == "contract_lint_mode":
+        return value in ("warn", "off")
     if kind == "int_list":
         return isinstance(value, list) and all(_is_int(v) and v > 0 for v in value)
     if kind == "str_list":

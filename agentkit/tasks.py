@@ -1269,6 +1269,44 @@ def dispatch_lint(cfg: dict, a, goal_text: str) -> list:
     return out
 
 
+_PATH_RE = re.compile(r"(?:[\w.@-]+/)+[\w.@-]*\w|[\w.@-]*\w\.(?:py|js|mjs|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|rb|sh|"
+                      r"md|toml|json|ya?ml|ini|cfg|txt|sql|html|css)\b", re.I)
+_DATA_RE = re.compile(r"\b(data ?source|source:|entry ?point|entry:|reads? from|takes? .* as input|input file|"
+                      r"endpoint|contract|symbol|function|class|api)\b|数据源|入口", re.I)
+_AMBIG_RE = re.compile(r"\b(ambigu(ity|ous)|if unclear|when in doubt|simplest (option|choice|approach)|"
+                       r"otherwise (choose|pick)|ask (me|first)|clarify)\b|歧义|有疑问", re.I)
+_REPRO_RE = re.compile(r"\b(repro(duce|duction)?|minimal repro|failing test|stack ?trace|steps to reproduce)\b|"
+                       r"(tests?/[\w./-]+|test_[\w]+\.py)", re.I)
+
+
+def contract_lint(cfg: dict, goal_text: str) -> list:
+    """Brief contract lint: the elements a worker needs to start instead of surveying.
+
+    t719dfb stalled for hours because the brief named no data source or entry point. A brief needs
+    target files, a data source/entry point and an ambiguity policy; a bugfix brief instead needs a
+    reproduction entry (test path or repro phrase) and is not asked for a data source. Warnings only."""
+    if str((cfg.get("tasks") or {}).get("contract_lint", "warn")) == "off":
+        return []
+    goal = str(goal_text or "")
+    bugfix = task_type(goal) == "bugfix"
+    out = []
+    if not _PATH_RE.search(goal):
+        out.append("LINT-CONTRACT: no target files; name the path(s) the worker should touch")
+    if bugfix:
+        if not _REPRO_RE.search(goal):
+            out.append("LINT-CONTRACT: no reproduction entry; name the failing test path or how to reproduce")
+    elif not _DATA_RE.search(goal):
+        out.append("LINT-CONTRACT: no data source or entry point; name the symbol, file:line or contract phrase")
+    if not _AMBIG_RE.search(goal):
+        out.append("LINT-CONTRACT: no ambiguity policy; say what to do when the brief is unclear")
+    return out
+
+
+def brief_lint(cfg: dict, a, goal_text: str) -> list:
+    """Every brief warning at the dispatch seam: the smoothness rules plus the contract rules."""
+    return dispatch_lint(cfg, a, goal_text) + contract_lint(cfg, goal_text)
+
+
 def create(ctx: Ctx, a, **extra) -> dict:
     """Create one task. ``extra`` lets the dispatch seam hand context (slice 3) to the record
     without a second task engine: ``dispatch_context`` text and/or its labelled estimate. Keys
@@ -1455,7 +1493,10 @@ def create(ctx: Ctx, a, **extra) -> dict:
         warnings.append("image attachments will be sent to the selected model and may contain sensitive information")
     if same_reviewer:
         warnings.append(f"reviewer '{reviewer}' is the same as the worker; self-review is a known false-pass risk (declare a distinct --reviewer)")
-    lint = dispatch_lint(cfg, a, goal_text)
+    lint = brief_lint(cfg, a, goal_text)
+    # LINT-CONTRACT is advisory only: it never triggers a refuse and rides in `warnings`.
+    warnings.extend(w for w in lint if w.startswith("LINT-CONTRACT"))
+    lint = [w for w in lint if not w.startswith("LINT-CONTRACT")]
     if lint and str((cfg.get("tasks") or {}).get("lint", "warn")) == "refuse":
         raise AKError("dispatch lint refused the brief", "; ".join(lint),
                       "add the missing parts, or set [tasks] lint = \"warn\"", data={"lint": lint, "task_created": False},
