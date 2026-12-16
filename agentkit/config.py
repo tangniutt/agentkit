@@ -365,6 +365,10 @@ _RULES = {
                  "age_min_chars": ("nonnegative_int", "an integer >= 0"),
                  "style_min_files": ("nonnegative_int", "an integer >= 0"),
                  "style_after_chars": ("nonnegative_int", "an integer >= 0")},
+    # 0.3.24: recall noise demotion. "on" scales an entry's fused score by the IDF of the query
+    # terms it matches (an entry matching only ubiquitous terms sinks below a specific one);
+    # "off" (the default -- the box-store measurement did not shrink the noise set) keeps plain RRF.
+    "memory": {"idf_demotion": ("on_off", '"on" or "off"')},
     # C-23: chat follows the user; briefs and model-written records are English unless overridden.
     "language": {"chat": ("language_tag", '"auto" or a language tag such as "en", "zh"'),
                  "brief": ("language_tag", 'a language tag such as "en" or "zh"'),
@@ -421,6 +425,8 @@ def _valid(kind: str, value) -> bool:
                 or (isinstance(value, list) and all(isinstance(item, str) for item in value)))
     if kind == "style":
         return isinstance(value, str) and value in ("auto", "terse", "normal")
+    if kind == "on_off":
+        return isinstance(value, str) and value in ("on", "off")
     if kind == "language_tag":
         return isinstance(value, str) and bool(_LANG_TAG_RE.match(value))
     if kind == "mcp_profile":

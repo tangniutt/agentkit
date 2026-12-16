@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import sys
@@ -708,6 +709,63 @@ _QPATH = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.\w{1,8}(?![\w/])")
 _WORD = re.compile(r"\w+", flags=re.UNICODE)
 
 
+# 0.3.24 noise demotion: measured on the live 17-entry box store (35 corpus briefs, recall_measure),
+# IDF scaling did NOT reduce the >50%-recall noise set -- 2 candidates plain (release-026,
+# lesson-cap-removal...) vs 3 with demotion (proc-predispatch-acceptance-resolution joined) and one
+# extra entry pushed below pack.MEMORY_FLOOR -- so the measured default is OFF, not ON. Evidence in
+# CHANGELOG.md 0.3.24.
+IDF_DEMOTION_DEFAULT = "off"
+
+
+def idf_demotion_on(ctx: Ctx) -> bool:
+    """``[memory] idf_demotion``: ``on`` demotes brief-frequency noise, ``off`` (the measured
+    default) restores the pre-0.3.24 plain RRF order. Invalid values read as the default; the
+    config validator reports them separately."""
+    cfg = getattr(ctx, "config", None) or {}
+    raw = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else None
+    if raw is None or "idf_demotion" not in raw:
+        try:
+            from .config import load_config
+            loaded = load_config(ctx.root).get("memory")
+        except Exception:  # noqa: BLE001 -- a broken config must not break recall
+            loaded = None
+        raw = loaded if isinstance(loaded, dict) else {}
+    value = str(raw.get("idf_demotion", IDF_DEMOTION_DEFAULT)).strip().lower()
+    return value == "on"
+
+
+def idf_factors(mems: list, query: str) -> dict:
+    """{entry id: specificity factor in (0, 1]} from term document frequency across the store.
+
+    Classic IDF averaged over the query terms an entry actually matches, then normalized by the
+    rarest query term's IDF so the fused score scale (the one ``pack.MEMORY_FLOOR`` is derived
+    from) keeps its top end: an entry matching only ubiquitous terms is scaled towards 0, one
+    matching the rare terms keeps 1.0. Entries matching no query word (anchor-only candidates)
+    get 1.0 -- the factor demotes brief-frequency noise, it must not invent evidence.
+
+    Caveat, measured: averaging does depress the mid-band of the scale, so some real hits land
+    under ``MEMORY_FLOOR``. That is why ``IDF_DEMOTION_DEFAULT`` is ``off``; see CHANGELOG 0.3.24."""
+    words = {w.lower() for w in _WORD.findall(str(query or ""))}
+    if not words or not mems:
+        return {m["id"]: 1.0 for m in mems}
+    hay = [(m["id"], (str(m.get("title") or "") + " " + str(m.get("body") or "")).lower()) for m in mems]
+    n = len(hay)
+    idf = {}
+    for w in words:
+        df = sum(1 for _, text in hay if re.search(r"(?<!\w)" + re.escape(w), text))
+        if df:
+            idf[w] = math.log(1.0 + n / df)
+    top = max(idf.values()) if idf else 0.0
+    if top <= 0:
+        return {m["id"]: 1.0 for m in mems}
+    out = {}
+    for mid, text in hay:
+        matched = [idf[w] for w in words if w in idf and re.search(r"(?<!\w)" + re.escape(w), text)]
+        out[mid] = (sum(matched) / len(matched)) / top if matched else 1.0
+    return out
+
+
+
 def _anchor_stem(path: str) -> str:
     """The bare file stem an anchor path matches on (``agentkit/memory.py`` -> ``memory``)."""
     name = str(path).rstrip("/").rsplit("/", 1)[-1]
@@ -782,6 +840,12 @@ def select_for_task(ctx: Ctx, query: str, categories=None, limit: int = 5, touch
     for arm, ranking in (("fts", fts), ("anchor", anchored), ("recency", recent)):
         for r, mid in enumerate(ranking):
             score[mid] = score.get(mid, 0.0) + RRF_WEIGHTS[arm] / (RRF_K + r + 1)
+    if idf_demotion_on(ctx):
+        # brief-frequency noise demotion: an entry matching only ubiquitous query terms sinks
+        # below one matching the rare terms (classic IDF, normalized so the scale is preserved)
+        for mid, factor in idf_factors(mems, query).items():
+            if mid in score:
+                score[mid] *= factor
     order = sorted(cands, key=lambda i: (-score[i], fts.index(i) if i in fts else 1e9, i))
     return [by_id[i] for i in order[:limit]]
 
