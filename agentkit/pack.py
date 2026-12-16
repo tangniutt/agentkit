@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -235,6 +236,7 @@ class Item:
     level: str = "L2"
     source: str = ""
     alt: list = field(default_factory=list)      # cheaper renderings [(level, text)], most detailed first
+    rel: Optional[float] = None                  # recall (RRF) score against this goal, when recall scored it
 
     @property
     def tokens(self) -> int:
@@ -544,6 +546,91 @@ def _fill(items: list, budget: int, manifest: dict, reserve: int = 0) -> list:
                                         "reason": "budget"})
     order = {id(i): n for n, i in enumerate(items)}
     return sorted(kept, key=lambda i: order[id(i)])
+
+
+# ---------------------------------------------------------------- audit (C-28)
+
+
+def audit(manifest: dict) -> dict:
+    """One-screen verdict over a ``pack.json`` manifest (C-28, ``agentkit pack audit``).
+
+    A pure roll-up of what the pack already wrote -- no re-routing, no re-counting of tokens.
+    The red flag is a must item the pack did not keep: a dropped row explicitly marked ``must``,
+    or an id ``must_inject`` declared that never reached ``kept`` (the shape a corrupted or
+    hand-edited manifest takes; ``pack.build`` itself never drops a must item). The noise ratio is
+    the share of KEPT rows that carry a numeric ``score`` under the manifest's ``memory_floor``;
+    a manifest that records no kept scores reports ``scored: 0`` rather than a guess."""
+    m = manifest if isinstance(manifest, dict) else {}
+    kept = [r for r in (m.get("kept") or []) if isinstance(r, dict)]
+    dropped = [r for r in (m.get("dropped") or []) if isinstance(r, dict)]
+    zones: dict = {}
+    for z in ZONES:
+        rows = [r for r in kept if r.get("zone") == z]
+        gone = [r for r in dropped if r.get("zone") == z]
+        if not rows and not gone:
+            continue
+        zrow = {"items": len(rows), "kept_tokens": sum(int(r.get("tokens") or 0) for r in rows)}
+        if isinstance(m.get("budget"), dict) and m["budget"].get(z) is not None:
+            zrow["budget"] = m["budget"][z]
+        if gone:
+            zrow["dropped_items"] = len(gone)
+            zrow["dropped_tokens"] = sum(int(r.get("tokens") or 0) for r in gone)
+        zones[z] = zrow
+    total = (m.get("tokens") or {}).get("total")
+    if not isinstance(total, int) or isinstance(total, bool):
+        total = sum(v["kept_tokens"] for v in zones.values())
+    # Same rule as `_must_rollup`: a row whose level is "index" is a pointer marked must so no
+    # budget can refuse it, and it binds nothing, so it is not counted as must content.
+    must_kept = [r.get("id") for r in kept if r.get("must") and r.get("level") != "index"]
+    must_dropped = [r.get("id") for r in dropped if r.get("must")]
+    declared = (m.get("must_inject") or {}).get("items") or []
+    kept_ids = {r.get("id") for r in kept}
+    must_missing = [i for i in declared if i not in kept_ids]
+    red_flags = list(must_dropped) + [f"missing:{i}" for i in must_missing]
+    reasons: dict = {}
+    for r in dropped:
+        key = str(r.get("reason") or "?")
+        reasons[key] = reasons.get(key, 0) + 1
+    floor = m.get("memory_floor")
+    scored = [r for r in kept if isinstance(r.get("score"), (int, float)) and not isinstance(r.get("score"), bool)]
+    below = [r for r in scored if isinstance(floor, (int, float)) and r["score"] < floor]
+    return {
+        "ok": not red_flags,
+        "total_tokens": total,
+        "kept": len(kept),
+        "dropped": len(dropped),
+        "zones": zones,
+        "must": {"kept": must_kept, "dropped": must_dropped, "missing": must_missing,
+                 "ok": not red_flags},
+        "drop_reasons": reasons,
+        "memory_zone_status": m.get("memory_zone_status"),
+        "noise": {"floor": floor, "scored": len(scored), "below_floor": len(below),
+                  "ratio": round(len(below) / len(scored), 4) if scored else 0.0},
+        "red_flags": red_flags,
+    }
+
+
+def render_audit(report: dict, label: Optional[str] = None) -> str:
+    """The human half of `pack audit`: one screen, no manifest walking."""
+    r = report or {}
+    head = "PACK AUDIT: OK" if r.get("ok") else "PACK AUDIT: RED FLAG"
+    out = [head + (f" ({label})" if label else "")]
+    out.append(f"total tokens: {r.get('total_tokens', 0)}  (kept {r.get('kept', 0)}, dropped {r.get('dropped', 0)})")
+    must = r.get("must") or {}
+    out.append(f"must kept: {len(must.get('kept') or [])}  dropped: {len(must.get('dropped') or [])}"
+               f"  declared-but-missing: {len(must.get('missing') or [])}")
+    ztxt = ", ".join(f"{z} {v.get('kept_tokens', 0)}" + (f"/{v['budget']}" if v.get("budget") is not None else "")
+                     for z, v in (r.get("zones") or {}).items())
+    out.append("zones kept/budget (tok): " + (ztxt or "(none)"))
+    hist = ", ".join(f"{k} {v}" for k, v in sorted((r.get("drop_reasons") or {}).items())) or "(none)"
+    out.append("drop reasons: " + hist)
+    out.append(f"memory zone: {r.get('memory_zone_status') or 'unknown'}")
+    noise = r.get("noise") or {}
+    out.append(f"noise: {noise.get('below_floor', 0)}/{noise.get('scored', 0)} kept rows below floor "
+               f"{noise.get('floor')} ({round(float(noise.get('ratio') or 0) * 100)}%)")
+    if r.get("red_flags"):
+        out.append("RED FLAGS (must content dropped): " + ", ".join(str(x) for x in r["red_flags"]))
+    return "\n".join(out)
 
 
 def _must_rollup(manifest: dict, budget: dict, reserve) -> dict:
@@ -1168,7 +1255,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
             used_ids.add(m["id"])
             continue
         mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", m["id"],
-                              alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
+                              alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))], rel=r))
         used_ids.add(m["id"])
     # C-22 5.1 project pages: constraints + rejected bind (decisions zone, must); the other two rank in memory
     for page in memory.load_pages(ctx):
@@ -1200,7 +1287,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
             used_ids.add(m["id"])
             continue
         proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
-                               False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))]))
+                               False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))], rel=r))
         used_ids.add(m["id"])
     zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest,
                                reserve=st["must_tokens"] or 0)
@@ -1322,6 +1409,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                "must": bool(it.must)}
         if it.must and (it.zone, it.id) in must_over:
             row["over_budget"] = True
+        if it.rel is not None:
+            # C-28: the recall score that admitted (or failed to refuse) this row, so
+            # `pack audit` can measure noise on the manifest alone -- no store re-read.
+            row["score"] = round(float(it.rel), 5)
         kept_rows.append(row)
     manifest["kept"] = kept_rows
     # `dropped` keeps what the zone fill already refused (never proposed, so the arbiter never
@@ -1468,9 +1559,66 @@ def write_manifest(d: Path, manifest: dict) -> Path:
 # ---------------------------------------------------------------- CLI: agentkit pack --task ID
 
 
+def _audit_result(ctx: Ctx, target: str) -> "Result":
+    """`pack audit TASK-ID|pack.json`: the JSON report plus its one-screen text, from disk only.
+
+    A task id reads ``<task dir>/pack.json``; anything else is a path (repo-relative allowed).
+    The report rides ``data.audit`` and the human lines ``data.text``, so one command serves the
+    machine and the manager. A dropped must item is the red flag: the result is still a report
+    (not an error), but it carries ``exit_code = 1`` so a script or `&&` chain stops on it."""
+    from .core import AKError, Result
+
+    raw = target
+    label = target
+    p = None
+    try:
+        from .tasks import tpath
+
+        if re.match(r"^t[0-9a-f]{6,12}$", target):
+            p = tpath(ctx.root, target) / "pack.json"
+    except AKError:
+        p = None
+    if p is None:
+        # A plain path: repo-relative to the cwd. It is read straight from disk, not through
+        # ctx.resolve, because the manifest a manager audits usually lives under
+        # .agentkit/tasks/ -- which ctx.resolve refuses as protected state. The audit is
+        # read-only and reads exactly the file it was pointed at.
+        p = Path(os.path.expanduser(target))
+        if not p.is_absolute():
+            p = Path(ctx.cwd) / p
+        p = Path(os.path.abspath(str(p)))
+        label = raw
+    try:
+        manifest = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise AKError(f"no pack.json for '{target[:40]}'",
+                      "a task gets one after `agentkit pack --task ID`; pass a path otherwise",
+                      "agentkit pack --task ID && agentkit pack audit ID", code="AK-TASK-UNKNOWN") from None
+    except (OSError, ValueError) as e:
+        raise AKError(f"cannot read pack.json: {raw[:60]}", str(e)[:200],
+                      "pass a pack.json written by `agentkit pack --manifest`", code="AK-USAGE") from None
+    report = audit(manifest)
+    out = Result({"audit": report, "text": render_audit(report, label)})
+    out.exit_code = 0 if report["ok"] else 1
+    return out
+
+
 def cmd_pack(ctx: Ctx, a) -> "Result":
     from .core import AKError, Result
     from .tasks import load as task_load, tpath
+
+    target = [str(x) for x in (getattr(a, "audit", None) or [])]
+    if target:
+        if target[0] != "audit":
+            raise AKError(f"unknown pack target '{target[0][:40]}'",
+                          "the only positional form is `pack audit TASK-ID|pack.json`",
+                          "agentkit pack --goal 'fix add()' --path calc.py", code="AK-USAGE")
+        rest = [x for x in target[1:] if x.strip()]
+        if len(rest) != 1:
+            raise AKError("pack audit needs exactly one target",
+                          "pass a task id or a pack.json path",
+                          "agentkit pack audit t1a2b3c", code="AK-USAGE")
+        return _audit_result(ctx, rest[0])
 
     if getattr(a, "goal", None) is not None and (getattr(a, "task", None) or getattr(a, "query", None)):
         raise AKError("pack needs one source",

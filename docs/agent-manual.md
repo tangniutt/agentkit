@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1634 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4962 tokens).
+JSON form: `agentkit manual` (overview, ~1634 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4959 tokens).
 
 ## Quick start (supervisor)
 
@@ -1322,7 +1322,7 @@ gated slices; retry 2x
 
 ### `agentkit pack`
 
-task context | code evidence | direct session
+task context | code evidence | direct session | audit
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -1337,11 +1337,12 @@ task context | code evidence | direct session
 | `--out` | str |  | write the evidence pack (or a direct session's text) here |
 | `--raw` | bool |  | the uncondensed 0.2.9 assembly instead |
 | `--manifest` | bool |  | print the pack.json manifest |
+| `audit` | str |  | zero or more; `audit TASK-ID\|pack.json`: one-screen verdict; exits 1 if a must item was dropped |
 
-- **Output `data`:** `task,enabled,tokens,goal,brief,resume? | direct,goal,text,tokens,estimate,explore | manifest`
+- **Output `data`:** `task,enabled,tokens,goal,brief,resume? | direct,goal,text,tokens,estimate,explore | manifest | audit,text`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id), `AK-USAGE` (bad command line arguments)
 - **Side effects:** ro, state
-- **Example:** `agentkit pack --goal 'fix add()' --path calc.py`
+- **Example:** `agentkit pack audit t1a2b3c`
 
 ### `agentkit script list`
 

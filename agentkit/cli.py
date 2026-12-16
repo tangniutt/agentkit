@@ -495,6 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--out", help="write the evidence pack (or a direct session's text) here")
     pk.add_argument("--raw", action="store_true", help="the uncondensed 0.2.9 assembly instead")
     pk.add_argument("--manifest", action="store_true", help="print the pack.json manifest")
+    pk.add_argument("audit", nargs="*", metavar="audit",
+                    help="`audit TASK-ID|pack.json`: one-screen verdict; exits 1 if a must item was dropped")
     sc = sub.add_parser("script", help="sedimented scripts: list|show|verify|store|edit|run|suspend|resume")
     ss = sc.add_subparsers(dest="script_cmd", parser_class=_Parser)
     sl = ss.add_parser("list", help="stored scripts + status")
@@ -892,7 +894,7 @@ def run_cli(argv: list, cwd=None, on_run_start=None) -> tuple[dict, int, bool]:
                 from .lifecycle import prune_logs
 
                 prune_logs(ctx.root, ctx.config)  # C-03 / baseline 5.3: logs kept [logs] retain_days (7)
-        return finalize(ctx, env, res.budget_chars), 0, human
+        return finalize(ctx, env, res.budget_chars), int(getattr(res, "exit_code", 0) or 0), human
     except AKError as e:
         code = e.code or classify(e.what, cmd)
         err = {"what": e.what, "why": e.why, "next": e.next, "code": code, "run": run_id}
