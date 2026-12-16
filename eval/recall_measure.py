@@ -37,6 +37,8 @@ from agentkit import memory, pack
 from agentkit.core import Ctx
 
 LIMIT = 5
+# Below this many verified tasks a helped signal is reported but never read as a ranking verdict.
+SMALL_N = 10
 
 LIMITS = [
     "No relevance labels exist for the corpus briefs: a hit below is 'the lexical fusion "
@@ -93,6 +95,68 @@ def _overlap(a: list, b: list, k: int = LIMIT) -> float:
     return float(len(set(a[:k]) & set(b[:k])))
 
 
+def helped_counts(root) -> dict:
+    """Roll up ``helped_candidates`` over the task store: how many verified tasks each entry helped.
+
+    The signal is written by ``tasks.record_helped_candidates`` (done + verified acceptance). A
+    store with no such record reports zeros; nothing is invented from the corpus. Counting is per
+    TASK, not per occurrence, so one task lists an entry at most once.
+    """
+    root = Path(root)
+    counts: dict = {}
+    tasks_with = 0
+    tasks = 0
+    base = root / ".agentkit" / "tasks"
+    for td in sorted(base.iterdir()) if base.is_dir() else []:
+        p = td / "task.json"
+        if not p.is_file():
+            continue
+        tasks += 1
+        try:
+            t = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        rows = t.get("helped_candidates")
+        if not isinstance(rows, list):
+            continue
+        tasks_with += 1
+        seen = set()
+        for row in rows:
+            mid = str((row or {}).get("id") or "") if isinstance(row, dict) else str(row or "")
+            if mid and mid not in seen:
+                seen.add(mid)
+                counts[mid] = counts.get(mid, 0) + 1
+    return {"tasks": tasks, "tasks_with_candidates": tasks_with,
+            "counts": {mid: counts[mid] for mid in sorted(counts)}}
+
+
+def helped_cross_tab(root, store_ids: list, never_recalled: list) -> dict:
+    """Dead-weight vs helped: entries a brief never recalled, split by whether a task kept one.
+
+    A "helped" entry is one any verified task's pack carried; "never_helped" is store entries no
+    pack carried. ``small_n`` states the obvious when the sample is tiny, so a reader does not
+    read a verdict into a handful of tasks.
+    """
+    counts = helped_counts(root)["counts"]
+    store_ids = list(store_ids)
+    helped = [mid for mid in store_ids if counts.get(mid)]
+    never_helped = [mid for mid in store_ids if not counts.get(mid)]
+    dead = [mid for mid in never_recalled if mid in set(store_ids)]
+    dead_helped = [mid for mid in dead if counts.get(mid)]
+    n_tasks = helped_counts(root)["tasks_with_candidates"]
+    return {
+        "helped": helped,
+        "never_helped": never_helped,
+        "dead_weight": dead,
+        "dead_weight_helped": dead_helped,
+        "counts": counts,
+        "tasks_with_candidates": n_tasks,
+        "small_n": n_tasks < SMALL_N,
+        "note": f"{n_tasks} verified task(s) recorded a helped signal"
+                + (" -- too few to rank or demote an entry" if n_tasks < SMALL_N else ""),
+    }
+
+
 def measure(root, corpus_path, *, limit: int = LIMIT) -> dict:
     """Run the three-arm recall over every corpus brief and roll the behaviour up."""
     root = Path(root).resolve()
@@ -147,6 +211,7 @@ def measure(root, corpus_path, *, limit: int = LIMIT) -> dict:
     counts = {mid: recalled.get(mid, 0) for mid in store_ids}
     never = [mid for mid in store_ids if counts[mid] == 0]
     over_half = [mid for mid in store_ids if briefs and counts[mid] > briefs / 2]
+    helped = helped_cross_tab(root, store_ids, never)
 
     dist = {"count": len(all_scores), "min": 0.0, "median": 0.0, "max": 0.0, "mean": 0.0,
             "below_floor": 0}
@@ -178,6 +243,7 @@ def measure(root, corpus_path, *, limit: int = LIMIT) -> dict:
         "recall_counts": {mid: counts[mid] for mid in store_ids},
         "never_recalled": never,
         "over_half": over_half,
+        "helped": helped,
         "per_brief": per_brief,
         "limits": limits,
     }
@@ -212,6 +278,11 @@ def summary_line(result: dict) -> str:
                             for pair in ("fts_anchor", "fts_recency", "anchor_recency")))
     rows.append("dead_weight\t" + (",".join(result["never_recalled"]) or "-"))
     rows.append("noise_candidates\t" + (",".join(result["over_half"]) or "-"))
+    helped = result.get("helped") or {}
+    rows.append("helped\t" + (",".join(helped.get("helped") or []) or "-")
+                + f"\ttasks={helped.get('tasks_with_candidates', 0)}"
+                + ("\tsmall_n" if helped.get("small_n") else ""))
+    rows.append("never_helped\t" + (",".join(helped.get("never_helped") or []) or "-"))
     rows.append("store\t" + f"{result['store_state']}\tentries={result['store_entries']}")
     for lim in result.get("limits") or []:
         rows.append("# " + lim)

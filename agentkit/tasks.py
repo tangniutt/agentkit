@@ -2028,12 +2028,87 @@ def run_task(root: Path, tid: str) -> None:
     _set_sandbox_state(root, tid, sandbox_state)
     if guard is not None:
         return  # the task is queued again; nothing else at this boundary
+    # Helped-recall signal: a done task whose acceptance verified keeps the memory ids its pack
+    # actually carried. Recording only -- the recall ranking is unchanged.
+    if final == "done":
+        try:
+            record_helped_candidates(root, tid)
+        except Exception:  # noqa: BLE001 -- bookkeeping must never break the run boundary
+            pass
     # S5: no learning at finish. Auto memory (outcome, model stats, usage attribution) waits for
     # ``decide(accept=True)``; until then the task's work is unaccepted and must not shape prompts.
     try:
         schedule(root)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- helped-recall signal
+
+
+def report_checks_all_passed(rep: dict) -> bool:
+    """True when a report records at least one check and every one of them passed.
+
+    Mirrors ``eval.agate._checks_passed``: the corpus backfill gate admits a ``needs_review``
+    record only when its own report shows every check passing, and the helped signal has to use
+    the same rule or the two labels disagree about which tasks "worked".
+    """
+    checks = (rep or {}).get("checks")
+    return bool(checks) and all(isinstance(c, dict) and c.get("result") == "pass"
+                                and c.get("exit", 0) == 0 for c in checks)
+
+
+def helped_candidates(root: Path, tid: str) -> Optional[dict]:
+    """The pack's kept memory ids as ``helped_candidates``, or None when this task earned none.
+
+    A candidate is a memory entry that was actually in the prompt: a ``kept`` manifest row in a
+    memory zone. The one-line index pointers (``mem`` -> ``index:mem``) are not entries, so they
+    are excluded exactly as ``_attribute_memory`` excludes them. Recording only; ranking is
+    unchanged -- the "helped" recall arm stays behind the eval gate until this signal has data.
+    """
+    t = load(root, tid)
+    status = t.get("status")
+    rep = _task_report(root, t)
+    verdict = t.get("verdict") or rep.get("verdict")
+    ok = status == "done" and (verdict == "pass"
+                               or (verdict == "needs_review" and report_checks_all_passed(rep)))
+    if not ok:
+        return None
+    mp = tpath(root, tid) / "pack.json"
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else None
+    except (OSError, ValueError):
+        man = None
+    kept = (man or {}).get("kept") or []
+    ids: list = []
+    for row in kept:
+        mid = str(row.get("id") or "")
+        if not mid or row.get("zone") != "memory":
+            continue
+        if mid == "index" or mid.startswith("index:") or mid.endswith("!index") or ":" in mid:
+            continue
+        if mid not in ids:
+            ids.append(mid)
+    return {"ids": ids, "verdict": verdict}
+
+
+def record_helped_candidates(root: Path, tid: str) -> Optional[dict]:
+    """Persist ``helped_candidates`` on a done+verified task record (no ranking change).
+
+    ``verdict`` is the task's own recorded verdict; a ``needs_review`` run is recorded with that
+    verdict (never upgraded to ``pass``), and only when every check passed -- the same gate the
+    corpus backfill uses. A task whose acceptance did not verify records nothing at all, so its
+    record stays indistinguishable from a pre-0.3.25 one.
+    """
+    got = helped_candidates(root, tid)
+    if got is None:
+        return None
+    rows = [{"id": mid, "verdict": got["verdict"]} for mid in got["ids"]]
+    with locked(root):
+        t = load(root, tid)
+        t["helped_candidates"] = rows
+        save(root, t)
+    return {"id": tid, "helped_candidates": rows}
 
 
 # ---------------------------------------------------------------- verification (M-15)
