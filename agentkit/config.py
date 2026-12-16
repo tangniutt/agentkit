@@ -43,6 +43,8 @@ core_edit_stop = 25      # rounds without a core edit before a hard stop, error 
 test_edit_grace = 5      # a test-file write buys this many extra rounds once, never a permanent exemption (0 = off)
 readonly_steer = 8       # consecutive read-only tool calls (Read/Grep/read-only Bash) before one steer (0 = off)
 bash_same_file_limit = 3 # Bash reads of one file before the call is blocked and steered to `read` (0 = off)
+fold_after = 30          # builtin worker: tool calls before old tool results become one-line stubs (0 = off)
+fold_keep_recent = 10    # builtin worker: rounds whose tool results always stay verbatim
 
 [worktree]
 link = []              # repo-relative dependency dirs that live only in the main checkout (e.g. ["node_modules"]);
@@ -297,7 +299,10 @@ _RULES = {
                "core_edit_stop": ("nonnegative_int", "an integer >= 0"),
                "test_edit_grace": ("nonnegative_int", "an integer >= 0"),
                "readonly_steer": ("nonnegative_int", "an integer >= 0"),
-               "bash_same_file_limit": ("nonnegative_int", "an integer >= 0")},
+               "bash_same_file_limit": ("nonnegative_int", "an integer >= 0"),
+               # History folding for long builtin worker runs: 0 disables it.
+               "fold_after": ("nonnegative_int", "an integer >= 0"),
+               "fold_keep_recent": ("nonnegative_int", "an integer >= 0")},
     "worktree": {"link": ("regex_list", "a list of strings")},
     "sandbox": {"mode": ("sandbox_mode", "one of auto|required|policy|off"),
                 "network": ("network", 'a boolean, "true"/"false", or a list of strings')},

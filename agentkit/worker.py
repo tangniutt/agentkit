@@ -114,6 +114,14 @@ CORE_EDIT_STOP = 25        # rounds without a core edit before a hard stop (bloc
 TEST_EDIT_GRACE = 5        # a test write buys this many extra rounds, once, never a permanent exemption
 READONLY_STEER = 8         # consecutive read-only tool calls (Read/Grep/read-only Bash) before one steer
 BASH_SAME_FILE_LIMIT = 3   # Bash reads of one file before the call is blocked and steered to `read`
+# History folding (t719dfb): a long run's early tool results would otherwise stay verbatim forever and
+# crowd the brief out of context. Once a segment's tool calls exceed FOLD_AFTER (0 = off), results
+# older than the last FOLD_KEEP_RECENT rounds become one-line stubs. Errors are never folded and the
+# current round's result is never folded, so the model always sees what it just ran.
+FOLD_AFTER = 30            # tool calls in the history before old results are folded
+FOLD_KEEP_RECENT = 10      # rounds (assistant tool-call turns) whose results stay verbatim
+FOLDED = "[folded]"
+FOLD_HEAD_CHARS = 120
 CORE_EDIT_BRAKE_TEXT = ("No core edit: {n} rounds without a change to the non-test source this task is about. "
                         "Stop polishing tests or surveying: edit core source now or report the blocker (ask).")
 READONLY_STEER_TEXT = ("Read-only loop: {n} consecutive read-only calls. You are looping on reading. Stop: apply "
@@ -391,6 +399,79 @@ def _text_tool_call(content: str):
 # ---------------------------------------------------------------- worker
 
 
+def _fold_target(name: str, args: dict) -> str:
+    """Tool target for a folding stub (kept short: it shares one line with size and head)."""
+    if name == "read":
+        return str(args.get("spec") or args.get("path") or "")
+    if name == "run":
+        return "`" + str(args.get("command") or "")[:80] + "`"
+    if name == "search":
+        return repr(str(args.get("pattern") or ""))[:60]
+    for key in ("path", "url", "server", "name", "spec"):
+        if args.get(key):
+            return str(args[key])[:80]
+    return ""
+
+
+def fold_stub(name: str, args: dict, content: str) -> str:
+    """One-line stand-in for an old successful tool result: name + target + size + head."""
+    head = str(content or "").split("\n", 1)[0].replace(FOLDED, "")[:FOLD_HEAD_CHARS]
+    return f"{FOLDED} {name} {_fold_target(name, args)} -> {len(content or '')} chars; head: {head}"
+
+
+def _foldable_result(content: str) -> bool:
+    """A result is folded only when it is a successful, non-stub result."""
+    if not content or content.startswith(FOLDED):
+        return False
+    try:
+        env = json.loads(content)
+    except ValueError:
+        return False
+    if not isinstance(env, dict):
+        return False
+    return bool(env.get("ok")) and not env.get("error")
+
+
+def fold_tool_history(messages: list, fold_after: int = FOLD_AFTER, keep_recent: int = FOLD_KEEP_RECENT) -> int:
+    """Replace old successful tool results by one-line stubs. Returns how many were folded.
+
+    fold_after = 0 disables folding. Only results from rounds older than the last keep_recent
+    tool-call rounds are candidates; errors, failures and existing stubs are never touched, so
+    a second call on the same history folds nothing (idempotent). Never rewrites the prefix."""
+    if fold_after <= 0:
+        return 0
+    calls = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+    if sum(1 for m in messages if m.get("role") == "tool") <= fold_after:
+        return 0
+    keep_recent = max(0, int(keep_recent))
+    boundary = calls[-keep_recent] if keep_recent and len(calls) >= keep_recent else len(messages)
+    if not keep_recent and calls:
+        boundary = calls[-1]  # never fold the result the worker saw in the round it is in now
+    names: dict = {}
+    for m in messages[:boundary]:
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            names[tc.get("id")] = (str(fn.get("name") or "tool"), args if isinstance(args, dict) else {})
+    folded = 0
+    for m in messages[:boundary]:
+        if m.get("role") != "tool":
+            continue
+        content = str(m.get("content") or "")
+        if not _foldable_result(content):
+            continue
+        name, args = names.get(m.get("tool_call_id"), ("tool", {}))
+        stub = fold_stub(name, args, content)
+        if len(stub) >= len(content):
+            continue
+        m["content"] = stub
+        folded += 1
+    return folded
+
+
 class Worker:
     def __init__(self, spec: ModelSpec, worktree: Path, main_root: Path, task: dict, *,
                  on_progress: Callable[[dict], None] = lambda d: None,
@@ -432,6 +513,10 @@ class Worker:
         self.test_edit_grace = int(cfg.get("test_edit_grace", TEST_EDIT_GRACE) or 0)
         self.readonly_steer = int(cfg.get("readonly_steer", READONLY_STEER) or 0)
         self.bash_same_file_limit = int(cfg.get("bash_same_file_limit", BASH_SAME_FILE_LIMIT) or 0)
+        # History folding: 0 disables; a fold too small to matter is skipped by fold_tool_history.
+        self.fold_after = int(cfg.get("fold_after", FOLD_AFTER) or 0)
+        self.fold_keep_recent = int(cfg.get("fold_keep_recent", FOLD_KEEP_RECENT) or 0)
+        self.folded_results = 0
         self.rounds_no_core = 0     # rounds since the last edit to non-test source
         self.core_edits = 0         # non-test edits this segment (recorded; not a permanent exemption)
         self._grace_used = False    # a test write buys TEST_EDIT_GRACE rounds exactly once
@@ -831,6 +916,14 @@ class Worker:
             return True
         return False
 
+    def _fold_history(self) -> None:
+        """Fold old tool results (see fold_tool_history); record the count once per fold batch."""
+        n = fold_tool_history(self.messages, self.fold_after, self.fold_keep_recent)
+        if n:
+            self.folded_results += n
+            self._ev("history_fold", "worker", folded=n, total=self.folded_results,
+                     fold_after=self.fold_after, keep_recent=self.fold_keep_recent)
+
     def _maybe_late_style(self):
         """Append the style note once (append-only: messages[0..1] and earlier turns stay byte-identical)."""
         if self.style != "auto" or self.style_at or len(self.messages) < 3:
@@ -941,6 +1034,7 @@ class Worker:
                 if explore_rounds >= self.explore_limit and not nudged:
                     self._add({"role": "user", "content": f"You have explored for {explore_rounds} rounds without making any edit. Write your changes now or call finish."})
                     nudged = True
+            self._fold_history()  # old tool results -> one-line stubs (idempotent; errors never folded)
             self.cc.age(self.messages)  # C-08 progressive aging (batched; never touches the prefix)
             self._maybe_late_style()
             self.maybe_compact()
