@@ -83,6 +83,10 @@ SPEC: dict = {
                       "ex": "agentkit memory forget run-tests"},
     "memory brief": {"do": "AGENTS.md + pinned, ≤500 tok",
                      "out": "agents_md,core,index,total", "err": [], "fx": ["ro"], "ex": "agentkit memory brief"},
+    "memory export": {"do": "memory snapshot JSON out",
+                      "out": "path,entries,version", "err": [], "fx": ["state"], "ex": "agentkit memory export snap.json"},
+    "memory import": {"do": "memory snapshot in (idempotent)",
+                      "out": "path,imported,skipped", "err": [], "fx": ["state"], "ex": "agentkit memory import snap.json"},
     "memory curate": {"do": "propose memory+skill edits",
                       "out": "proposal,actions,by_op",
                       "err": ["AK-MEMORY", "AK-USAGE"],
@@ -267,29 +271,29 @@ SPEC: dict = {
 
 QUICK_START = [
     "agentkit doctor; agentkit memory brief; agentkit repo_map",
-    "agentkit model add NAME --base-url URL --model ID --key-env VAR",
+    "agentkit model add NAME --base-url URL --model ID",
     "agentkit task create 'GOAL' --check 'pytest -q' --budget-tokens N",
     "agentkit task wait ID --timeout 600",
-    "pass -> merge; needs_review -> diff; fail -> checks/logs",
-    "paused -> resume; done -> clean; group: group create|wait",
+    "pass->merge; needs_review->diff; fail->logs",
+    "paused->resume; done->clean",
 ]
 
 MODES = {
-    "direct": "you read/edit/run; your tokens. Small edits, hard reasoning, failing workers.",
-    "delegate": "task create: a cheap worker spends its tokens; you pay ~200-600 (worker 42k-70k).",
-    "hybrid": "hard part direct, rest delegated; trust the verifier, not claims.",
-    "group": "group create: parallel subtasks; dependents wait for ACCEPTED parents.",
+    "direct": "you read/edit/run; your tokens.",
+    "delegate": "task create: cheap worker spends tokens; you pay ~200-600.",
+    "hybrid": "hard part direct, rest delegated.",
+    "group": "group create: parallel subtasks.",
 }
 
 SAFETY = [
-    "keys: store the env var NAME only (--key-env); values redacted, never printed",
-    "feedback only drafts (posted:false); ask first; no secrets or private code",
+    "keys: env var NAME only; values never printed",
+    "feedback drafts (posted:false); ask first",
     "uninstall is dry-run unless --yes; never touches source or history",
-    "workers cannot commit/push; you merge agentkit/<id>; run/verify refuse push, sudo",
-    "scripts: --script grant; ungranted/unverified/edited refused; checkpointed",
+    "workers cannot commit/push; you merge",
+    "scripts: --script grant; unverified refused",
     "money: --budget-tokens/usd/minutes; usd needs --price-in/out",
-    "language: chat follows the user; records English; --goal-summary-en adds one",
-    "decision: off; advisory; free tier: public data only",
+    "language: chat=user; records English",
+    "decision: off; advisory",
 ]
 
 RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", "AK-TASK-NOGIT", "AK-VERIFY-NOCHECK",
@@ -299,7 +303,7 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
 COMPRESSION = ("C-08: run/check output filtered (data.filtered); error/fail/assert lines kept; "
                "raw: logs RUN --raw; repeats -> same_as_turn.")
 
-NOTATION = "err: codes minus AK-; args: name[:type] (str if none), [--x] flag, ? optional, * zero+, + one+, =default, ! required, [r] repeat; long rows: agentkit manual <cmd>"
+NOTATION = "err: minus AK-; args name[:type], [--x] flag, ? opt, * zero+, + one+, =default, ! req, [r] repeat"
 COMMON_ERR = ["AK-USAGE", "AK-CONFIG", "AK-INTERNAL"]
 
 
@@ -482,8 +486,7 @@ def short(text: str, n: int = 64) -> str:
 def overview(tree: Optional[dict] = None) -> dict:
     tree = tree or walk()
     return {
-        "about": "AgentKit: token-frugal coding tools + an optional cheap worker whose claims are "
-                 "verified; each command prints one JSON line {ok,data,error,truncated,next}.",
+        "about": "AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,data,error,truncated,next}.",
         "globals": "--budget N (default 2000), --human, --root DIR",
         "quick_start": QUICK_START,
         "modes": MODES,
@@ -492,7 +495,7 @@ def overview(tree: Optional[dict] = None) -> dict:
         "compression": COMPRESSION,
         "fx_legend": FX,
         "commands": {k: f"{short(purpose(k, v[1]), 32)} [{','.join(fx_of(k))}]" for k, v in tree.items()},
-        "more": "detail: agentkit manual <command>; all: --all; docs: docs/agent-manual.md",
+        "more": "agentkit manual <cmd>; --all",
     }
 
 

@@ -125,10 +125,14 @@ def settings(cfg: dict) -> dict:
     keep = raw.get("tools_native_keep")
     must_tokens = raw.get("must_tokens")
     floor = raw.get("memory_floor")
+    snapshot = raw.get("memory_snapshot")
     return {"enabled": enabled is not False, "budget": budget,
             # te44129: relevance floor for the memory zone (see MEMORY_FLOOR for the scale).
             "memory_floor": (float(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool)
                              and floor >= 0 else MEMORY_FLOOR),
+            # Pack portability: a host with no local store reads its entries from this JSON file
+            # (``agentkit memory export`` on the manager, ``memory import`` on the worker).
+            "memory_snapshot": snapshot.strip() if isinstance(snapshot, str) else "",
             # C-26 WP4: the explicit slot the contract predicted. It is not a cap (must items are
             # never refused); it reserves room inside the zone budget so filler cannot take the
             # share binding items are expected to need, and it is recorded in the manifest so a
@@ -442,19 +446,20 @@ def goal_meta(t: dict) -> dict:
 # ---------------------------------------------------------------- memory relevance (te44129)
 
 
-def _memory_relevance(ctx, mems: list, goal: str, touched) -> dict:
+def _memory_relevance(ctx, mems: list, goal: str, touched, index: bool = True) -> dict:
     """{memory id: RRF score} against this task's goal, on the recall's own scale.
 
     Mirrors :func:`agentkit.memory.select_for_task` score-for-score -- the same three arms, the
     same fusion constants read from ``memory.RRF_K`` / ``memory.RRF_WEIGHTS`` (never copied), so
     an eval-gated reweighting flows through without a pack change. The caller only reads the
     score; the recall arm itself is not touched here. Any failure returns ``{}``: the floor is
-    then not applied, exactly the pre-0.3.15 admission.
-    """
+    then not applied, exactly the pre-0.3.15 admission. ``index=False`` (snapshot entries, whose
+    markdown files are not on this host) scores with the grep arm only, so no FTS index is
+    written into a store this host does not have."""
     from . import memory
 
     by_id = {m["id"]: m for m in mems}
-    rows = memory._fts_search(ctx, mems, goal)
+    rows = memory._fts_search(ctx, mems, goal) if index else memory._grep_search(mems, goal)
     if rows is None:
         rows = memory._grep_search(mems, goal)
     fts = [mid for mid, _ in rows if mid in by_id]
@@ -1067,7 +1072,37 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
 
     # memory: decisions (anchor-forced), pinned, task pack, then an index of the rest
     # S5: auto entries learned from an unaccepted task are provisional and never reach a prompt.
-    mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m, ctx)]
+    #
+    # Pack portability: off-host (a box with no local store) the zone used to vanish silently --
+    # the same task packed ~535 tok of memory on the manager and nothing on the box. So the store
+    # state is read FIRST (before load_all, which would create the directory as a side effect),
+    # the manifest records ``memory_zone_status`` ok|absent|empty, and an absent/empty store
+    # leaves an explicit ``memory-store-absent`` notice instead of an omission. With
+    # ``[pack] memory_snapshot`` set, an absent store is filled from that JSON file instead
+    # (`agentkit memory export` on the manager, `agentkit memory import` on the worker).
+    store_state = memory.store_state(ctx)
+    snapshot_mems: list = []
+    if store_state != "ok" and st["memory_snapshot"]:
+        snapshot_mems = [m for m in memory.load_snapshot(st["memory_snapshot"]) if not m.get("superseded_by")]
+    if store_state == "ok":
+        mems = [m for m in memory.load_all(ctx) if not m.get("superseded_by") and memory.recallable(m, ctx)]
+        manifest["memory_zone_status"] = "ok"
+    elif snapshot_mems:
+        # Snapshot entries come from another host, so this host has no provenance record for
+        # them; the front-matter provisional mirror is the gate that still applies here.
+        mems = [m for m in snapshot_mems if memory.recallable(m)]
+        manifest["memory_zone_status"] = "ok"
+        manifest["memory_snapshot"] = st["memory_snapshot"]
+    else:
+        mems = []
+        manifest["memory_zone_status"] = store_state
+        detail = ("memory store is empty on this host" if store_state == "empty"
+                  else "no memory store on this host")
+        detail += ("; [pack] memory_snapshot is set but unreadable/empty" if st["memory_snapshot"]
+                   else "; set [pack] memory_snapshot (agentkit memory import) to seed this host")
+        manifest["dropped"].append({"zone": "memory", "id": "memory-store", "tokens": 0,
+                                    "reason": "memory-store-absent", "status": store_state,
+                                    "detail": detail[:160]})
     by_id = {m["id"]: m for m in mems}
     pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
     # te44129: a memory filler has to be relevant to THIS task, not merely budget-shaped. The
@@ -1078,7 +1113,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # (recall failed, or the entry was never ranked) nothing is refused.
     floor = st["memory_floor"]
     try:
-        rel = _memory_relevance(ctx, mems, goal, touched) if floor > 0 else {}
+        rel = _memory_relevance(ctx, mems, goal, touched, index=store_state == "ok") if floor > 0 and mems else {}
     except Exception:  # noqa: BLE001 -- a relevance read must never break context assembly
         rel = {}
     below_floor: list = []

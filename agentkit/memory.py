@@ -33,8 +33,22 @@ PROPOSE_THRESHOLD = 0.5
 _ID_RE = re.compile(r"[\w-]{1,80}\Z", re.UNICODE)
 
 
-def _dir(ctx: Ctx) -> Path:
-    return ctx.state("memory")
+def _dir(ctx: Ctx, create: bool = True) -> Path:
+    return ctx.state("memory") if create else ctx.state_path("memory", create=False)
+
+
+def store_state(ctx: Ctx) -> str:
+    """``ok`` (entries present), ``empty`` (dir but no entry) or ``absent`` (no store here).
+
+    Pack assembly needs this before it reads anything: :func:`load_all` would create the store
+    directory as a side effect, silently turning "this host has no memory" into "empty"."""
+    try:
+        d = ctx.state_path("memory", create=False)
+    except Exception:  # noqa: BLE001 -- a broken state path must read as "no store", not crash a pack
+        return "absent"
+    if not d.is_dir():
+        return "absent"
+    return "ok" if any(d.glob("*.md")) else "empty"
 
 
 def slugify(s: str) -> str:
@@ -64,10 +78,10 @@ def _parse(p: Path) -> dict:
     return meta
 
 
-def _memory_path(ctx: Ctx, mid: str) -> Path:
+def _memory_path(ctx: Ctx, mid: str, create: bool = True) -> Path:
     if not isinstance(mid, str) or not _ID_RE.fullmatch(mid) or mid in (".", ".."):
         raise AKError(f"invalid memory id '{str(mid)[:40]}'", "use letters, numbers, underscores or hyphens only", None, code="AK-MEMORY")
-    return _dir(ctx) / f"{mid}.md"
+    return _dir(ctx, create=create) / f"{mid}.md"
 
 
 def _write(ctx: Ctx, m: dict):
@@ -102,15 +116,87 @@ def _ensure_record(ctx: Ctx, m: dict) -> None:
 
 
 def load_all(ctx: Ctx) -> list:
-    return [_parse(p) for p in sorted(_dir(ctx).glob("*.md"))]
+    # read-only: opening a pack on a host with no store must not create one (see store_state)
+    d = _dir(ctx, create=False)
+    return [_parse(p) for p in sorted(d.glob("*.md"))] if d.is_dir() else []
+
+
+# ---------------------------------------------------------------- portable snapshot
+# Pack portability: a worker host with no local store must not silently lose the memory zone.
+# One JSON file carries entries between hosts; ``[pack] memory_snapshot`` reads it off-host.
+SNAPSHOT_VERSION = 1
+_SNAPSHOT_KEYS = ("id", "title", "category", "pinned", "related", "anchors", "source", "created", "updated",
+                  *V2_FIELDS)
+
+
+def _snapshot_entry(m: dict) -> dict:
+    out = {k: m[k] for k in _SNAPSHOT_KEYS if m.get(k) is not None}
+    # canonical: a stored body keeps one trailing newline from the file format, a snapshot does not
+    out["body"] = str(m.get("body") or "").rstrip()
+    return out
+
+
+def _same_entry(old: dict, new: dict) -> bool:
+    """Whether an on-disk entry already equals a snapshot entry (import must be a no-op then)."""
+    for k, v in _snapshot_entry(new).items():
+        have = str(old.get(k) or "").rstrip() if k == "body" else old.get(k)
+        if have != v:
+            return False
+    return True
+
+
+def export_snapshot(ctx: Ctx, path: str) -> dict:
+    """Write every entry to one JSON file (``{"version": 1, "entries": [...]}``); return the doc."""
+    entries = [_snapshot_entry(m) for m in sorted(load_all(ctx), key=lambda m: str(m.get("id", "")))]
+    doc = {"version": SNAPSHOT_VERSION, "entries": entries}
+    atomic_write(Path(path).expanduser(), json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
+    return doc
+
+
+def load_snapshot(path: str) -> list:
+    """Entries from a snapshot file, or ``[]`` when it is missing/unreadable/malformed."""
+    try:
+        doc = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = doc.get("entries") if isinstance(doc, dict) else doc
+    if not isinstance(entries, list):
+        return []
+    out = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        mid = e.get("id")
+        if not isinstance(mid, str) or not _ID_RE.fullmatch(mid) or not mid:
+            continue
+        out.append({**_snapshot_entry(e), "id": mid})
+    return sorted(out, key=lambda m: m["id"])
+
+
+def import_snapshot(ctx: Ctx, path: str) -> dict:
+    """Write snapshot entries into this host's store, keyed by entry id (idempotent).
+
+    A missing id is created, a changed entry is rewritten in place, an identical one is skipped;
+    importing the same file twice therefore leaves the store byte-identical after the first run."""
+    imported, skipped = [], 0
+    for m in load_snapshot(path):
+        existing = _memory_path(ctx, m["id"])
+        if existing.exists() and _same_entry(_parse(existing), m):
+            skipped += 1
+            continue
+        _write(ctx, m)
+        imported.append(m["id"])
+    return {"imported": imported, "skipped": skipped}
 
 
 PAGES = ("architecture", "constraints", "rejected", "verification")
 PAGE_TOKENS = 400
 
 
-def _pages_dir(ctx: Ctx) -> Path:
-    return _dir(ctx) / "pages"
+def _pages_dir(ctx: Ctx, create: bool = False) -> Path:
+    # create=False for reads: reading pages must not turn "this host has no memory store"
+    # into "empty", which is exactly what would hide a missing store from pack assembly.
+    return ctx.state("memory", "pages") if create else ctx.state_path("memory", "pages", create=False)
 
 
 def load_pages(ctx: Ctx) -> list:
@@ -124,7 +210,7 @@ def write_page(ctx: Ctx, pid: str, body: str, sources: list) -> dict:
     if pid not in PAGES:
         raise AKError(f"unknown page '{pid}'", f"pages are {', '.join(PAGES)}", None, code="AK-MEMORY")
     clean, _found = _mask(ctx, f"page:{pid}", body=body)
-    d = _pages_dir(ctx)
+    d = _pages_dir(ctx, create=True)
     d.mkdir(parents=True, exist_ok=True)
     meta = {"id": pid, "kind": "page", "sources": sources, "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
     text = "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in meta.items()) + "---\n" + \
@@ -165,7 +251,7 @@ def pack_text(ctx: Ctx, ids, budget_tokens: int = 2000) -> str:
 
 
 def get(ctx: Ctx, mid: str) -> dict:
-    p = _memory_path(ctx, mid)
+    p = _memory_path(ctx, mid, create=False)
     if not p.exists():
         raise AKError(f"no memory '{mid}'", "id not found", ctx.next_cmd("memory", "list"))
     return _parse(p)
@@ -539,6 +625,8 @@ def _fts_search(ctx: Ctx, mems: list, query: str) -> Optional[list]:
         words = [w for w in re.findall(r"\w+", query, flags=re.UNICODE) if w]
         if not words:
             return []
+        if not _dir(ctx, create=False).is_dir():
+            return None  # no store here: grep fallback, never create the index (or the directory)
         db = sqlite3.connect(str(_dir(ctx) / "index.sqlite"))
         try:
             db.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
@@ -778,6 +866,12 @@ def cmd_memory(ctx: Ctx, a) -> Result:
         return Result(sk, tr, ctx.with_args({"--offset": a.offset + len(taken)}) if tr else None)
     if sub == "brief":
         return brief(ctx)
+    if sub == "export":
+        # Pack portability: one JSON file of entries, so a worker host can be seeded.
+        doc = export_snapshot(ctx, a.path)
+        return Result({"path": a.path, "entries": len(doc["entries"]), "version": doc["version"]})
+    if sub == "import":
+        return Result({"path": a.path, **import_snapshot(ctx, a.path)})
     if sub == "curate":
         from . import curator
 

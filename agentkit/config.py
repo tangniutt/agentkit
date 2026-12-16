@@ -344,7 +344,10 @@ _RULES = {
              # C-26 WP4: room held for must-inject content inside the decisions zone budget.
              "must_tokens": ("nonnegative_int", "an integer >= 0"),
              # te44129: memory-zone relevance floor on the recall RRF score scale; 0 disables it.
-             "memory_floor": ("nonnegative_number", "a number >= 0")},
+             "memory_floor": ("nonnegative_number", "a number >= 0"),
+             # Pack portability: a JSON snapshot (`agentkit memory export`) an off-host pack reads
+             # its memory entries from when the local store is absent or empty.
+             "memory_snapshot": ("string", "a string (path to a memory snapshot JSON file)")},
     "compress": {"enabled": ("bool", "a boolean"),
                  "run_filters": ("bool", "a boolean"),
                  "dedup": ("bool", "a boolean"),
