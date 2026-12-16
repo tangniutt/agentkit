@@ -71,15 +71,13 @@ def _arms(ctx: Ctx, query: str) -> dict:
     by_id = {m["id"]: m for m in mems}
     fts = [mid for mid, _ in rows if mid in by_id]
     paths = set(memory._QPATH.findall(str(query or "")))
+    words = {w.lower() for w in memory._WORD.findall(str(query or ""))}
+    unique = memory._unique_stems(mems)
 
     def hits(m):
-        n = 0
-        for a in memory._anchor_set(m.get("anchors")):
-            for p in paths:
-                if a == p or a.startswith(p.rstrip("/") + "/") or p.startswith(a.rstrip("/") + "/") \
-                        or a.endswith("/" + p) or p.endswith("/" + a):
-                    n += 1
-        return n
+        # the real matcher, not a path-only copy: a pathless brief naming a distinctive
+        # file stem must count exactly as it does in ``memory.select_for_task``
+        return memory.anchor_hits(m.get("anchors"), paths, words, unique)
 
     anchored = sorted([m["id"] for m in mems if hits(m)], key=lambda i: -hits(by_id[i]))
     cands = list(dict.fromkeys(fts + anchored))
