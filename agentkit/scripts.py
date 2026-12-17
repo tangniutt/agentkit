@@ -13,6 +13,9 @@ the repo: they go through normal review and signed commits):
     script.py    the operation; run as ``python script.py '<json input>'``
     meta.json    name, purpose, inputs, outputs, status, verification evidence, source tasks,
                  run history (successes AND failures)
+    (the hash a script is verified against is NOT meta.json: it lives in
+    .agentkit/state/provenance.json as the script's ``verified_sha``, outside the
+    worker-writable script dir -- see _trusted_sha/_trusted_put)
     fixtures/    ``*.json`` files: {"name","input","expect","check","kind"} one per case
 
 The check is a tiny declarative matcher so that a fixture cannot smuggle executable
@@ -33,6 +36,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from .core import AKError, Result, atomic_write, dumps, file_lock
 
@@ -59,6 +63,30 @@ def script_dir(root, name: str) -> Path:
 
 def _meta_path(root, name: str) -> Path:
     return script_dir(root, name) / "meta.json"
+
+
+def _provenance_sha(root, name: str) -> Optional[str]:
+    """The verified hash stored outside the script dir (provenance record), or None."""
+    from . import provenance
+
+    rec = provenance.get(root, "script", name)
+    if not isinstance(rec, dict):
+        return None
+    sha = rec.get("verified_sha")
+    return str(sha) if sha else None
+
+
+def _trusted_sha(root, name: str) -> Optional[str]:
+    """The hash a stored script is verified against; None when no trusted source records one."""
+    return _provenance_sha(root, name)
+
+
+def _trusted_put(root, name: str, sha: str) -> None:
+    """Record ``sha`` as the trusted verified hash for a script (outside the script dir)."""
+    from . import provenance
+
+    provenance.record(root, "script", name, origin_actor="system", extra={"verified_sha": sha})
+    provenance.set_extra(root, "script", name, {"verified_sha": sha})
 
 
 def check_name(name: str) -> str:
@@ -320,10 +348,13 @@ def _show(ctx, a) -> Result:
     name = check_name(a.name)
     meta = read_meta(ctx.root, name)
     out = {k: meta.get(k) for k in ("name", "purpose", "inputs", "outputs", "status", "verified_at",
-                                    "verified_sha", "source_tasks", "runs", "failures", "suspended_reason") if meta.get(k) is not None}
+                                    "source_tasks", "runs", "failures", "suspended_reason") if meta.get(k) is not None}
+    trusted = _trusted_sha(ctx.root, name)
+    if trusted:
+        out["verified_sha"] = trusted
     out["code_sha"] = _sha((script_dir(ctx.root, name) / "script.py").read_text(encoding="utf-8")) \
         if (script_dir(ctx.root, name) / "script.py").exists() else None
-    out["stale"] = out["code_sha"] != meta.get("verified_sha")
+    out["stale"] = out["code_sha"] != trusted
     out["fixtures"] = len(meta.get("fixtures") or [])
     out["path"] = ctx.rel(script_dir(ctx.root, name) / "script.py")
     return Result(out)
@@ -362,11 +393,13 @@ def _verify(ctx, a) -> Result:
     report = verify_script(script, fixtures, work)
     if meta is not None and report["ok"]:
         # Re-verification of the stored source (e.g. after `edit`): passing fixtures restore service.
-        meta.update({"status": "verified", "verified_at": _now(), "verified_sha": _sha(script),
+        sha = _sha(script)
+        meta.update({"status": "verified", "verified_at": _now(), "verified_sha": sha,
                      "suspended_reason": None,
                      "fixtures": [{"name": f["name"], "kind": f.get("kind", "success"),
                                    "edge": bool(f.get("edge"))} for f in fixtures]})
         write_meta(ctx.root, name, meta)
+        _trusted_put(ctx.root, name, sha)
         report["stored"] = True
     return Result(report)
 
@@ -437,7 +470,8 @@ def _store(ctx, a) -> Result:
         keep = {"name": name, "purpose": meta["purpose"], "status": "unverified", "stored": False,
                 "verification": {"fixtures": report["fixtures"], "problems": report["problems"]}}
         return Result(keep, True, "agentkit script verify " + name)
-    meta.update({"status": "verified", "verified_at": _now(), "verified_sha": _sha(script),
+    sha = _sha(script)
+    meta.update({"status": "verified", "verified_at": _now(), "verified_sha": sha,
                  "fixtures": [{"name": f["name"], "kind": f.get("kind", "success"), "edge": bool(f.get("edge"))} for f in fixtures]})
     with _lock(ctx.root):
         sd = script_dir(ctx.root, name)
@@ -448,6 +482,7 @@ def _store(ctx, a) -> Result:
                 meta[k] = old.get(k, meta[k])
         _write_script(ctx.root, name, script, meta, fixtures)
         _record_origin(ctx, meta)              # step 3: born provisional when a source task wrote it
+        _trusted_put(ctx.root, name, sha)      # hash source outside the script dir
     return Result({"name": name, "status": "verified", "stored": True, "verified_at": meta["verified_at"],
                    "fixtures": len(fixtures), "path": ctx.rel(sd / "script.py"),
                    "next": f"agentkit script run {name} --input '{{}}'"}, )
@@ -470,6 +505,7 @@ def _edit(ctx, a) -> Result:
                  "edited_at": _now()})
     atomic_write(sd / "script.py", script.encode("utf-8"))
     write_meta(ctx.root, name, meta)
+    _trusted_put(ctx.root, name, "")           # void the trusted hash too: an edit invalidates it
     return Result({"name": name, "status": "unverified", "edited": True,
                    "next": f"agentkit script verify {name} --file {a.file} then re-store"},
                   True, f"agentkit script verify {name} --file {a.file}")
@@ -487,7 +523,19 @@ def _check_serviceable(root, name: str, meta: dict, source: Path) -> str:
         raise AKError(f"script {name} is suspended: {meta.get('suspended_reason') or 'failed in production'}",
                       "a failed script is not silently retried; review it and re-verify before further use",
                       f"agentkit script verify {name}", code="AK-SCRIPT-SUSPENDED")
-    if meta.get("status") != "verified" or meta.get("verified_sha") != current:
+    if meta.get("status") != "verified":
+        meta["status"] = "unverified"
+        write_meta(root, name, meta)
+        raise AKError(f"script {name} changed since verification",
+                      "any edit invalidates verification; run the fixtures again before use",
+                      f"agentkit script verify {name}", code="AK-SCRIPT-UNVERIFIED")
+    trusted = _trusted_sha(root, name)
+    if trusted is None:
+        raise AKError(f"script {name} has no trusted verification hash",
+                      "the verified hash must live outside the worker-writable script directory; "
+                      "re-verify the script to record one",
+                      f"agentkit script verify {name}", code="AK-SCRIPT-UNTRUSTED")
+    if trusted != current:
         meta["status"] = "unverified"
         write_meta(root, name, meta)
         raise AKError(f"script {name} changed since verification",
@@ -577,9 +625,11 @@ def _resume(ctx, a) -> Result:
     if not report["ok"]:
         raise AKError(f"script {name} still fails its fixtures", "fix the script, then verify again",
                       f"agentkit script verify {name}", code="AK-SCRIPT-UNVERIFIED")
-    meta.update({"status": "verified", "verified_at": _now(), "verified_sha": _sha(script), "suspended_reason": None})
+    sha = _sha(script)
+    meta.update({"status": "verified", "verified_at": _now(), "verified_sha": sha, "suspended_reason": None})
     with _lock(ctx.root):
         write_meta(ctx.root, name, meta)
+        _trusted_put(ctx.root, name, sha)
     return Result({"name": name, "status": "verified", "fixtures": len(fixtures)})
 
 
@@ -652,8 +702,18 @@ def check_grant(root, task: dict, name: str) -> dict:
         raise AKError(f"script {name!r} is {meta.get('status')}: only verified scripts may run",
                       "a granted script that lost verification is refused until it is verified again",
                       f"agentkit script verify {name}", code="AK-SCRIPT-UNVERIFIED")
+    granted = str(grant.get("sha256") or "")
+    trusted = _trusted_sha(root, name)
+    if trusted is None:
+        if not granted:
+            raise AKError(f"script {name!r} has no trusted verification hash",
+                          "the verified hash must live outside the worker-writable script directory; "
+                          "re-verify the script to record one",
+                          f"agentkit script verify {name}", code="AK-SCRIPT-UNTRUSTED")
+        # Legacy granted script: the dispatch grant is itself a hash outside the script dir.
+        trusted = granted
     current = _sha(source.read_text(encoding="utf-8"))
-    if current != grant.get("sha256") or current != meta.get("verified_sha"):
+    if current != granted or current != trusted:
         raise AKError(f"script {name!r} changed since it was granted",
                       "its content hash no longer matches the grant; verify it again and re-dispatch",
                       f"agentkit script verify {name}", code="AK-SCRIPT-GRANT-MISMATCH")

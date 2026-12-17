@@ -100,6 +100,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-EXEC-POLICY` | an execution policy is incomplete or unsafe (no isolation decision, credential in argv, ...) | fix the spawn site; every policy-bearing spawn is declared in agentkit/executor.py |
 | `AK-PROVENANCE` | a provenance record or trust transition is illegal or unreadable | trust is born by the author and moved only by promote/revoke at the acceptance gate |
 | `AK-SCRIPT-PROVISIONAL` | a worker-authored script is provisional: its origin task was never accepted | accept the task that wrote it, then re-dispatch / run it |
+| `AK-SCRIPT-UNTRUSTED` | a stored script has no trusted verification hash outside the worker-writable script directory | agentkit script verify NAME to record one |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

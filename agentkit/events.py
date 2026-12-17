@@ -158,6 +158,8 @@ ERRORS: dict = {
                       "trust is born by the author and moved only by promote/revoke at the acceptance gate"),
     "AK-SCRIPT-PROVISIONAL": ("a worker-authored script is provisional: its origin task was never accepted",
                               "accept the task that wrote it, then re-dispatch / run it"),
+    "AK-SCRIPT-UNTRUSTED": ("a stored script has no trusted verification hash outside the worker-writable script directory",
+                            "agentkit script verify NAME to record one"),
 }
 
 _RULES = [

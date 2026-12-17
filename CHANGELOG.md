@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.47 — 2026-12-18
+P1 security: accept harvest out-of-process (no target-repo import in host); stored-script hash anchored outside script dir; verify strips credential env in all modes, dead policy_check_env removed; sensitive-path gaps closed. 26 tests.
+
 ## 0.3.46 — 2026-12-17
 CI: release job needs test; fail-fast false; lift Ubuntu 24.04 userns restriction for bubblewrap. Named non-bwrap failures tracked separately.
 

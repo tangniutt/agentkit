@@ -37,13 +37,16 @@ never silently dropped.
 
 from __future__ import annotations
 
+import importlib
 import json
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Optional
 
 from .core import AKError, Ctx, atomic_write, file_lock
+from .events import EventLog
 from .redact import redact
 
 KINDS = ("memory", "scratchpad", "evidence", "script", "agents_md")
@@ -201,6 +204,27 @@ def record(ctx_or_root, kind: str, key: Optional[str] = None, *, origin_task: Op
         return dict(rec)
 
 
+_MUTABLE_EXTRA = frozenset({"verified_sha"})
+
+
+def set_extra(ctx_or_root, kind: str, key: str, extra: dict) -> dict:
+    """Update allowed non-trust fields on an existing provenance record.
+
+    Used for the script verified hash: re-verifying or editing a script must be able to update
+    its trusted hash without creating a new record or changing its trust."""
+    ctx = _ctx(ctx_or_root)
+    with file_lock(_lock_path(ctx, create=True)):
+        data = _read(ctx)
+        pid = _pid(kind, key)
+        rec = data["records"].get(pid)
+        if not isinstance(rec, dict):
+            raise AKError(f"no provenance record for {pid}", "record the output before updating it",
+                          None, data={"id": pid}, code="AK-PROVENANCE")
+        rec.update({k: v for k, v in (extra or {}).items() if k in _MUTABLE_EXTRA})
+        _save(ctx, data)
+        return dict(rec)
+
+
 # ---------------------------------------------------------------- reads / gates
 
 
@@ -310,25 +334,75 @@ def promote(ctx_or_root, task_id: str, *, actor: str = "system", now: Optional[f
     return moved
 
 
-def _harvest_accepted(root, task_id: str) -> None:
-    """Best-effort auto-harvest of one accepted task; never raises into the acceptance."""
+def _harvest_event(root: Path, task_id: str, **fields) -> None:
+    """Record one acceptance-harvest outcome in the event log; never raises."""
     try:
-        import sys as _sys
-        if str(root) not in _sys.path:
-            _sys.path.insert(0, str(root))
-        from eval import agate
-    except ImportError:  # installed without the eval package: nothing to feed
-        return
+        EventLog(root, "corpus-harvest", "eval").emit("corpus_harvest", task=task_id, **fields)
+    except Exception:  # noqa: BLE001 -- logging must never break an acceptance
+        pass
+
+
+def _package_agate():
+    """The package's own ``eval.agate``, or ``None``. Never the target repo's copy.
+
+    The harvest used to do ``sys.path.insert(0, root); from eval import agate`` in the
+    manager, so a worker-written ``eval/agate.py`` executed inside the manager process at
+    accept time. Here only a module whose file lives under the installed package's own
+    ``eval`` directory is accepted, and the target root is never added to ``sys.path``."""
+    pkg_eval = (Path(__file__).resolve().parent.parent / "eval").resolve()
+    if not (pkg_eval / "agate.py").is_file():
+        return None  # installed without the eval package: nothing to feed
+
+    def under_package(mod) -> bool:
+        f = getattr(mod, "__file__", None)
+        if not f:
+            return False
+        try:
+            return Path(f).resolve().is_relative_to(pkg_eval)
+        except (OSError, ValueError):
+            return False
+
+    cached = sys.modules.get("eval.agate")
+    if cached is not None and under_package(cached):
+        return cached
+    saved = {k: sys.modules.pop(k, None) for k in ("eval", "eval.agate")}
+    old_path = list(sys.path)
+    sys.path.insert(0, str(pkg_eval.parent))
+    mod = None
+    try:
+        mod = importlib.import_module("eval.agate")
+    except Exception:  # noqa: BLE001 -- no usable harvest module: nothing to feed
+        mod = None
+    finally:
+        sys.path[:] = old_path
+    if mod is not None and under_package(mod):
+        return mod
+    sys.modules.pop("eval.agate", None)
+    sys.modules.pop("eval", None)
+    for k, v in saved.items():
+        if v is not None:
+            sys.modules[k] = v
+    return None
+
+
+def _harvest_accepted(root, task_id: str) -> None:
+    """Best-effort auto-harvest of one accepted task; never raises into the acceptance.
+
+    Only the package's own harvest code runs in-process; target-repo modules are never
+    imported. Harvest failure is recorded and never blocks or rolls back acceptance.
+    """
     root = Path(root)
     if not (root / ".agentkit" / "tasks").is_dir():  # no store: nothing to harvest, no file made
+        return
+    agate = _package_agate()
+    if agate is None:
         return
     try:
         got = agate.auto_harvest(root)
     except Exception as e:  # noqa: BLE001 -- harvest must never block or roll back acceptance
-        agate.record_harvest_event(root, ok=False, task=task_id, error=str(e)[:300])
+        _harvest_event(root, task_id, ok=False, error=str(e)[:300])
         return
-    agate.record_harvest_event(root, ok=True, task=task_id, added=got["added"],
-                               total=got["total"])
+    _harvest_event(root, task_id, ok=True, added=got["added"], total=got["total"])
 
 
 def revoke(ctx_or_root, task_id: str, *, actor: str = "system", now: Optional[float] = None,

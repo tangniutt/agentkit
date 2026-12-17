@@ -48,19 +48,24 @@ _JUNK = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)
 # that edits its own tooling (agent instructions, MCP/editor config, interpreter startup hooks,
 # CI workflows) can make a green check lie even though no test file changed. A direct edit here
 # is flagged and forces needs_review *before* any check command is executed.
-_SENSITIVE_PATHS = (
-    re.compile(r"(^|/)\.claude/"),                 # Claude Code project settings/hooks
-    re.compile(r"(^|/)\.mcp\.json$"),              # project MCP server definitions
-    re.compile(r"(^|/)\.cursor/"),                 # Cursor rules/settings
-    re.compile(r"(^|/)\.qoder/"),                  # Qoder rules/settings
-    re.compile(r"(^|/)\.vscode/"),                 # editor tasks/settings (auto-run hooks)
-    re.compile(r"(^|/)\.envrc$"),                  # direnv: shell code run on cd
-    re.compile(r"(^|/)sitecustomize\.py$"),        # import-time code for every python process
-    re.compile(r"(^|/)[^/]+\.pth$"),               # site-packages path/import hook
-    re.compile(r"(^|/)AGENTS\.md$"),               # the project's own instructions to workers
-    re.compile(r"(^|/)CLAUDE\.md$"),               # same, for Claude-based workers
-    re.compile(r"(^|/)\.github/"),                 # CI workflows and actions
-)
+_SENSITIVE_PATHS = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"(^|/)\.claude/",                 # Claude Code project settings/hooks
+    r"(^|/)\.mcp\.json$",              # project MCP server definitions
+    r"(^|/)\.cursor/",                 # Cursor rules/settings
+    r"(^|/)\.cursorrules$",            # Cursor legacy project rules
+    r"(^|/)\.qoder/",                  # Qoder rules/settings
+    r"(^|/)\.vscode/",                 # editor tasks/settings (auto-run hooks)
+    r"(^|/)\.envrc$",                  # direnv: shell code run on cd
+    r"(^|/)sitecustomize\.py$",        # import-time code for every python process
+    r"(^|/)[^/]+\.pth$",               # site-packages path/import hook
+    r"(^|/)AGENTS\.md$",               # the project's own instructions to workers
+    r"(^|/)\.agents\.md$",             # same, alternate agent-instruction file
+    r"(^|/)CLAUDE\.md$",               # same, for Claude-based workers
+    r"(^|/)GEMINI\.md$",               # same, for Gemini-based workers
+    r"(^|/)\.npmrc$",                  # npm registry/auth config read by checks
+    r"(^|/)\.pre-commit-config\.ya?ml$",  # git hooks run on commit/checkout
+    r"(^|/)\.github/",                 # CI workflows and actions
+))
 
 
 def sensitive_paths(changes: dict) -> list:
@@ -368,19 +373,6 @@ def _interpreter_file_missing(cmd: str, err: str) -> bool:
     return head in _INTERPRETERS and bool(_INTERPRETER_FILE_MISSING.search(err[-600:]))
 
 
-def policy_check_env(mode: str, base: Optional[dict] = None) -> tuple:
-    """S2: the environment check commands get, with a throwaway HOME under policy mode.
-
-    Returns ``(env, temp_home)``. For any mode other than ``policy`` the caller's env is
-    returned unchanged and no temp dir is created. Policy mode has no process jail, so a check
-    still runs on the host; pointing HOME/XDG at a fresh directory keeps it away from the
-    user's real home. The rest of the host filesystem stays readable -- ``agentkit doctor``
-    names that exposure honestly."""
-    if mode != "policy":
-        return base, None
-    return policy_temp_home(base)
-
-
 def _unexpanded_home_path(cmd: str) -> Optional[str]:
     """A check whose own executable path still says ``~/...`` while HOME is a temp dir.
 
@@ -532,18 +524,30 @@ def _write_direct_receipt(ctx: Ctx, base_commit: str, changes: dict, checks: lis
     return {"id": receipt_id, "sha256": hashlib.sha256(data).hexdigest(), "path": ctx.rel(path)}
 
 
-def policy_check_env(mode: str, base: Optional[dict] = None) -> tuple:
-    """S2: the environment check commands get, with a throwaway HOME under policy mode.
+_CREDENTIAL_ENV = re.compile(
+    r"(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|PRIVATE_KEY|ACCESS_KEY|"
+    r"KEY|DSN)(?:$|_)|(?:^|_)(?:URL|URI)$|ASKPASS",
+    re.IGNORECASE,
+)
 
-    Returns ``(env, temp_home)``. For any mode other than ``policy`` the caller's env is
-    returned unchanged and no temp dir is created. Policy mode has no process jail, so a check
-    still runs on the host; pointing HOME/XDG at a fresh directory keeps it away from the
-    user's real home. The rest of the host filesystem stays readable -- ``agentkit doctor``
-    names that exposure honestly."""
-    if mode != "policy":
-        return base, None
-    temp_home = Path(tempfile.mkdtemp(prefix="agentkit-check-home-"))
+
+def strip_credential_env(base: Optional[dict] = None) -> dict:
+    """Copy of ``base`` (or ``os.environ``) without credential-shaped variables."""
     env = dict(os.environ if base is None else base)
+    return {k: v for k, v in env.items() if not _CREDENTIAL_ENV.search(k)}
+
+
+def policy_check_env(mode: str, base: Optional[dict] = None) -> tuple:
+    """S2/P1: the environment check commands get, with credentials stripped in every mode.
+
+    Returns ``(env, temp_home)``. Credential-shaped variables are removed in every sandbox
+    mode. Under ``policy`` mode HOME/XDG also point at a fresh throwaway directory; policy mode
+    has no process jail, so a check still runs on the host and the rest of the host filesystem
+    stays readable -- ``agentkit doctor`` names that exposure honestly."""
+    env = strip_credential_env(base)
+    if mode != "policy":
+        return env, None
+    temp_home = Path(tempfile.mkdtemp(prefix="agentkit-check-home-"))
     for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
         env.pop(key, None)
     env.update({"HOME": str(temp_home), "USERPROFILE": str(temp_home),
@@ -555,13 +559,16 @@ def policy_check_env(mode: str, base: Optional[dict] = None) -> tuple:
 
 
 def check_isolation_note(mode: str) -> str:
-    """One doctor line stating how acceptance checks execute (S2)."""
+    """One doctor line stating how acceptance checks execute (S2/P1)."""
     if mode == "policy":
-        return ("checks run in the manager process with HOME=<temp>, XDG=<temp>: no process jail, "
-                "the worktree and the rest of the host stay readable")
+        return ("checks run in the manager process on the host with HOME=<temp>, XDG=<temp> and "
+                "credential-shaped env stripped: no process jail, the worktree and the rest of the host stay readable")
     if mode == "off":
-        return "checks run in the manager process with the full host environment (sandbox mode=off)"
-    return "checks run inside the same bubblewrap jail as the worker when the task was sandboxed"
+        return ("checks run in the manager process on the host with the full host environment minus "
+                "credential-shaped variables (sandbox mode=off)")
+    return ("checks run inside the same bubblewrap jail as the worker when the task was sandboxed, "
+            "with credential-shaped env stripped; standalone verify without a jail runs checks on the "
+            "host in the manager process")
 
 
 def cmd_verify(ctx: Ctx, a) -> Result:
