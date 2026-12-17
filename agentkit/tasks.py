@@ -619,6 +619,12 @@ def task_changes(wt: Path, base: str, declared: list | None = None, main_root: P
 
 GUARD_HOOK = "#!/bin/sh\necho 'agentkit: workers may not commit or push (M-14)' >&2\nexit 1\n"
 
+# P0-B: marks a process tree as a worker for a given task. Set on every worker backend
+# process (builtin and external); decide() refuses any accept/reject while it is present.
+# Manager and group-scheduler processes never carry it. Honest limit: a same-uid worker
+# could unset it -- this raises the bar, it is not cryptographic isolation.
+WORKER_TASK_ENV = "AGENTKIT_WORKER_TASK"
+
 
 def guard_env(root: Path) -> dict:
     """Environment for worker tool processes: a hooks dir whose pre-commit/pre-push always refuse."""
@@ -642,7 +648,7 @@ _WORKER_ENV = {
     "AGENTKIT_MODEL", "AGENTKIT_SANDBOX", "AGENTKIT_NETWORK_MODE", "AGENTKIT_NET_PROXY_SOCKET",
     "AGENTKIT_USER_CONFIG_SNAPSHOT", "AGENTKIT_CREDENTIAL_FD", "AGENTKIT_CREDENTIAL_ENV",
     "AGENTKIT_NETPROXY_DEBUG", "AGENTKIT_NO_TREESITTER",
-    "AGENTKIT_SEARCH_ENGINE", "AGENTKIT_LSP_TEST_COMMAND",
+    "AGENTKIT_SEARCH_ENGINE", "AGENTKIT_LSP_TEST_COMMAND", WORKER_TASK_ENV,
 }
 
 
@@ -1769,6 +1775,7 @@ def run_task(root: Path, tid: str) -> None:
         if k not in clean:
             os.environ.pop(k, None)
     os.environ.update(guard_env(root))
+    os.environ[WORKER_TASK_ENV] = str(t["id"])
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"  # edit+rerun within 1 s must not hit a stale .pyc
     wt = root / t["worktree"]
     os.chdir(wt)
@@ -3388,8 +3395,18 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
     for ``human`` and no flag widens that. ``force`` survives as the human's explicit
     confirmation of a flagged record (the CLI's ``--force``), and a flagged record is only
     accepted when every check in the receipt really passed -- the old bypass is gone, but the
-    safety check stays.
+    safety check stays. A process carrying ``AGENTKIT_WORKER_TASK`` is worker context and may
+    never decide anything.
     """
+    worker = os.environ.get(WORKER_TASK_ENV)
+    if worker:
+        # P0-B: a worker process (any backend) may not decide its own task, whatever actor
+        # it claims. Manager/group-scheduler processes never carry the marker.
+        raise AKError(f"task {tid} cannot be accepted or rejected from a worker process",
+                      "workers cannot accept or reject their own task; ask the manager/human to run "
+                      "agentkit task accept/reject (a same-uid worker could unset "
+                      f"{WORKER_TASK_ENV}; this is a deliberate-act barrier, not cryptographic isolation)",
+                      None, code="AK-SELF-ACCEPT")
     with locked(root):
         t = load(root, tid)
         landed = None

@@ -46,10 +46,11 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-BUDGET` | task stopped: token / USD / time budget exceeded | raise --budget-* or simplify the task |
 | `AK-TASK-CANCELLED` | task was cancelled | re-submit with agentkit task create if needed |
 | `AK-TASK-INTERRUPTED` | worker process died (crash / kill / reboot) | agentkit task report ID; re-submit to retry |
-| `AK-STALL` | the external supervisor saw no growth for 2x the segment baseline and the resume cap is spent | `task report` for the evidence; narrow the goal or hand off to a stronger model |
 | `AK-TASK-NOGIT` | dispatch needs a git repo with at least one commit | git init && git add -A && git commit -m init |
 | `AK-TASK-UNKNOWN` | unknown or invalid task id | agentkit task status |
 | `AK-TASK-STATE` | operation not allowed in the task's current state | agentkit task status ID |
+| `AK-STALL` | supervisor resume cap reached: the task stopped growing for too long | agentkit task report ID --details; narrow the goal or resume by hand |
+| `AK-SELF-ACCEPT` | a worker process tried to accept or reject a task (`AGENTKIT_WORKER_TASK` is set) | ask the manager/human to run agentkit task accept/reject outside the worker |
 | `AK-MCP-UNKNOWN` | MCP server name is not in the project `[mcp_servers]` registry | add `[mcp_servers.NAME]` to .agentkit/config.toml, then re-dispatch |
 | `AK-SANDBOX-UNAVAILABLE` | bubblewrap could not start the isolated worker | agentkit doctor; use a Linux host that permits the full bubblewrap launch |
 | `AK-TASK-WAITING` | worker is waiting for a supervisor answer | agentkit task answer ID 'answer' |
@@ -89,10 +90,10 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-GROUP-STATE` | group state.json is missing, partial or corrupt | inspect the path in `why`, restore it, or re-create the group |
 | `AK-GROUP-PRESET` | a preset subtask (explore/review) has no parent or an incompatible role | add `after`, or use `kind: "write"` |
 | `AK-GROUP-REVIEW` | a review subtask has no write parent, or a branch already has a review | point `after` at one write subtask; one review per branch |
-| `AK-GROUP-ENVELOPE` | `group check` warning: this host reports no post-reserve capacity | run `agentkit doctor`; reduce `[groups]` envelope demand or use a host with more memory |
 | `AK-GROUP-EXPLORE` | an auto-inserted explore parent would exceed `budget.max_tasks` | split the group, pin 1-3 paths on the subtask, or set `[groups] explore_auto=false` |
 | `AK-GROUP-RESTART` | a subtask exhausted its restart cap (`RESTART_REQUESTED` consumed) | inspect the subtask's task and logs; re-create the group to retry |
 | `AK-GROUP-DECISION` | a decision seat recommendation was recorded but not applied (advisory; the deterministic rule stands) | set `[decision] explore_recommend_insert=true` to let a high-confidence recommendation insert an explore; the owner rule is always authoritative |
+| `AK-GROUP-ENVELOPE` | this host reports no post-reserve capacity, so `group check` cannot cap workers | check the host's capacity limits; workers are not capped by an unknown envelope |
 | `AK-EVIDENCE` | an evidence corpus could not be read, is not a corpus, or has no findings | `agentkit evidence export --group GID` (or `--task TID`) |
 | `AK-EVIDENCE-STALE` | an evidence corpus cites files that changed in this tree; the import was refused | re-export from the current tree, or re-run the explore that produced it |
 | `AK-EXEC-POLICY` | an execution policy is incomplete or unsafe (no isolation decision, credential in argv, ...) | fix the spawn site; every policy-bearing spawn is declared in agentkit/executor.py |

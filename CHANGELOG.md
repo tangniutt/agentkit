@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.44 — 2026-12-17
+P0-B self-acceptance barrier: worker processes carry AGENTKIT_WORKER_TASK; decide() refuses accept/reject from worker context (AK-SELF-ACCEPT). Honest limit: same-uid worker could unset env; HMAC acceptance isolation still pending. AK-ENV-INVALID registered.
+
 ## 0.3.43 — 2026-12-17
 Docs/manual drift audit (t726b86): 92 CLI commands = 92 SPEC entries, no missing/orphan; budgets hold (overview 1634<1900, full 4959<5000, per-command max 444 `model add` <450, caps unchanged); 87 registered error codes all in docs/errors.md, added missing `AK-STALL` and `AK-GROUP-ENVELOPE` rows; `AK-ENV-INVALID` documented but absent from events.ERRORS — flagged for a follow-up slice (outside this edit set). tests/test_docs_drift.py (9 tests) pins budgets, coverage both ways, registry/docs consistency, and generated-manual byte equality. Also restores reconstructed 0.3.16–0.3.42 entries below (silently lost earlier).
 
