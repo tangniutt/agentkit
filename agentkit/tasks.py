@@ -325,6 +325,20 @@ def max_handoffs(cfg: dict) -> int:
         return 2
 
 
+def auto_retry_handoffs(cfg: dict) -> int:
+    """Handoffs allowed in the run loop's auto-retry.
+
+    The documented table is [tasks]; the loop historically read [worker] (prd-v1.0),
+    so that key stays honoured as a fallback. Absent in both means the documented 2.
+    """
+    tables = [(cfg.get("tasks") or {}), (cfg.get("worker") or {})]
+    value = next((t["max_handoffs"] for t in tables if t.get("max_handoffs") is not None), 2)
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 2
+
+
 def _stop_proxy(proc) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -1892,7 +1906,10 @@ def run_task(root: Path, tid: str) -> None:
     # Fix 2 / issue #34: handoff loop for stuck and round-exhausted workers
     from .worker import resume_context
 
-    max_handoffs = int((cfg.get("worker") or {}).get("max_handoffs", 2))
+    # 0.3.36 config-defaults audit: the loop read [worker] only, so an explicit [tasks]
+    # max_handoffs (the documented table) never won, and an absent key meant 2 here but 0
+    # to a reader expecting the [tasks] default. Explicit values win; absent = documented 2.
+    max_handoffs = auto_retry_handoffs(cfg)
     auto_retries = t.get("auto_retries", 0)
 
     def next_segment(prev, retry_resume: str):

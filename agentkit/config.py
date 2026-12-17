@@ -396,6 +396,14 @@ _RULES = {
 # C-23 defaults: no fixed conversation language, English final instructions and records.
 LANGUAGE_DEFAULTS = {"chat": "auto", "brief": "en", "records": "en"}
 
+# 0.3.36 config-defaults audit: the [groups] keys whose validator accepts 0. They must also
+# accept an explicit 0 in group_settings; a hard-coded allow-list silently replaced e.g.
+# ``restart_cap = 0`` / ``weight_write = 0`` with the non-zero default, so an explicit value
+# never won. Derived from _RULES so the validator and the reader cannot drift apart again.
+GROUP_ZERO_KEYS = frozenset(
+    key for key, (kind, _) in _RULES["groups"].items()
+    if kind in ("nonnegative_int", "nonnegative_number"))
+
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
@@ -646,7 +654,7 @@ def group_settings(cfg: dict) -> dict:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        if value > 0 or (key in ("reserve_mib", "handover_tokens", "scratchpad_tokens") and value == 0):
+        if value > 0 or (key in GROUP_ZERO_KEYS and value == 0):
             out[key] = value
     return out
 
