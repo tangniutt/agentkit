@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 """AgentKit: a token-frugal coding toolkit for AI agents."""
 
-__version__ = "0.3.36"
+__version__ = "0.3.37"
