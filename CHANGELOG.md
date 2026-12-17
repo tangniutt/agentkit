@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.3.43 — 2026-12-17
+Docs/manual drift audit (t726b86): 92 CLI commands = 92 SPEC entries, no missing/orphan; budgets hold (overview 1634<1900, full 4959<5000, per-command max 444 `model add` <450, caps unchanged); 87 registered error codes all in docs/errors.md, added missing `AK-STALL` and `AK-GROUP-ENVELOPE` rows; `AK-ENV-INVALID` documented but absent from events.ERRORS — flagged for a follow-up slice (outside this edit set). tests/test_docs_drift.py (9 tests) pins budgets, coverage both ways, registry/docs consistency, and generated-manual byte equality. Also restores reconstructed 0.3.16–0.3.42 entries below (silently lost earlier).
+
+## 0.3.42 — 2026-12-17
+Curator apply guard `eval/curator_guard.py` (eval-only, not yet wired into curator apply path).
+
+## 0.3.41 — 2026-12-17
+Pack trend aggregate `eval/pack_trend.py`: 28 packs, mean 1312 tok, must dropped 0, noise 0%.
+
+## 0.3.40 — 2026-12-17
+Brake live-fire statistics `eval/brake_live_stats.py`: 5 observed tasks, 1 hard stop resumed+completed; keep 15/25.
+
+## 0.3.39 — 2026-12-17
+Noise-candidate deep dive `eval/noise_candidates.py`: body breadth drives recall; helped confounded by recall.
+
+## 0.3.38 — 2026-12-17
+Helped-boost ablation: displaces top-1 on 16/48 briefs; not shipped.
+
+## 0.3.37 — 2026-12-17
+Helped-recall analysis `eval/helped_analysis.py`: precision proxy 1.00 (see external review caveat).
+
+## 0.3.36 — 2026-12-17
+Config-defaults audit: explicit 0 in [groups] wins; [tasks] max_handoffs read.
+
+## 0.3.35 — 2026-12-17
+External brake observer config-default fix: absent keys fall back to 15/25 (was silently off).
+
+## 0.3.34 — 2026-12-17
+Corpus quality report: 44 entries, dedup not warranted.
+
+## 0.3.33 — 2026-12-17
+External-backend brake signals: supervisor observer, record@15, hard-stop@25.
+
+## 0.3.32 — 2026-12-17
+Brake report: builtin brakes never fired on claude_code backend.
+
+## 0.3.31 — 2026-12-17
+Pack audit command.
+
+## 0.3.30 — 2026-12-17
+Semantic arm ablation: not shipped.
+
+## 0.3.29 — 2026-12-17
+Memory return-merge with conflict report.
+
+## 0.3.28 — 2026-12-17
+Skill-proposal miner: none warranted.
+
+## 0.3.27 — 2026-12-17
+Procedures cap 400->200.
+
+## 0.3.26 — 2026-12-16
+Helped-recall recording.
+
+## 0.3.25 — 2026-12-16
+IDF demotion off by measurement.
+
+## 0.3.24 — 2026-12-16
+Eval shared anchor matcher.
+
+## 0.3.23 — 2026-12-16
+Anchor arm fix: derive+stem.
+
+## 0.3.22 — 2026-12-16
+Recall measurement: anchor arm zero contribution (pre-fix).
+
+## 0.3.21 — 2026-12-16
+Procedures relevance floor.
+
+## 0.3.20 — 2026-12-16
+Zone-cap ablation: floating caps rejected.
+
+## 0.3.19 — 2026-12-16
+History folding.
+
+## 0.3.18 — 2026-12-16
+Eval corpus backfill.
+
+## 0.3.17 — 2026-12-16
+Brief-contract lint.
+
+## 0.3.16 — 2026-12-16
+Pack memory portability + export/import.
+
 ## 0.3.15 — 2026-12-16
 
 Stall brakes (found in real task t719dfb, 2026-12-16: 212 rounds / ~5 h, one 19-line test written first — which satisfied the 0.3.8 zero-edit brake forever — then 128 read-only Bash calls slicing one 1377-line file, 2 Reads and zero core edits, ending in `find /`. The token-burn stall guard never fired because exploring burns tokens, and the budget stop resumed unchanged).
