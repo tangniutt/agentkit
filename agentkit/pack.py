@@ -179,8 +179,15 @@ def enabled(cfg: dict) -> bool:
 
 
 def _external_diff(wt: Path, base: str) -> str:
-    return subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", base, "--"],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
+    from .core import AKError
+    from .tasks import git_invocation  # P0-A: trusted form when `wt` is a task worktree
+
+    try:
+        argv, genv = git_invocation(wt, "diff", "--no-ext-diff", base, "--")
+        return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=120, env=genv).stdout
+    except (OSError, subprocess.SubprocessError, AKError):
+        return ""  # a redirected git link yields no context, never a worker-chosen command
 
 
 def legacy(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path) -> tuple:

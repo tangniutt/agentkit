@@ -114,6 +114,14 @@ def _is_declared_link(path: Path, rel: str, main_root: Path, declared: list) -> 
     return os.path.realpath(path) == os.path.realpath(main_root / rel)
 
 
+def _git_via(root: Path, args: tuple, check=True) -> bytes:
+    """Raw-byte git read. A task worktree goes through tasks.trusted_git_any (P0-A: pinned git-dir,
+    fsmonitor/hooks off, refusal on a rewritten `.git`/commondir); anything else is plain `git -C`."""
+    from .tasks import trusted_git_any
+
+    return trusted_git_any(root, *args, check=check, raw=True)
+
+
 def _git_changes(root: Path, base: str, ignore_links: list | None = None,
                  main_root: Path | None = None) -> dict:
     """path -> status for working tree vs base, including untracked files.
@@ -121,9 +129,11 @@ def _git_changes(root: Path, base: str, ignore_links: list | None = None,
     NUL-delimited bytes avoid Git's C-style path quoting. Renames keep the
     historical report/copy behavior: D for the old path and A for the new one.
     Declared links that are still symlinks to the main checkout are environment, not changes.
+    A task worktree is read through tasks.git_invocation (P0-A): the git dir is pinned from the
+    repository root and a rewritten `.git`/commondir raises AK-GIT-REDIRECT instead of being run.
     """
     out = {}
-    fields = _git(root, "diff", "--name-status", "-z", "--find-renames", base, "--", raw=True).split(b"\0")
+    fields = _git_via(root, ("diff", "--name-status", "-z", "--find-renames", base, "--")).split(b"\0")
     i = 0
     while i < len(fields):
         status = fields[i]
@@ -140,7 +150,7 @@ def _git_changes(root: Path, base: str, ignore_links: list | None = None,
         if code == b"R":
             out[names[0]] = "D"
         out[names[-1]] = "A" if code in (b"R", b"C") else code.decode("ascii")
-    for path in _git(root, "ls-files", "--others", "--exclude-standard", "-z", raw=True).split(b"\0"):
+    for path in _git_via(root, ("ls-files", "--others", "--exclude-standard", "-z")).split(b"\0"):
         if path:
             out.setdefault(os.fsdecode(path), "A")
     main_root = main_root or root

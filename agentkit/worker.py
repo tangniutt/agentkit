@@ -673,9 +673,11 @@ class Worker:
 
     def diff_fingerprint(self) -> str:
         try:
-            st = subprocess.run(["git", "-C", str(self.wt), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                                capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
-        except (OSError, subprocess.SubprocessError):
+            from .tasks import git_invocation  # P0-A: trusted git on a task worktree
+
+            argv, genv = git_invocation(self.wt, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+            st = subprocess.run(argv, capture_output=True, timeout=60, env=genv).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError, AKError):
             return ""
         h = hashlib.sha256()
         for ent in sorted(e for e in st.split("\0") if e):
@@ -905,8 +907,11 @@ class Worker:
     # ---------------------------------------------------------- style note (C-08 follow-up)
     def _tracked_files(self) -> int:
         try:
-            out = subprocess.run(["git", "-C", str(self.wt), "ls-files", "-z"], capture_output=True, timeout=60).stdout
-        except (OSError, subprocess.SubprocessError):
+            from .tasks import git_invocation  # P0-A: trusted git on a task worktree
+
+            argv, genv = git_invocation(self.wt, "ls-files", "-z")
+            out = subprocess.run(argv, capture_output=True, timeout=60, env=genv).stdout
+        except (OSError, subprocess.SubprocessError, AKError):
             return 0
         return sum(1 for e in out.split(b"\0") if e and not e.startswith(b".agentkit/"))
 
@@ -1371,11 +1376,13 @@ def resume_context(transcript: Optional[Path], wt: Path, base: str, task: dict, 
     if len(lines) > 25:
         lines = [f"- ... {len(lines) - 25} earlier actions omitted"] + lines[-25:]
     try:
-        stat = subprocess.run(["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"],
-                              capture_output=True, text=True, timeout=60).stdout
+        from .tasks import git_invocation  # P0-A: trusted git on a task worktree
+
+        argv, genv = git_invocation(wt, "status", "--porcelain", "--untracked-files=all")
+        stat = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=genv).stdout
         stat = "\n".join(l for l in stat.splitlines() if ".agentkit/" not in l and "__pycache__" not in l and not l.endswith(".pyc"))
-        diff = subprocess.run(["git", "-C", str(wt), "diff", base, "--", ".", ":(exclude).agentkit"],
-                              capture_output=True, text=True, timeout=60).stdout
+        argv, genv = git_invocation(wt, "diff", base, "--", ".", ":(exclude).agentkit")
+        diff = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=genv).stdout
         for l in stat.splitlines():  # new files are untracked: show them too (index left untouched)
             if l.startswith("?? "):
                 p = wt / l[3:]

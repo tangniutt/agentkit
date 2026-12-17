@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.45 — 2026-12-17
+P0-A git fsmonitor: trusted_git() for host-side worktree git (explicit git-dir, fsmonitor/hooks disabled, no global config), refuse redirected .git/commondir, sandbox binds own worktree admin dir only. 12 regression tests.
+
 ## 0.3.44 — 2026-12-17
 P0-B self-acceptance barrier: worker processes carry AGENTKIT_WORKER_TASK; decide() refuses accept/reject from worker context (AK-SELF-ACCEPT). Honest limit: same-uid worker could unset env; HMAC acceptance isolation still pending. AK-ENV-INVALID registered.
 

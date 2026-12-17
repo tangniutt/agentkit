@@ -90,7 +90,8 @@ def restricted_network(cfg: dict) -> bool:
 
 def command_prefix(worktree: Path, task_dir: Path, log_dir: Path, *, network: bool = True,
                    ro_paths: Optional[list[Path]] = None, writable_paths: Optional[list[Path]] = None,
-                   masked_paths: Optional[list[Path]] = None) -> list[str]:
+                   masked_paths: Optional[list[Path]] = None,
+                   ro_files: Optional[list[Path]] = None) -> list[str]:
     if not available():
         raise SandboxUnavailable("bubblewrap is unavailable or cannot create a sandbox in this environment")
     worktree = str(worktree.resolve())
@@ -142,8 +143,14 @@ def command_prefix(worktree: Path, task_dir: Path, log_dir: Path, *, network: bo
     for path in writable_paths or []:
         resolved = str(path.resolve())
         args += ["--bind", resolved, resolved]
-    args += ["--bind", worktree, worktree, "--bind", task_dir, task_dir, "--bind", log_dir, log_dir,
-             "--chdir", worktree]
+    args += ["--bind", worktree, worktree, "--bind", task_dir, task_dir, "--bind", log_dir, log_dir]
+    # P0-A: individual files stay read-only even inside a writable directory (a task's own
+    # commondir/gitdir link files), bound last so they win over the directory bind.
+    for path in ro_files or []:
+        resolved = path.resolve()
+        if resolved.exists():
+            args += ["--ro-bind", str(resolved), str(resolved)]
+    args += ["--chdir", worktree]
     if network:
         args.append("--share-net")
     return args
@@ -151,6 +158,8 @@ def command_prefix(worktree: Path, task_dir: Path, log_dir: Path, *, network: bo
 
 def wrap(command: list[str], worktree: Path, task_dir: Path, log_dir: Path, *, network: bool = True,
          ro_paths: Optional[list[Path]] = None, writable_paths: Optional[list[Path]] = None,
-         masked_paths: Optional[list[Path]] = None) -> list[str]:
+         masked_paths: Optional[list[Path]] = None,
+         ro_files: Optional[list[Path]] = None) -> list[str]:
     return command_prefix(worktree, task_dir, log_dir, network=network, ro_paths=ro_paths,
-                          writable_paths=writable_paths, masked_paths=masked_paths) + list(command)
+                          writable_paths=writable_paths, masked_paths=masked_paths,
+                          ro_files=ro_files) + list(command)

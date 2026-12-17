@@ -80,6 +80,8 @@ ERRORS: dict = {
     "AK-GIT": ("a git command failed", "agentkit doctor"),
     "AK-DISK-FULL": ("not enough free disk space", "agentkit task clean --all"),
     "AK-LOGS-UNKNOWN": ("no events for that run / task id", "ids are in error.run, task ids in task status"),
+    "AK-GIT-REDIRECT": ("a task worktree's .git file or commondir no longer matches what create wrote",
+                        "do not trust this task: clean it and re-dispatch; the worker may have tampered with its git link"),
     "AK-INTERNAL": ("bug in agentkit (uncaught exception)", "agentkit debug-bundle RUN and attach it to an issue"),
     "AK-MODEL-UNAVAILABLE": ("model endpoint overloaded / server error (500/502/503) after 2 retries", "re-submit later or use another model"),
     "AK-RELEASE": ("release operation failed", "agentkit release plan"),

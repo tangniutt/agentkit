@@ -64,8 +64,8 @@ TRUSTED_ALLOWLIST = {
         "git rev-parse/status: release manifest provenance",
     ("tasks.py", "_git"):
         "git read-only probes on the repo and task worktrees",
-    ("tasks.py", "schedule"):
-        "git rev-parse --git-common-dir: locate the shared git dir before a spawn",
+    ("tasks.py", "_run_git"):
+        "single spawn behind trusted_git: fixed argv, pinned --git-dir, fsmonitor/hooks disabled",
     ("tasks.py", "_check_backend_config_dir"):
         "git ls-files: is the configured backend dir tracked",
     ("tasks.py", "create"):
@@ -160,9 +160,9 @@ ALLOWLIST_SPAWN_COUNTS = {
     ("tasks.py", "_base_text"): 1,
     ("tasks.py", "_check_backend_config_dir"): 1,
     ("tasks.py", "_git"): 1,
+    ("tasks.py", "_run_git"): 1,
     ("tasks.py", "cmd_task"): 3,
     ("tasks.py", "create"): 1,
-    ("tasks.py", "schedule"): 1,
     ("tasks.py", "task_diff"): 2,
     ("tasks.py", "verify_task"): 2,
     ("verify.py", "_cleanup"): 2,
@@ -217,7 +217,7 @@ def test_allowlist_never_covers_a_policy_bearing_module_site():
             assert qualname.split(".")[-1] in {
                 "_git", "_worktree_diff", "_external_diff", "_changed", "_git_files", "_git_state",
                 "_check_backend_config_dir", "_prepare_copy", "_cleanup", "_head_sha", "_base_text",
-                "task_diff", "verify_task", "cmd_task", "create", "schedule", "step", "run",
+                "task_diff", "verify_task", "cmd_task", "create", "step", "run", "_run_git", "trusted_git",
                 "diff_fingerprint", "_tracked_files", "resume_context", "available",
             }, (fname, qualname)
 

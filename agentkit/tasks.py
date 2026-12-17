@@ -449,11 +449,6 @@ def schedule(root: Path) -> None:
                     ro_paths = list(dict.fromkeys((pkg_root, root)))
                     lock_path = d.parent / ".lock"
                     open(lock_path, "a+b").close()
-                    git_common = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-                                                capture_output=True, text=True).stdout.strip()
-                    git_dir = Path(git_common) if git_common else root / ".git"
-                    if not git_dir.is_absolute():
-                        git_dir = root / git_dir
                     state_dirs = [root / ".agentkit" / name for name in ("evidence", "retrospectives")]
                     backend_paths = []
                     if t.get("backend") == "opencode":
@@ -474,7 +469,12 @@ def schedule(root: Path) -> None:
                         from .backends import cursor_config, cursor_state_paths
 
                         backend_paths = cursor_state_paths(cfg, root) if cursor_config(cfg).get("config_dir") else []
-                    for path in state_dirs + [git_dir / "worktrees"] + backend_paths:
+                    # P0-A: bind only this task's own admin dir rw, never the whole worktrees
+                    # dir (that let one task tamper with another's commondir/gitfile). The
+                    # commondir/gitdir link files are read-only to the worker.
+                    own_admin = _worktree_admin_dir(root, t["id"])
+                    own_admin.mkdir(parents=True, exist_ok=True)
+                    for path in state_dirs + backend_paths:
                         path.mkdir(parents=True, exist_ok=True)
                     extra_ro, extra_writable = _script_sandbox_flags(cfg, t, root / t["worktree"])
                     for path in extra_ro:
@@ -487,10 +487,16 @@ def schedule(root: Path) -> None:
                         pid_file = net_dir / "worker.pid"
                         ready_file = net_dir / "ready"
                         env["AGENTKIT_NET_PROXY_SOCKET"] = str(socket_path)
+                    # P0-A: the git-dir link files stay read-only inside the rw admin dir
+                    # (a worker may write its own index/HEAD, never redirect its git dir).
+                    link_files = [p for p in (own_admin / "commondir", own_admin / "gitdir",
+                                              own_admin / "config.worktree",  # extensions.worktreeConfig
+                                              root / t["worktree"] / ".git") if p.exists()]
                     command = S.wrap(command, root / t["worktree"], d, root / ".agentkit" / "logs",
                                      network=network, ro_paths=ro_paths + extra_ro, masked_paths=masked_paths,
-                                     writable_paths=[lock_path, git_dir / "worktrees", *state_dirs, *backend_paths,
-                                                     *extra_writable, *([net_dir] if net_dir else [])])
+                                     writable_paths=[lock_path, own_admin, *state_dirs, *backend_paths,
+                                                     *extra_writable, *([net_dir] if net_dir else [])],
+                                     ro_files=link_files)
                     sandboxed = True
                     if domains is not None:
                         proxy_args = [sys.executable, "-I", "-B", "-u", "-m", "agentkit.netproxy", "host", "--socket", str(socket_path),
@@ -595,6 +601,165 @@ def _git(root: Path, *args, check=True, env=None) -> str:
     if check and r.returncode != 0:
         raise AKError(f"git {' '.join(args[:2])} failed", r.stderr.strip()[-300:], "agentkit doctor")
     return r.stdout
+
+
+# ------------------------------------------------- P0-A: trusted host git on worktrees
+#
+# A worker can write its own worktree, so `<wt>/.git` (a gitfile) and
+# `.git/worktrees/<id>/commondir` are worker-controlled. Host-side git must never follow
+# them: a rewritten gitfile can point at an attacker directory whose config sets
+# core.fsmonitor (or hooks) and the host would execute the worker's command. `trusted_git`
+# pins --git-dir/--work-tree from the repository root, disables the config knobs that run
+# commands, and refuses when the two files no longer say what `git worktree add` wrote.
+
+_TRUSTED_GIT_CONFIG = ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat")
+
+
+def _git_common_dir(root: Path) -> Path:
+    """The shared git dir for `root`, from the root only (never from a worktree's `.git` file)."""
+    root = Path(root).resolve()
+    dotgit = root / ".git"
+    if dotgit.is_dir():
+        return dotgit
+    out = _git(root, "rev-parse", "--git-common-dir", check=False).strip()
+    if out:
+        p = Path(out)
+        return p if p.is_absolute() else root / p
+    return dotgit
+
+
+def _worktree_admin_dir(root: Path, tid: str) -> Path:
+    """`<common>/worktrees/<tid>` computed from the repo root, never from the worktree."""
+    return _git_common_dir(root) / "worktrees" / tid
+
+
+def _worktree_path(root: Path, tid: str) -> Path:
+    return Path(root).resolve() / ".agentkit" / "worktrees" / tid
+
+
+def _trusted_git_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"})
+    return env
+
+
+def _trusted_git_argv(root: Path, wt: Path, *args) -> list:
+    # --git-dir and --work-tree both come from `root`; -C <wt> only fixes pathspec resolution
+    # (a `git add -- <path>` must be relative to the worktree, not to the manager's cwd).
+    wt = Path(wt).resolve()
+    argv = ["git", "-C", str(wt), f"--git-dir={_worktree_admin_dir(root, wt.name)}", f"--work-tree={wt}"]
+    for item in _TRUSTED_GIT_CONFIG:
+        argv += ["-c", item]
+    return argv + list(args)
+
+
+def _read_redirect_line(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _check_worktree_admin(root: Path, wt: Path) -> Path:
+    """Refuse (AK-GIT-REDIRECT) unless the worktree's `.git` and its commondir still match create."""
+    tid = wt.name
+    admin = _worktree_admin_dir(root, tid)
+    line = _read_redirect_line(wt / ".git")
+    if line is None:
+        raise AKError("task worktree has no .git file", f"{wt / '.git'} is missing or unreadable",
+                      "agentkit task clean <id>; re-dispatch the task", code="AK-GIT-REDIRECT")
+    if not line.startswith("gitdir:"):
+        raise AKError("task worktree .git file was rewritten", "it is not the 'gitdir: <admin dir>' file that created it",
+                      "the worktree's git link was tampered with; do not trust this task's changes",
+                      code="AK-GIT-REDIRECT")
+    target = line[len("gitdir:"):].strip()
+    resolved = Path(target) if os.path.isabs(target) else (wt / target)
+    try:
+        ok = resolved.resolve() == admin.resolve()
+    except OSError:
+        ok = False
+    if not ok:
+        raise AKError("task worktree .git file redirects elsewhere", f"it points at {target!r}, not this task's admin dir",
+                      "the worktree's git link was tampered with; do not trust this task's changes",
+                      code="AK-GIT-REDIRECT")
+    common = _git_common_dir(root)
+    line = _read_redirect_line(admin / "commondir")
+    if line is None:
+        raise AKError("task worktree has no commondir", f"{admin / 'commondir'} is missing or unreadable",
+                      "agentkit task clean <id>; re-dispatch the task", code="AK-GIT-REDIRECT")
+    try:
+        ok = (admin / line).resolve() == common.resolve()
+    except OSError:
+        ok = False
+    if not ok:
+        raise AKError("task worktree commondir was rewritten", f"it points at {line!r}, not the repository's git dir",
+                      "the worktree's git link was tampered with; do not trust this task's changes",
+                      code="AK-GIT-REDIRECT")
+    return admin
+
+
+def _run_git(argv: list, env: Optional[dict], raw: bool = False):
+    """The one spawn site behind trusted_git/trusted_git_any/git_invocation (P0-A)."""
+    return subprocess.run(argv, capture_output=True, text=not raw, timeout=120, env=env)
+
+
+def _raise_git(args, r):
+    err = r.stderr.decode("utf-8", "replace") if isinstance(r.stderr, bytes) else r.stderr
+    raise AKError(f"git {' '.join(args[:2])} failed", err.strip()[-300:], "agentkit doctor")
+
+
+def trusted_git(root: Path, wt: Path, *args, check=True, raw=False):
+    """Host-side git on a worker worktree: git-dir pinned from `root`, fsmonitor/hooks off.
+
+    Raises AK-GIT-REDIRECT when the worktree's `.git` file or commondir no longer match what
+    `git worktree add` wrote (the P0-A redirect). Returns str normally, bytes when raw=True.
+    """
+    _check_worktree_admin(root, wt)
+    r = _run_git(_trusted_git_argv(root, wt, *args), _trusted_git_env(), raw=raw)
+    if check and r.returncode != 0:
+        _raise_git(args, r)
+    return r.stdout
+
+
+def trusted_root_for(wt: Path) -> Optional[Path]:
+    """The repo root when `wt` looks like `<root>/.agentkit/worktrees/<id>`, else None."""
+    try:
+        wt = wt.resolve()
+    except OSError:
+        return None
+    if wt.parent.name == "worktrees" and wt.parent.parent.name == ".agentkit":
+        return wt.parent.parent.parent
+    return None
+
+
+def trusted_git_any(wt: Path, *args, check=True, raw=False):
+    """trusted_git for a task worktree, plain `git -C` for any other tree (host repo, verify copy)."""
+    argv, genv = git_invocation(wt, *args)
+    r = _run_git(argv, genv, raw=raw)
+    if check and r.returncode != 0:
+        _raise_git(args, r)
+    return r.stdout
+
+
+def git_invocation(wt: Path, *args) -> tuple[list, Optional[dict]]:
+    """(argv, env) for a host-side git read on `wt`.
+
+    For a dispatch worktree (a path under `<root>/.agentkit/worktrees/<id>` that `git worktree
+    add` registered) this is the trusted form: git-dir pinned from the repo root, fsmonitor /
+    hooks / pager disabled, and AK-GIT-REDIRECT when the git link was rewritten. Every other
+    tree keeps plain `git -C` but still gets the same command-running config off, so a path the
+    worker re-created as a fresh repo cannot make git run its config either.
+    """
+    root = trusted_root_for(wt)
+    resolved = wt.resolve() if root is not None else wt
+    if root is None or not _worktree_admin_dir(root, resolved.name).is_dir():
+        # not a worktree this manager registered: pin nothing, but never honour its config
+        argv = ["git", "-C", str(wt)]
+        for item in _TRUSTED_GIT_CONFIG:
+            argv += ["-c", item]
+        return argv + list(args), None
+    _check_worktree_admin(root, resolved)
+    return _trusted_git_argv(root, resolved, *args), _trusted_git_env()
 
 
 def _ensure_state_ignored(root: Path):
@@ -2205,9 +2370,9 @@ def task_flags(root: Path, t: dict, wt: Path, changes: dict, checks: list, verdi
         outside = sorted(p for p in changes if not _allowed(p, allow))
         if outside:
             flags.append({"flag": "outside_allow", "paths": outside[:3]})
-    head = _git(wt, "rev-parse", "HEAD", check=False).strip()
+    head = trusted_git_any(wt, "rev-parse", "HEAD", check=False).strip()
     if head and head != base:
-        flags.append({"flag": "worker_committed", "paths": [_git(wt, "log", "--oneline", "-1", check=False).strip()[:60]]})
+        flags.append({"flag": "worker_committed", "paths": [trusted_git_any(wt, "log", "--oneline", "-1", check=False).strip()[:60]]})
     escapes = []
     rw = wt.resolve()
     for p in changes:
@@ -3077,13 +3242,15 @@ def task_diff(ctx: Ctx, tid: str, offset: int = 0) -> Result:
     wt = ctx.root / t["worktree"]
     if not wt.exists():
         raise AKError("task worktree is gone", "it was cleaned", "agentkit task create ... to run again", code="AK-TASK-STATE")
-    r = subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", t["base"], "--"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    # P0-A: trusted form on a worker worktree (pinned git-dir; refuses a rewritten `.git`/commondir)
+    argv, genv = git_invocation(wt, "diff", "--no-ext-diff", t["base"], "--")
+    r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=120, env=genv)
     if r.returncode != 0:
         raise AKError("git diff failed", r.stderr[-300:], "agentkit doctor", code="AK-GIT")
     lines = r.stdout.splitlines()
-    untracked = subprocess.run(["git", "-C", str(wt), "ls-files", "--others", "--exclude-standard", "-z"],
-                               capture_output=True, timeout=60).stdout.split(b"\0")
+    argv, genv = git_invocation(wt, "ls-files", "--others", "--exclude-standard", "-z")
+    untracked = subprocess.run(argv, capture_output=True, timeout=60, env=genv).stdout.split(b"\0")
     for raw in untracked:
         if not raw:
             continue
@@ -3189,9 +3356,9 @@ class ExternalBrakeObserver:
     def _changed_files(self) -> list:
         """Changed + untracked worktree paths (simplest option: ``git status --porcelain``)."""
         try:
-            r = subprocess.run(["git", "-C", str(self.wt), "status", "--porcelain", "-z",
-                                "--untracked-files=all"], capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
+            argv, genv = git_invocation(self.wt, "status", "--porcelain", "-z", "--untracked-files=all")
+            r = _run_git(argv, genv, raw=True)  # P0-A: trusted form / refusal on a redirected git link
+        except (OSError, subprocess.SubprocessError, AKError):
             return []
         if r.returncode != 0:
             return []
@@ -3332,8 +3499,8 @@ def _land_task_changes(root: Path, t: dict) -> Optional[str]:
     wt = root / wt_rel
     if not wt.is_dir():
         return None
-    head = _git(wt, "rev-parse", "HEAD", check=False).strip()
-    base_sha = _git(wt, "rev-parse", str(base), check=False).strip()
+    head = trusted_git(root, wt, "rev-parse", "HEAD", check=False).strip()
+    base_sha = trusted_git(root, wt, "rev-parse", str(base), check=False).strip()
     if not head or not base_sha or head != base_sha:
         return None
     changes = V._git_changes(wt, base_sha, V._declared_links(root), root)
@@ -3343,16 +3510,16 @@ def _land_task_changes(root: Path, t: dict) -> Optional[str]:
     present = [p for p in paths if (wt / p).exists() or (wt / p).is_symlink()]
     missing = [p for p in paths if p not in present]
     if present:
-        _git(wt, "add", "-A", "--", *present)
+        trusted_git(root, wt, "add", "-A", "--", *present)
     if missing:
         # Deleted paths: `git add -A -- <path>` fatals with 'pathspec did not
         # match' when the worker already staged the deletion (git rm); staging
         # the deletion via rm --cached covers both staged and unstaged cases.
-        _git(wt, "rm", "-q", "--cached", "--ignore-unmatch", "--", *missing)
+        trusted_git(root, wt, "rm", "-q", "--cached", "--ignore-unmatch", "--", *missing)
     goal = " ".join(str(t.get("goal_original") or t.get("goal") or "").split())[:72].rstrip(": ")
-    _git(wt, "-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost",
-         "commit", "-q", "-m", f"agentkit task {t['id']}: {goal}" if goal else f"agentkit task {t['id']}")
-    return _git(wt, "rev-parse", "HEAD", check=False).strip() or None
+    trusted_git(root, wt, "-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost",
+                "commit", "-q", "-m", f"agentkit task {t['id']}: {goal}" if goal else f"agentkit task {t['id']}")
+    return trusted_git(root, wt, "rev-parse", "HEAD", check=False).strip() or None
 
 
 def _task_receipt(root: Path, t: dict) -> Optional[dict]:

@@ -928,9 +928,12 @@ def _worktree_diff(wt: Path, base: str) -> str:
     if not base or not wt.is_dir():
         return ""
     try:
-        r = subprocess.run(["git", "-C", str(wt), "diff", "--no-ext-diff", base, "--"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-    except (OSError, subprocess.SubprocessError):
+        from .tasks import git_invocation
+
+        argv, genv = git_invocation(wt, "diff", "--no-ext-diff", base, "--")  # P0-A: trusted on a task worktree
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, env=genv)
+    except (OSError, subprocess.SubprocessError, AKError):
         return ""
     return (r.stdout or "")[:DIFF_CHARS] if r.returncode == 0 else ""
 
@@ -2280,7 +2283,11 @@ def enforce_readonly(root: Path, tid: str) -> Optional[str]:
         return None
     from . import verify as V  # the same change set the independent verifier re-runs
 
-    changes = V._git_changes(wt, t["base"])
+    try:
+        changes = V._git_changes(wt, t["base"])
+    except AKError:
+        # P0-A: a rewritten `.git`/commondir is a scope violation, not a measurement failure.
+        return "readonly_violation: worktree git link redirected"
     if not changes:
         return None
     return "readonly_violation: " + ", ".join(sorted(changes)[:3])

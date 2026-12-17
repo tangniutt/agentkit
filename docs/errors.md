@@ -55,6 +55,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-SANDBOX-UNAVAILABLE` | bubblewrap could not start the isolated worker | agentkit doctor; use a Linux host that permits the full bubblewrap launch |
 | `AK-TASK-WAITING` | worker is waiting for a supervisor answer | agentkit task answer ID 'answer' |
 | `AK-GIT` | a git command failed | agentkit doctor |
+| `AK-GIT-REDIRECT` | a task worktree's .git file or commondir no longer matches what create wrote | do not trust this task: clean it and re-dispatch; the worker may have tampered with its git link |
 | `AK-DISK-FULL` | not enough free disk space | agentkit task clean --all |
 | `AK-LOGS-UNKNOWN` | no events for that run / task id | ids are in error.run, task ids in task status |
 | `AK-MODEL-UNAVAILABLE` | model endpoint overloaded / server error (500/502/503) after 2 retries | re-submit later or use another model |

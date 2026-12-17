@@ -17,6 +17,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+from .core import AKError
 from .tokens import estimate
 
 _STEP_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•]|\[[ xX]\])\s*(.+)$")
@@ -24,12 +25,16 @@ _FAIL_RE = re.compile(r"(error|failed|failure|traceback|assert|exit [1-9]|exit_c
 
 
 def _changed(wt: Path, base: str) -> list:
+    from .tasks import git_invocation  # P0-A: trusted form when `wt` is a task worktree
+
     try:
-        out = subprocess.run(["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=60).stdout
-        committed = subprocess.run(["git", "-C", str(wt), "diff", "--name-only", base, "--"], capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace", timeout=60).stdout
-    except (OSError, subprocess.SubprocessError):
+        argv, genv = git_invocation(wt, "status", "--porcelain", "--untracked-files=all")
+        out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=60, env=genv).stdout
+        argv, genv = git_invocation(wt, "diff", "--name-only", base, "--")
+        committed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=60, env=genv).stdout
+    except (OSError, subprocess.SubprocessError, AKError):
         return []
     files = [ln[3:].strip() for ln in out.splitlines() if ln[3:].strip()] + [ln.strip() for ln in committed.splitlines()]
     return [f for f in dict.fromkeys(files) if not f.startswith(".agentkit")][:30]
