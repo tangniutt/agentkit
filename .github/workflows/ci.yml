@@ -9,6 +9,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.10", "3.12"]
     steps:
@@ -17,10 +18,20 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: sudo apt-get install -y ripgrep bubblewrap
+      # Ubuntu 24.04 AppArmor restricts unprivileged userns, which bubblewrap needs.
+      # Lift it when the knob exists; older runners simply do not have it.
+      - name: Allow unprivileged user namespaces (bubblewrap)
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "kernel.apparmor_restrict_unprivileged_userns absent; nothing to do"
+          fi
       - run: pip install -e .[dev]
       - run: pytest -q
 
   release:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

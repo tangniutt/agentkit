@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.46 — 2026-12-17
+CI: release job needs test; fail-fast false; lift Ubuntu 24.04 userns restriction for bubblewrap. Named non-bwrap failures tracked separately.
+
 ## 0.3.45 — 2026-12-17
 P0-A git fsmonitor: trusted_git() for host-side worktree git (explicit git-dir, fsmonitor/hooks disabled, no global config), refuse redirected .git/commondir, sandbox binds own worktree admin dir only. 12 regression tests.
 
