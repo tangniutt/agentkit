@@ -69,8 +69,13 @@ class AK:
 
 
 def git(cwd, *args):
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True,
-                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    # A worker shell (this suite run inside a task) exports GIT_CONFIG_* pointing at the
+    # guard-hooks dir whose pre-commit always refuses; those are for the product's worker
+    # processes, not for the fixtures that build the test repo. Drop them so `git commit`
+    # works wherever the suite runs.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=env)
 
 
 def pytest_collection_modifyitems(items):

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.48 — 2026-12-18
+CI failures root cause: jailed end-of-run verify could not `git worktree add` (repo read-only in sandbox) so tasks ended done/invalid with no summary; verify now materializes clean tree via read-tree+checkout-index inside jail. Zero-change guard skips brake/error endings; readonly goal regex adds inspect; test conftest drops GIT_CONFIG_* guard env. 4 new tests.
+
 ## 0.3.47 — 2026-12-18
 P1 security: accept harvest out-of-process (no target-repo import in host); stored-script hash anchored outside script dir; verify strips credential env in all modes, dead policy_check_env removed; sensitive-path gaps closed. 26 tests.
 

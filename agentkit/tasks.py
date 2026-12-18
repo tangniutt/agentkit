@@ -53,7 +53,7 @@ from .protocol import SandboxStatus
 from .redact import redact, register_secret
 
 VERDICT_CODES = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID", "needs_review": "AK-VERIFY-SUSPICIOUS"}
-_READONLY_GOAL = re.compile(r"\b(investigate|explain|find|analyse|analyze|describe|report|summarise|summarize|audit|review)\b", re.I)
+_READONLY_GOAL = re.compile(r"\b(investigate|inspect|explain|find|analyse|analyze|describe|report|summarise|summarize|audit|review)\b", re.I)
 TERMINAL = {"done", "failed", "stopped", "cancelled", "interrupted", "paused"}
 RESUMABLE = {"paused", "interrupted", "stopped"}
 ACTIVE = {"running", "verifying"}
@@ -706,6 +706,35 @@ def _run_git(argv: list, env: Optional[dict], raw: bool = False):
 def _raise_git(args, r):
     err = r.stderr.decode("utf-8", "replace") if isinstance(r.stderr, bytes) else r.stderr
     raise AKError(f"git {' '.join(args[:2])} failed", err.strip()[-300:], "agentkit doctor")
+
+
+def _materialize_tree(root: Path, base: str, dest: Path, index: Path, reset: bool = False) -> None:
+    """Write the tree at ``base`` into ``dest`` without registering a git worktree.
+
+    The verifier usually adds a detached worktree, but a sandboxed worker's jail binds the
+    repository read-only (P0-A binds only the task's own admin dir), so ``git worktree add``
+    inside that jail cannot create ``.git/worktrees/<name>`` and every jailed verification
+    failed with ``could not create directory of '.git/worktrees/wt': Read-only file system``
+    -- the task then ended ``done``/``invalid`` with no report. read-tree + checkout-index
+    write only ``dest`` (the jail's writable tmp dir) and a scratch index, so the same clean
+    base tree is built without touching the repository at all.
+    """
+    if reset:
+        for child in list(dest.iterdir()):
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    dest.mkdir(parents=True, exist_ok=True)
+    env = _trusted_git_env()
+    env["GIT_INDEX_FILE"] = str(index)
+    head = ["git", f"--git-dir={_git_common_dir(root)}", f"--work-tree={dest}"]
+    for item in _TRUSTED_GIT_CONFIG:
+        head += ["-c", item]
+    for args in (("read-tree", base), ("checkout-index", "-a", "-f", "-q")):
+        r = _run_git(head + list(args), env)
+        if r.returncode != 0:
+            _raise_git(args, r)
 
 
 def trusted_git(root: Path, wt: Path, *args, check=True, raw=False):
@@ -2694,6 +2723,20 @@ def _verify_jail_prefix(cfg: dict, root: Path, t: dict, worktree: Path) -> Optio
         return None
 
 
+def _prepare_clean_tree(root: Path, clean: Path, base: str, tmp: Path) -> str:
+    """The verification tree at `base`: a detached git worktree when the repository is writable.
+
+    Inside the worker's jail (``AGENTKIT_SANDBOX``: the end-of-run verify) the repository is
+    read-only, so registering a worktree is impossible -- the tree is checked out directly
+    instead. Returns ``"worktree"`` when the repository registered it, else ``"checkout"``.
+    """
+    if not os.environ.get("AGENTKIT_SANDBOX"):
+        _git(root, "worktree", "add", "-q", "--detach", "--force", str(clean), base)
+        return "worktree"
+    _materialize_tree(root, base, clean, tmp / "verify-index")
+    return "checkout"
+
+
 def verify_task(root: Path, tid: str) -> dict:
     """Independent verification: copy the worker's diff onto a fresh worktree at the base commit
     and re-run the checks there. The worker's own claim is never consulted."""
@@ -2736,6 +2779,7 @@ def verify_task(root: Path, tid: str) -> dict:
     static_flags = V.sensitive_flag(changes)
     checks = []
     baseline_checks = []
+    clean_kind = None
     baseline_required = bool((t.get("acceptance") or {}).get("baseline_must_fail", True))
     try:
         if static_flags:
@@ -2753,7 +2797,7 @@ def verify_task(root: Path, tid: str) -> dict:
                           "now (or this process is already inside another jail)",
                           "agentkit doctor; install bubblewrap, or re-dispatch the task", code="AK-SANDBOX-UNAVAILABLE")
         else:
-            _git(root, "worktree", "add", "-q", "--detach", "--force", str(clean), base)
+            clean_kind = _prepare_clean_tree(root, clean, base, tmp)
             # dependency detection on the pristine tree (before the worker's changes are applied)
             deps_snapshot = {c: V._check_paths(c, clean) for c in t.get("checks") or []}
             log_dir = root / ".agentkit" / "logs"
@@ -2762,8 +2806,11 @@ def verify_task(root: Path, tid: str) -> dict:
                 V.link_declared(root, clean, declared)  # baseline must resolve dependencies too
                 baseline_checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env,
                                                prefix=jail)
-                _git(clean, "reset", "--hard", base)
-                _git(clean, "clean", "-fdx")
+                if clean_kind == "worktree":
+                    _git(clean, "reset", "--hard", base)
+                    _git(clean, "clean", "-fdx")
+                else:
+                    _materialize_tree(root, base, clean, tmp / "verify-index", reset=True)
             for rel, st in changes.items():
                 src, dst = wt / rel, clean / rel
                 if st == "D":
@@ -2779,8 +2826,9 @@ def verify_task(root: Path, tid: str) -> dict:
             checks = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env,
                                   prefix=jail) if t.get("checks") else []
     finally:
-        subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(clean)], capture_output=True)
-        subprocess.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True)
+        if clean_kind == "worktree":
+            subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(clean)], capture_output=True)
+            subprocess.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
         if check_home is not None:
             shutil.rmtree(check_home, ignore_errors=True)
@@ -3669,6 +3717,15 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
     verdict = str(rep.get("verdict") or t.get("verdict") or "")
     if str(t.get("stopped") or "") == "budget":
         return None  # an exhausted budget is the manager's decision, not a zero-edit accident
+    # Only a run that ended on its OWN terms is the evidence shape this guard was built for.
+    # A brake/cancel (`stopped`) or a worker-side error (invalid key, malformed calls, crash)
+    # already decided the outcome; a steering brief cannot fix any of them, and retrying them
+    # would duplicate the auto-retry handoff (which owns stop-driven retries). AK-VERIFY-FAIL
+    # is the verifier's own code for the unchanged tree, not a worker error.
+    ended = {**t, **(final_fields or {})}
+    end_code = str(ended.get("error_code") or "")
+    if str(ended.get("stopped") or "") or (end_code and end_code != "AK-VERIFY-FAIL"):
+        return None
     # Only a write worker is expected to edit; an explore/review/readonly helper exiting with
     # no diff is its normal result (the zero-edit brake uses the same role gate).
     if str(t.get("dispatch_role") or "write") != "write":
