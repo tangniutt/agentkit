@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1634 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4959 tokens).
+JSON form: `agentkit manual` (overview, ~1642 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4967 tokens).
 
 ## Quick start (supervisor)
 
@@ -32,7 +32,7 @@ JSON form: `agentkit manual` (overview, ~1634 tokens), `agentkit manual <command
 - workers cannot commit/push; you merge
 - scripts: --script grant; unverified refused
 - money: --budget-tokens/usd/minutes; usd needs --price-in/out
-- language: chat=user; records English
+- language: chat=user; records English; task create --goal-summary-en
 - decision: off; advisory
 
 ## Recovering from common errors

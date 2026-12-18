@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.49 — 2026-12-19
+CI tail part 1: manual overview back under hard cap; eval corpus seed regenerated and reproducible; CI checkout fetches full history+tags so seed tests can reproduce from git history. 3 new tests.
+
 ## 0.3.48 — 2026-12-18
 CI failures root cause: jailed end-of-run verify could not `git worktree add` (repo read-only in sandbox) so tasks ended done/invalid with no summary; verify now materializes clean tree via read-tree+checkout-index inside jail. Zero-change guard skips brake/error endings; readonly goal regex adds inspect; test conftest drops GIT_CONFIG_* guard env. 4 new tests.
 

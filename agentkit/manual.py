@@ -296,7 +296,7 @@ SAFETY = [
     "workers cannot commit/push; you merge",
     "scripts: --script grant; unverified refused",
     "money: --budget-tokens/usd/minutes; usd needs --price-in/out",
-    "language: chat=user; records English",
+    "language: chat=user; records English; task create --goal-summary-en",
     "decision: off; advisory",
 ]
 
