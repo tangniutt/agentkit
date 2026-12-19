@@ -343,12 +343,14 @@ class ChatClient:
         return data
 
     def chat(self, messages: list, tools: Optional[list] = None, timeout: Optional[float] = None,
-             max_tokens: Optional[int] = None) -> dict:
+             max_tokens: Optional[int] = None, reasoning_effort: Optional[str] = None) -> dict:
         # defence in depth (M-17): nothing that looks like a secret, or equals a configured key, leaves in the body
         payload: dict = {"model": self.spec.model_id, "messages": redact(messages)}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         max_tokens = max_tokens or self.spec.max_tokens
         if max_tokens:
             payload["max_tokens"] = max_tokens
