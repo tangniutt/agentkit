@@ -55,6 +55,7 @@ from .redact import redact, register_secret
 VERDICT_CODES = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID", "needs_review": "AK-VERIFY-SUSPICIOUS"}
 _READONLY_GOAL = re.compile(r"\b(investigate|inspect|explain|find|analyse|analyze|describe|report|summarise|summarize|audit|review)\b", re.I)
 TERMINAL = {"done", "failed", "stopped", "cancelled", "interrupted", "paused"}
+EFFORTS = ("low", "medium", "high")
 RESUMABLE = {"paused", "interrupted", "stopped"}
 ACTIVE = {"running", "verifying"}
 STATUS_CHARS = 400  # < 100 tokens
@@ -920,10 +921,13 @@ def selected_worker_env(cfg: dict, backend: str, model: str, *, include_secret: 
 
 
 def content_hash(goal, checks, allow, model, tier, budget, base, baseline_must_fail=True, backend="builtin",
-                 attachments=None) -> str:
+                 attachments=None, effort="") -> str:
     image_specs = [(item.get("sha256"), item.get("mime"), item.get("bytes")) for item in attachments or []]
-    blob = json.dumps([goal.strip(), list(checks), sorted(allow), model, tier, budget, base, baseline_must_fail,
-                       backend, image_specs], sort_keys=True)
+    parts = [goal.strip(), list(checks), sorted(allow), model, tier, budget, base, baseline_must_fail,
+             backend, image_specs]
+    if effort:  # unset keeps the historical hash byte-for-byte (no dedupe change for old tasks)
+        parts.append(effort)
+    blob = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
@@ -1670,6 +1674,10 @@ def create(ctx: Ctx, a, **extra) -> dict:
     if max_rounds is not None and (isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1):
         raise AKError("max_rounds must be an integer >= 1", "omit --max-rounds for no cap",
                       "agentkit task create --help", code="AK-USAGE")
+    effort = getattr(a, "effort", None)
+    if effort is not None and effort not in EFFORTS:
+        raise AKError(f"effort must be one of {', '.join(EFFORTS)}", "omit --effort to keep the backend default",
+                      "agentkit task create --help", code="AK-USAGE")
     budget = {"tokens": a.budget_tokens or (cfg.get("worker") or {}).get("budget_tokens") or 0,
               "usd": a.budget_usd or (cfg.get("worker") or {}).get("budget_usd") or 0,
               "minutes": a.budget_minutes or (cfg.get("worker") or {}).get("budget_minutes") or 30}
@@ -1700,7 +1708,7 @@ def create(ctx: Ctx, a, **extra) -> dict:
     if packed_mounts and (skills_meta or docs_meta):  # mounts are not in the goal text: keep them in the dedup hash
         hash_goal += "\n" + json.dumps([skills_meta, docs_meta], sort_keys=True)
     h = content_hash(hash_goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
-                     backend, attachment_specs)
+                     backend, attachment_specs, effort or "")
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
     acceptance_sha256 = _acceptance_sha(acceptance)
     warnings = []
@@ -1767,6 +1775,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
         }
         if max_rounds is not None:
             t["max_rounds"] = max_rounds
+        if effort:
+            t["effort"] = effort
         if skills_meta:
             t["skills"] = skills_meta
         if docs_meta:
@@ -1825,6 +1835,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
         out["queue_pos"] = qp
     if backend != "builtin":
         out["backend"] = backend
+    if t.get("effort"):
+        out["effort"] = t["effort"]
     if mcp_grants:
         out["mcp_grants"] = [grant["server"] for grant in mcp_grants]
     if script_grants:
@@ -2893,6 +2905,8 @@ def verify_task(root: Path, tid: str) -> dict:
         report["hint"] = "a check command is missing or broken; fix the check command or install the missing tool — this is not a code failure"
     if t.get("stopped"):
         report["stopped"] = t["stopped"]
+    if t.get("effort"):
+        report["effort"] = t["effort"]
     if t.get("max_rounds"):
         prior_rounds = int((t.get("prior") or {}).get("rounds") or 0)
         report["max_rounds"] = int(t["max_rounds"])
@@ -3159,6 +3173,8 @@ def compact_status(root: Path, t: dict) -> dict:
         s["verdict"] = t["verdict"]
     if t.get("stopped"):
         s["stopped"] = t["stopped"]
+    if t.get("effort"):
+        s["effort"] = t["effort"]
     s["rounds"] = t.get("rounds", 0)
     if t.get("max_rounds"):
         prior_rounds = int((t.get("prior") or {}).get("rounds") or 0)
@@ -3234,7 +3250,7 @@ def compact_report(rep: dict) -> tuple:
     base = {k: rep[k] for k in ("verdict", "changed", "suspicious", "cost", "baseline") if k in rep}
     base["checks"] = checks
     base = {k: base[k] for k in ("verdict", "checks", "baseline", "changed", "suspicious", "cost") if k in base}
-    head = {k: rep[k] for k in ("task", "status", "stopped", "max_rounds", "segment_rounds", "sandbox", "sandbox_network", "receipt") if rep.get(k) is not None and rep.get(k) != ""}
+    head = {k: rep[k] for k in ("task", "status", "stopped", "effort", "max_rounds", "segment_rounds", "sandbox", "sandbox_network", "receipt") if rep.get(k) is not None and rep.get(k) != ""}
     tail = {k: str(rep[k])[:80] for k in ("why",) if rep.get(k)}
     if rep.get("claim_untrusted") and rep.get("verdict") != "pass":
         tail["claim_untrusted"] = str(rep["claim_untrusted"])[:80]
@@ -3807,6 +3823,10 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
         prior = {"tokens_in": t.get("tokens_in", t.get("tokens", 0)), "tokens_out": t.get("tokens_out", 0),
                  "usd": t.get("usd", 0.0), "rounds": t.get("rounds", 0), "worker_s": t.get("worker_s", 0),
                  "credits": t.get("credits", 0.0), "round_details": t.get("round_details") or []}
+        # The record is still in the machine's `verifying` state (the runner wrote the terminal
+        # fields directly without a transition); record the refused run first so the requeue is
+        # a legal failed -> queued edge instead of a refused verifying -> queued write.
+        _enter(t, SM.FAILED, reason="zero-change failed run")
         _enter(t, SM.QUEUED, reason="zero-change auto-resume: the run changed no file and its check failed")
         for k in ("verdict", "ended", "error_code", "component", "stopped", "claim", "worker_status", "pid",
                   "started", "stopped_at", "stop_requested_at", "last_step"):
@@ -3816,9 +3836,15 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
         # The finished run closed its credential binding; a resume rebinds before it can dispatch
         # (resume() does the same). Without this the queued task fails as AK-CONFIG.
         try:
-            t.update(_bind_task_credential(t, cfg if cfg is not None else load_config(root),
-                                           str(t.get("backend") or "builtin"), str(t.get("model") or ""), root,
-                                           str(t.get("backend_session") or "")))
+            gcfg = cfg if cfg is not None else load_config(root)
+            gbackend = str(t.get("backend") or "builtin")
+            gmodel = str(t.get("model") or "")
+            # Only a manager-side caller (with the credential environment present) may rebind.
+            # Inside the worker process the key env is scrubbed, so binding here would compute
+            # "no descriptor" and wipe the still-active binding the next dispatch needs.
+            if _credential_descriptor(gcfg, gbackend, gmodel, root):
+                t.update(_bind_task_credential(t, gcfg, gbackend, gmodel, root,
+                                               str(t.get("backend_session") or "")))
         except Exception:  # noqa: BLE001 -- a keyless setup has nothing to bind
             pass
         save(root, t)
@@ -3828,10 +3854,14 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
                                          verdict=verdict, zero_change_resumes=decision["zero_change_resumes"])
     except Exception:  # noqa: BLE001 -- the event must never break the guard
         pass
-    try:
-        schedule(root)
-    except Exception:
-        pass
+    # A worker process cannot dispatch (its environment is scrubbed and it is already inside
+    # the sandbox); the manager-side scheduler that is polling `task wait`/`status` picks the
+    # requeued task up. Calling schedule() from here marked it AK-SANDBOX-UNAVAILABLE.
+    if not os.environ.get(WORKER_TASK_ENV):
+        try:
+            schedule(root)
+        except Exception:
+            pass
     return {"id": tid, "event": ZERO_CHANGE_EVENT, "verdict": verdict,
             "zero_change_resumes": decision["zero_change_resumes"]}
 
@@ -4207,6 +4237,10 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
                                                  or requested_max_rounds < 1):
             raise AKError("max_rounds must be an integer >= 1", "omit --max-rounds to keep the current cap",
                           "agentkit task resume --help", code="AK-USAGE")
+        requested_effort = getattr(a, "effort", None)
+        if requested_effort is not None and requested_effort not in EFFORTS:
+            raise AKError(f"effort must be one of {', '.join(EFFORTS)}", "omit --effort to keep the current effort",
+                          f"agentkit task {command} --help", code="AK-USAGE")
         budget = dict(t.get("budget") or {})
         for k, v in (("tokens", a.budget_tokens), ("usd", a.budget_usd), ("minutes", a.budget_minutes)):
             if v:
@@ -4268,6 +4302,8 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
                  resumed_from=prev, reason=None)
         if requested_max_rounds is not None:
             t["max_rounds"] = requested_max_rounds
+        if requested_effort is not None:
+            t["effort"] = requested_effort
         # Stall slice (4): a resume is never unchanged. A task that stopped on its budget gets
         # an explicit steer on the record (goal + steering), so the next segment starts from a
         # changed state instead of replaying the plan that exhausted the budget.
@@ -4298,6 +4334,8 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
     schedule(root)
     t = load(root, tid)
     out = {"id": tid, "status": t["status"], "resumes": t["resumes"]}
+    if t.get("effort"):
+        out["effort"] = t["effort"]
     if switched:
         out.update({"handoff": True, "from_model": old_model, "to_model": model_name,
                     "from_backend": old_backend, "to_backend": target_backend, "handoffs": t["handoffs"]})
