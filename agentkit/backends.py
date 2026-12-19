@@ -1802,6 +1802,9 @@ class ClaudeCodeBackend:
             args += ["--allowedTools", allowed]
         if model:
             args += ["--model", model]
+        effort = str(self.task.get("effort") or "").strip()
+        if effort in ("low", "medium", "high"):
+            args += ["--effort", effort]
         # S4/S7: the isolation flags are the gate's output, not this backend's habit. With no
         # MCP grant the CLI is still strict -- otherwise the user's own servers (a hosting
         # platform's injected server in ~/.claude.json) load and kill a task nobody granted
