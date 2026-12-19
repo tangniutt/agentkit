@@ -51,6 +51,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-TASK-STATE` | operation not allowed in the task's current state | agentkit task status ID |
 | `AK-STALL` | supervisor resume cap reached: the task stopped growing for too long | agentkit task report ID --details; narrow the goal or resume by hand |
 | `AK-SELF-ACCEPT` | a worker process tried to accept or reject a task (`AGENTKIT_WORKER_TASK` is set) | ask the manager/human to run agentkit task accept/reject outside the worker |
+| `AK-ACCEPT-SECRET` | the task's HMAC acceptance credential does not match this decision | do not edit task records; re-create the task if its acceptance MAC was tampered with |
 | `AK-MCP-UNKNOWN` | MCP server name is not in the project `[mcp_servers]` registry | add `[mcp_servers.NAME]` to .agentkit/config.toml, then re-dispatch |
 | `AK-SANDBOX-UNAVAILABLE` | bubblewrap could not start the isolated worker | agentkit doctor; use a Linux host that permits the full bubblewrap launch |
 | `AK-TASK-WAITING` | worker is waiting for a supervisor answer | agentkit task answer ID 'answer' |

@@ -3693,6 +3693,20 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
                       None, code="AK-SELF-ACCEPT")
     with locked(root):
         t = load(root, tid)
+        # HMAC isolation: the task record carries only manager-derived MACs. A worker that
+        # reads the record cannot change actor/decision or forge a new MAC; the secret lives
+        # in the manager home and is masked from the worker sandbox. Enrollment is one-time
+        # so pre-HMAC tasks stay decidable; a present-but-wrong MAC fails closed.
+        from . import acceptance as ACC
+        if ACC.enroll(root, t):
+            save(root, t)
+        if not ACC.verify(root, t, actor, accept):
+            raise AKError(f"task {tid} acceptance credential is invalid",
+                          "the decision MAC does not match the manager HMAC key; knowing the task "
+                          "record is not enough to accept or reject",
+                          "re-create the task if its acceptance record was tampered with",
+                          data={"actor": actor, "decision": "accept" if accept else "reject"},
+                          code="AK-ACCEPT-SECRET")
         landed = None
         verified = SM.verified_state(t)
         if accept:

@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.57）**：HMAC 验收隔离第三片：manager 在 `$AGENTKIT_HOME` 持有 HMAC key（不在仓库、不在 worker sandbox home），task 记录只存按 actor/决策派生的 MAC；`decide()` 在任何 accept/reject 前校验精确 MAC，worker 即使读到自己的任务记录也不能改任务、actor 或 accept/reject 目标。P0-B 的 `AGENTKIT_WORKER_TASK` 仍是第一道门；篡改/错误 MAC 以 `AK-ACCEPT-SECRET` 失败关闭，旧任务由 manager 一次性 enroll。新增真实 CLI 接受路径测试；错误码已登记；CLI 面未变，手册预算未抬高。
+
 **2026-12-19（0.3.56）**：0.3.55 真实 CI 修红（Linux 3.10/3.12 各 9 failed，Windows 非阻塞 red 不修）：project decision page 是 owner 规则，不再被 provenance 无记录门误伤，`constraints`/`rejected` must 页恢复；`applies_to` 命中任务类型的 procedure 即使 recall 未排名也算相关证据，正文恢复注入，真正未打分 procedure 仍只进 index；`curator_guard.py` 加入发布白名单；dispatch-seam pack 快照按新语义更新并点名旧快照错误（未打分条目曾占 L2）。无 CLI 面变化，手册预算未抬高。
 
 **2026-12-19（0.3.55）**：默认拒绝第二片（owner 选 A）：`tasks.decide()` 必须显式 actor，plan runner 用独立 `plan` actor 且只在 confirm-only/no_diff/checks 全过时走 `needs_review -> accepted` 窄边，state-event 记真实 actor；`frm` 只能收窄或恢复已记录 verdict，不能复活 rejected/terminal。provenance 一次性迁移 discoverable legacy 条目，迁移后无记录即 provisional，信任门默认拒绝；pack 信任门默认拒绝但豁免 index/snapshot，floor 记录 unscored/below-floor，未打分条目不能压过弱打分条目。curator guard 提升为产品模块并接入真实 `apply_proposal()`，flagged 动作被跳过并写原因，未验收任务生成的条目保持 provisional。新增 `tests/test_default_deny.py`，旧断言逐条点名修正；CLI 面未变，手册预算未抬高。本地相关测试通过；真实 Linux CI 待验。

@@ -42,7 +42,8 @@ def _task(root, tid="t123abc", verdict="pass", checks=None):
 
 
 @pytest.fixture
-def quiet(monkeypatch):
+def quiet(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTKIT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(tasks, "_land_task_changes", lambda *a, **k: None)
     monkeypatch.setattr(tasks, "learn", lambda *a, **k: None)
 

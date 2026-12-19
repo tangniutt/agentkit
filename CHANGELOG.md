@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.57 — 2026-12-20
+HMAC acceptance isolation (third slice): the manager keeps one HMAC key under `$AGENTKIT_HOME`, outside the repo and outside the worker sandbox home; each task record now carries only per-actor/per-decision MACs derived from that key. `decide()` verifies the exact MAC before any accept/reject, so a worker that can read its own task record cannot retarget a decision to another task, actor, or decision. P0-B's `AGENTKIT_WORKER_TASK` check remains first and unchanged. A wrong or tampered MAC fails closed with the registered `AK-ACCEPT-SECRET`; legacy task records are enrolled once by the manager. New tests cover manager accept, forged task records, worker env scrubbing, and the real CLI accept path. No CLI surface or manual budget change.
+
 ## 0.3.56 — 2026-12-19
 CI fix for 0.3.55: project decision pages are owner-controlled rules, so `_trust_of()` no longer treats them as unrecorded worker output; this restores the must-injected `constraints`/`rejected` pages. A procedure whose `applies_to` matches the task type now counts as relevance evidence when recall never ranked it, so its body still reaches the worker while truly unscored procedures remain index-only. `curator_guard.py` was added to the release module allowlist. The dispatch-seam pack snapshot was updated with an explicit reason: the old token count pinned an unscored entry as full L2, which is the exact default-allow defect removed in 0.3.55. No CLI surface or manual budget change.
 
