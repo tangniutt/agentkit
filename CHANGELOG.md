@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.62 — 2026-12-20
+Advisory fast checks (sixth slice, first low-priority item): `task create --fast-check CMD` is repeatable and stores manager-selected quick feedback checks on the task record. Builtin and all external worker prompts show them as `FAST CHECKS (advisory only; run these first, then ALL acceptance checks)`; no fast checks means the old prompt bytes are unchanged. Fast checks are permission-checked like acceptance checks, capped at eight, deduplicated, and never enter the acceptance hash, receipt, or verifier run. Independent verification still executes every frozen `--check`. Added `tests/test_fast_checks.py`; manual help wording was trimmed instead of raising the hard token caps.
+
 ## 0.3.61 — 2026-12-20
 Task-ranked code zone (fifth slice): `evidence.rank_with_scores()` exposes the real RRF fusion value, and `pack` can propose top-ranked code passages as a new `code` zone. The zone is explicit opt-in via `[pack] code_tokens > 0` (`code_top_k` defaults to 5); at the default zero budget the pack output, manifest and repository scan are unchanged. `config.py` and the arbiter's stable zone order know the new zone, and `tests/test_code_zone.py` pins default-off, rank ordering, top_k, manifest scoring and no must-item drift. No CLI surface or manual budget change; default-on still waits for the real-model benchmark.
 

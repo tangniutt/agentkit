@@ -24,7 +24,7 @@ from .executor import EXECUTOR, SpawnPolicy, cli_isolation
 from .pack import goal_text as goal_for
 from .protocol import BackendCapabilities
 from .redact import redact_text
-from .worker import Outcome
+from .worker import Outcome, fast_check_lines
 
 
 def codex_config(cfg: dict) -> dict:
@@ -837,6 +837,7 @@ class CodexBackend:
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
+            *fast_check_lines(task),
             "",
             "ALLOWED PATHS: " + (", ".join(task.get("allow") or []) or "(any)"),
             "",
@@ -1070,6 +1071,7 @@ class OpenCodeBackend:
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
+            *fast_check_lines(task),
             "",
             "ALLOWED PATHS: " + (", ".join(task.get("allow") or []) or "(any)"),
             "",
@@ -1376,6 +1378,7 @@ class QoderBackend:
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
+            *fast_check_lines(task),
             "",
             "ALLOWED PATHS: " + (", ".join(task.get("allow") or []) or "(any)"),
             "",
@@ -1661,6 +1664,7 @@ class ClaudeCodeBackend:
             "",
             "ACCEPTANCE CHECKS:",
             *[f"- {c}" for c in task.get("checks") or []],
+            *fast_check_lines(task),
             "",
             "ALLOWED PATHS: " + (", ".join(task.get("allow") or []) or "(any)"),
             "",
@@ -1922,7 +1926,8 @@ class CursorBackend:
             "Language: notes and the final summary are English; never translate the user's text, code or paths.",
             "Use workspace file read/search/edit tools only. AgentKit independently runs acceptance checks.",
             "", "GOAL:", goal_for(self.task), "", "ACCEPTANCE CHECKS:",
-            *[f"- {check}" for check in self.task.get("checks") or []], "",
+            *[f"- {check}" for check in self.task.get("checks") or []],
+            *fast_check_lines(self.task), "",
             "ALLOWED PATHS: " + (", ".join(self.task.get("allow") or []) or "(any)"),
             "", "PROJECT MEMORY (brief):", brief or "(none)",
         ]

@@ -56,6 +56,7 @@ VERDICT_CODES = {"fail": "AK-VERIFY-FAIL", "invalid": "AK-ENV-INVALID", "needs_r
 _READONLY_GOAL = re.compile(r"\b(investigate|inspect|explain|find|analyse|analyze|describe|report|summarise|summarize|audit|review)\b", re.I)
 TERMINAL = {"done", "failed", "stopped", "cancelled", "interrupted", "paused"}
 EFFORTS = ("low", "medium", "high")
+MAX_FAST_CHECKS = 8
 RESUMABLE = {"paused", "interrupted", "stopped"}
 ACTIVE = {"running", "verifying"}
 STATUS_CHARS = 400  # < 100 tokens
@@ -1412,6 +1413,20 @@ def _goal_summary(a) -> str:
     return str(getattr(a, "goal_summary_en", "") or "").strip()
 
 
+def _fast_checks(a) -> list:
+    """Manager-selected quick feedback checks; advisory only, never acceptance criteria."""
+    out = []
+    for raw in getattr(a, "fast_check", None) or []:
+        cmd = str(raw).strip()
+        if cmd and cmd not in out:
+            out.append(cmd)
+    if len(out) > MAX_FAST_CHECKS:
+        raise AKError(f"at most {MAX_FAST_CHECKS} --fast-check commands are allowed",
+                      "fast checks are advisory worker feedback, not acceptance criteria",
+                      "agentkit task create --help", code="AK-USAGE")
+    return out
+
+
 def _select_memory_pack(ctx: Ctx, a) -> list:
     """Resolve --memory/--memory-category (or auto-select by goal) into entry ids.
 
@@ -1670,6 +1685,12 @@ def create(ctx: Ctx, a, **extra) -> dict:
         v = V.permissions.check(c, cfg)
         if not v.allowed:
             raise AKError(f"check refused by permission rule '{v.rule}'", v.why or "", "use a check command that is allowed")
+    fast_checks = _fast_checks(a)
+    for c in fast_checks:
+        v = V.permissions.check(c, cfg)
+        if not v.allowed:
+            raise AKError(f"fast check refused by permission rule '{v.rule}'", v.why or "",
+                          "use a quick check command that is allowed")
     max_rounds = getattr(a, "max_rounds", None)
     if max_rounds is not None and (isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1):
         raise AKError("max_rounds must be an integer >= 1", "omit --max-rounds for no cap",
@@ -1775,6 +1796,9 @@ def create(ctx: Ctx, a, **extra) -> dict:
         }
         if max_rounds is not None:
             t["max_rounds"] = max_rounds
+        if fast_checks:
+            # Advisory quick feedback only: not hashed into acceptance, never run by the verifier.
+            t["fast_checks"] = fast_checks
         if effort:
             t["effort"] = effort
         if skills_meta:

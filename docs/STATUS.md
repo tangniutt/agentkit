@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.62）**：第六片低优先第一项 advisory fast checks：`task create --fast-check CMD` 可重复，manager 选的快速反馈检查存进 task record；builtin 与外部 worker prompt 都以 `FAST CHECKS (advisory only; run these first, then ALL acceptance checks)` 展示，默认无 fast checks 时 prompt 字节不变。fast checks 与验收命令一样过权限检查、最多 8 条、去重；不进 acceptance hash、receipt 或 verifier，只做 worker 快速反馈，独立验收仍执行全部冻结 `--check`。新增 `tests/test_fast_checks.py`，手册预算未抬高。真实 Linux CI 待验。
+
 **2026-12-20（0.3.61）**：第五片 task-ranked code zone 接进 pack：`evidence.rank_with_scores()` 返回真实 RRF 分数，pack 以 `[pack] code_tokens > 0` 显式开启 code zone，按 `code_top_k`（默认 5）提出任务相关代码片段；默认 0 预算时 pack 输出、manifest 与仓库扫描都不变。`config.py` 与 arbiter 稳定 zone 顺序同步登记；新增 `tests/test_code_zone.py` 锁住默认关闭、排序、top_k、manifest 分数与 must 不漂移。真实 benchmark 报告出现前不默认开启。CLI 面未变，手册预算未抬高。
 
 **2026-12-20（0.3.60）**：第四片真实模型 benchmark substrate：`eval/swebench_lite_bench.py` 固定 SWE-bench Lite 40 题 ×3 trial、种子 20261220；worker 只看 `problem_statement`，gold patch/test patch/hints/测试名/repo/base 元数据都不进题面。真实运行强制要求 WP0 gateway DB，token 只认网关实测，`unmeasured` 不按 0 计；每 trial 单独导出 `predictions.jsonl`，resolved 只认 SWE-bench 官方 evaluator。新增 `tests/test_swebench_lite_bench.py` 与 `eval/README-swebench-lite.md`。本机无真实网关凭据且 Docker daemon 不可用，未声称已跑真实 benchmark，也未伪造结果。CLI 面未变，手册预算未抬高。

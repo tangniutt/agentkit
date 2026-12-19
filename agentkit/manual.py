@@ -109,7 +109,7 @@ SPEC: dict = {
                      "err": ["AK-USAGE"], "fx": ["ro"], "ex": "agentkit model-ledger --days 30"},
     # C-26 WP0: the gateway token NAME; the key never enters AgentKit.
     "task create": {"do": "dispatch",
-                    "out": "id,status,deduped,budget,language,warnings?",
+                    "out": "id,status,deduped,budget,language,warn?,fast?",
                     "err": ["AK-MODEL-NONE", "AK-VERIFY-NOCHECK", "AK-TASK-STATE", "AK-LINT",
                             "AK-SCRIPT-NAME", "AK-SCRIPT-UNKNOWN"],
                     "fx": ["tokens", "net", "exec"],

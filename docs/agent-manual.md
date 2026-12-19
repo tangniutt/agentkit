@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1647 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4980 tokens).
+JSON form: `agentkit manual` (overview, ~1647 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
 
 ## Quick start (supervisor)
 
@@ -563,32 +563,33 @@ dispatch
 |---|---|---|---|
 | `goal` | str |  | optional; goal |
 | `--goal` | str |  | alias |
-| `--goal-summary-en` | str |  | English summary |
+| `--goal-summary-en` | str |  | EN summary |
 | `--check` | str |  | repeatable; cmd |
+| `--fast-check` | str |  | repeatable; quick |
 | `--allow-baseline-pass` | bool |  | base may pass |
 | `--allow` | str |  | repeatable; paths |
 | `--attach` | str |  | repeatable; image |
 | `--skill` | str |  | repeatable; skill |
 | `--doc` | str |  | repeatable; doc |
-| `--mcp` | str |  | repeatable; grant [mcp_servers.NAME] or one NAME:TOOL, repeatable |
-| `--mcp-auto` | bool |  | scope; packer picks tools |
-| `--mcp-allow` | str |  | repeatable; with --mcp-auto: narrow scope, repeatable |
-| `--script` | str |  | repeatable; grant a verified script tool, repeatable |
+| `--mcp` | str |  | repeatable; grant NAME[:TOOL] |
+| `--mcp-auto` | bool |  | packer picks tools |
+| `--mcp-allow` | str |  | repeatable; narrow mcp-auto |
+| `--script` | str |  | repeatable; grant verified script |
 | `--memory` | str |  | repeatable; mem id |
 | `--memory-category` | str |  | repeatable; mem cat |
-| `--reviewer` | str |  | other reviewer |
+| `--reviewer` | str |  | reviewer |
 | `--budget-tokens` | int |  | N tokens |
 | `--budget-usd` | float |  | N USD |
 | `--budget-minutes` | float |  | N min |
 | `--max-rounds` | int |  | round cap |
 | `--effort` | str |  | effort |
-| `--usage-token` | str |  | gateway token name (never a key) |
+| `--usage-token` | str |  | token name |
 | `--tier` | str |  | tier |
 | `--model` | str |  | model |
 | `--backend` | str | `builtin` | backend |
 | `--fresh` | bool |  | no dedupe |
 
-- **Output `data`:** `id,status,deduped,budget,language,warnings?`
+- **Output `data`:** `id,status,deduped,budget,language,warn?,fast?`
 - **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-LINT` (dispatch lint refused the brief ([tasks] lint = "refuse")), `AK-SCRIPT-NAME` (invalid script name), `AK-SCRIPT-UNKNOWN` (no stored script with that name)
 - **Side effects:** tokens, net, exec
 - **Example:** `agentkit task create x --check true --script s`

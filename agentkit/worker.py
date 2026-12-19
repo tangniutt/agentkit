@@ -253,6 +253,32 @@ def budget_resume_steer(task: dict) -> Optional[str]:
             "(edit non-test source, then run the check). Do not resume unchanged.")
 
 
+FAST_CHECK_HEADER = "FAST CHECKS (advisory only; run these first, then ALL acceptance checks):"
+
+
+def fast_check_lines(task: dict) -> list:
+    """Prompt lines for manager-selected quick feedback checks.
+
+    Fast checks are advice, not acceptance criteria: they never replace the frozen
+    ``checks`` the verifier re-runs. A task without ``fast_checks`` returns [] so every
+    existing prompt stays byte-for-byte unchanged.
+    """
+    out = []
+    for raw in (task or {}).get("fast_checks") or []:
+        cmd = str(raw).strip()
+        if cmd and cmd not in out:
+            out.append(cmd)
+    if not out:
+        return []
+    return [FAST_CHECK_HEADER, *[f"- {c}" for c in out[:8]]]
+
+
+def fast_check_block(task: dict) -> str:
+    """The SYSTEM-template fragment; empty for the default path (no extra blank line)."""
+    lines = fast_check_lines(task)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 STYLE_TERSE = """- Output style: terse; text between tool calls at most one short sentence. Keep code, paths, errors exact.
 - Tool results are compressed: old ones become one-line [aged] summaries, repeats say same_as_turn; run again
   if you need the text. `run` output is filtered; `filtered.raw` names the command that shows the raw log.
@@ -283,7 +309,7 @@ GOAL:
 
 CHECKS the verifier will run:
 {checks}
-
+{fast_checks}
 ALLOWED PATHS: {allow}
 
 PROJECT MEMORY (brief):
@@ -1011,6 +1037,7 @@ class Worker:
         t = self.task
         self.deferred.attach(self.events)
         sysmsg = SYSTEM.format(goal=goal_text(t), checks="\n".join(f"- {c}" for c in t.get("checks") or []) or "- (none given)",
+                               fast_checks=fast_check_block(t),
                                allow=", ".join(t.get("allow") or []) or "(any)", brief=brief or "(none)",
                                style=STYLE_TERSE if self._style_at_start() else "")
         # C-26 WP1 item 5: the deferred directory is APPENDED, so SYSTEM stays the exact frame
