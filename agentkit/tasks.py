@@ -3807,6 +3807,10 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
         prior = {"tokens_in": t.get("tokens_in", t.get("tokens", 0)), "tokens_out": t.get("tokens_out", 0),
                  "usd": t.get("usd", 0.0), "rounds": t.get("rounds", 0), "worker_s": t.get("worker_s", 0),
                  "credits": t.get("credits", 0.0), "round_details": t.get("round_details") or []}
+        # The record is still in the machine's `verifying` state (the runner wrote the terminal
+        # fields directly without a transition); record the refused run first so the requeue is
+        # a legal failed -> queued edge instead of a refused verifying -> queued write.
+        _enter(t, SM.FAILED, reason="zero-change failed run")
         _enter(t, SM.QUEUED, reason="zero-change auto-resume: the run changed no file and its check failed")
         for k in ("verdict", "ended", "error_code", "component", "stopped", "claim", "worker_status", "pid",
                   "started", "stopped_at", "stop_requested_at", "last_step"):
@@ -3816,9 +3820,15 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
         # The finished run closed its credential binding; a resume rebinds before it can dispatch
         # (resume() does the same). Without this the queued task fails as AK-CONFIG.
         try:
-            t.update(_bind_task_credential(t, cfg if cfg is not None else load_config(root),
-                                           str(t.get("backend") or "builtin"), str(t.get("model") or ""), root,
-                                           str(t.get("backend_session") or "")))
+            gcfg = cfg if cfg is not None else load_config(root)
+            gbackend = str(t.get("backend") or "builtin")
+            gmodel = str(t.get("model") or "")
+            # Only a manager-side caller (with the credential environment present) may rebind.
+            # Inside the worker process the key env is scrubbed, so binding here would compute
+            # "no descriptor" and wipe the still-active binding the next dispatch needs.
+            if _credential_descriptor(gcfg, gbackend, gmodel, root):
+                t.update(_bind_task_credential(t, gcfg, gbackend, gmodel, root,
+                                               str(t.get("backend_session") or "")))
         except Exception:  # noqa: BLE001 -- a keyless setup has nothing to bind
             pass
         save(root, t)
@@ -3828,10 +3838,14 @@ def zero_change_guard(root: Path, tid: str, rep: dict, *, cfg: Optional[dict] = 
                                          verdict=verdict, zero_change_resumes=decision["zero_change_resumes"])
     except Exception:  # noqa: BLE001 -- the event must never break the guard
         pass
-    try:
-        schedule(root)
-    except Exception:
-        pass
+    # A worker process cannot dispatch (its environment is scrubbed and it is already inside
+    # the sandbox); the manager-side scheduler that is polling `task wait`/`status` picks the
+    # requeued task up. Calling schedule() from here marked it AK-SANDBOX-UNAVAILABLE.
+    if not os.environ.get(WORKER_TASK_ENV):
+        try:
+            schedule(root)
+        except Exception:
+            pass
     return {"id": tid, "event": ZERO_CHANGE_EVENT, "verdict": verdict,
             "zero_change_resumes": decision["zero_change_resumes"]}
 
