@@ -306,8 +306,9 @@ def test_mcp_legacy_initialize_and_current_tools(repo):
             assert tool["inputSchema"]["required"] == ["pattern"]
             assert tool["annotations"]["readOnlyHint"] is True
         if tool["name"] == "agentkit_task_resume":
+            # 0.3.53 adds the optional effort passthrough (low|medium|high) alongside budgets/model.
             assert set(tool["inputSchema"]["properties"]) == {
-                "id", "ids", "model", "backend", "budget_tokens", "budget_usd", "budget_minutes"}
+                "id", "ids", "model", "backend", "budget_tokens", "budget_usd", "budget_minutes", "effort"}
             assert "required" not in tool["inputSchema"]
             assert tool["annotations"]["readOnlyHint"] is False
         if tool["name"] == "agentkit_task_cancel":

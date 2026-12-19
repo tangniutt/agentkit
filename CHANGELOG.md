@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.53 — 2026-12-19
+`--effort low|medium|high` thinking effort: `task create/resume/handoff --effort` (unset = backend default; resume/handoff override); stored on the task record and shown in status/report; builtin worker sends `reasoning_effort` in the chat request; Claude Code backend passes `--effort`; MCP task tools carry the option. Fixed `test_auto_memory_records_results`: the zero-change auto-resume transition (`verifying -> queued`) was refused by the state machine and the guard then tried to dispatch from the scrubbed worker process (AK-SANDBOX-UNAVAILABLE), leaving a failed task with no verdict; the guard now records `failed -> queued` and leaves dispatch to the manager-side scheduler (credential binding is kept when the key env is scrubbed). Manual help wording trimmed to keep every hard token cap (full <5000, overview <1900, per-command <450). MCP schema assertion updated for the new optional `effort` field. New tests: `tests/test_effort.py`.
+
 ## 0.3.52 — 2026-12-19
 CI tail part 4 (agy direct repair + manager finish after agy quota exhaustion): compact_report budget double-subtraction fixed; C-12 feedback hint outranks truncation read hint in report next; eval seed generation gains max_tag/--up-to and the frozen-corpus test pins to the corpus's last tag (every release no longer breaks reproducibility); tomli fallback for py3.10. New tests.
 
