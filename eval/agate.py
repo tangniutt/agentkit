@@ -541,7 +541,7 @@ def _verify_entry(repo, entry: dict, *, timeout: float = 600) -> dict:
             _git(repo, "worktree", "remove", "--force", str(wt), check=False)
 
 
-def seed_from_history(repo, *, verify: bool = True) -> dict:
+def seed_from_history(repo, *, verify: bool = True, max_tag: Optional[str] = None) -> dict:
     """Derive corpus entries from this repo's release history. Reads git; never invents a task.
 
     A release is a real landed slice: its baseline_ref is the previous tag's tree, its check is
@@ -549,10 +549,16 @@ def seed_from_history(repo, *, verify: bool = True) -> dict:
     the tag when ``verify`` is on). Releases that added no test file offer no acceptance test
     and are skipped -- fabricating a check for them would be the one thing this corpus must not
     do. Entries carry no rounds/tokens because git history did not record them: unmeasured.
+
+    When ``max_tag`` is given, tags newer than ``max_tag`` (by semantic version) are ignored so
+    a frozen corpus remains reproducible after subsequent releases are tagged.
     """
     repo = Path(repo)
+    limit = _version(max_tag) if max_tag else None
+    if max_tag and limit is None:
+        raise CorpusError(f"invalid max_tag version: {max_tag!r}")
     tags = [t for t in _git(repo, "tag", "--list", "v*").stdout.decode().split()
-            if _version(t)]
+            if _version(t) and (limit is None or _version(t) <= limit)]
     tags.sort(key=_version)
     entries, skipped, verified = [], [], {}
     for prev, tag in zip(tags, tags[1:]):
@@ -819,6 +825,7 @@ def main(argv=None) -> int:
     ap.add_argument("--corpus", default=str(CORPUS), help="frozen corpus file")
     ap.add_argument("--repo", default=str(ROOT), help="repository to read (seed/harvest/real)")
     ap.add_argument("--seed", action="store_true", help="derive entries from release history")
+    ap.add_argument("--up-to", default=None, help="seed only through this release tag (inclusive)")
     ap.add_argument("--no-verify", action="store_true", help="seed without running the tests at the tag")
     ap.add_argument("--harvest", action="store_true", help="read task stores into corpus entries")
     ap.add_argument("--backfill", action="store_true",
@@ -842,7 +849,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     if a.seed:
-        data = seed_from_history(a.repo, verify=not a.no_verify)
+        data = seed_from_history(a.repo, verify=not a.no_verify, max_tag=a.up_to)
         out = a.out or str(CORPUS)
         data = validate_corpus(data)
         _write(out, data)

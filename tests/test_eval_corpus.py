@@ -260,14 +260,15 @@ def test_split_rule_is_frozen_before_any_run():
 
 
 def test_cli_seed_matches_the_frozen_file(tmp_path):
-    """The frozen file is reproducible from git history: no hand-edited counts."""
+    """The frozen file is reproducible from git history up to the tag at which it was frozen."""
+    frozen = json.loads(SEED.read_text(encoding="utf-8"))
+    max_tag = max((e["provenance"]["ref"] for e in frozen["entries"]), key=A._version)
     out = tmp_path / "seed.json"
     r = subprocess.run([sys.executable, "-m", "eval.agate", "--seed", "--no-verify",
-                        "--repo", str(ROOT), "--out", str(out)],
+                        "--up-to", max_tag, "--repo", str(ROOT), "--out", str(out)],
                        capture_output=True, text=True, cwd=str(ROOT))
     assert r.returncode == 0, r.stdout + r.stderr
     fresh = json.loads(out.read_text(encoding="utf-8"))
-    frozen = json.loads(SEED.read_text(encoding="utf-8"))
     assert [e["id"] for e in fresh["entries"]] == [e["id"] for e in frozen["entries"]]
 
 

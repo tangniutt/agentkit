@@ -3256,8 +3256,7 @@ def compact_report(rep: dict) -> tuple:
     structure = rep.get("handover")
     room = REPORT_CHARS - 200 - len(dumps(head)) - len(dumps(tail))
     if structure is not None:
-        fixed = {**head, **tail}
-        structure = R.fits(structure, max(0, room - len(dumps(fixed))), size=lambda d: len(dumps(d)) + 1)
+        structure = R.fits(structure, max(0, room - len(dumps(base))), size=lambda d: len(dumps(d)) + 1)
         room -= len(dumps(structure)) + 1
     comp, trunc = V._compact(base, max(80, room))
     out = {**head, **comp, **tail}
@@ -3289,15 +3288,18 @@ def report_view(ctx: Ctx, tid: str) -> tuple:
     out, trunc = compact_report(rep)
     nxt = (ctx.next_cmd("task", "resume", tid)
            if t["status"] in RESUMABLE and not t.get("cleaned") and t.get("stopped") == "turn_limit"
-           else ctx.next_cmd("read", ctx.rel(rp)) if trunc
-           else ctx.next_cmd("task", "resume", tid) if t["status"] in RESUMABLE and not t.get("cleaned") else None)
+           else None)
     if not nxt and t.get("error_code") == "AK-SANDBOX-UNAVAILABLE":
         nxt = SANDBOX_RECOVERY
     if not nxt:
-        # C-12: at most one cheap feedback hint, only when the run ended with a signal worth reporting
+        # C-12: at most one cheap feedback hint, only when the run ended with a signal worth reporting.
+        # It outranks the truncation read hint: a stuck run's next action is the feedback, not the raw report.
         from .diag import feedback_hint
 
         nxt = feedback_hint(root, tid, t=t, rep=rep)
+    if not nxt:
+        nxt = (ctx.next_cmd("read", ctx.rel(rp)) if trunc
+               else ctx.next_cmd("task", "resume", tid) if t["status"] in RESUMABLE and not t.get("cleaned") else None)
     if nxt:
         out["_next"] = nxt
     return out, trunc

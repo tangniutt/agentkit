@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.52 — 2026-12-19
+CI tail part 4 (agy direct repair + manager finish after agy quota exhaustion): compact_report budget double-subtraction fixed; C-12 feedback hint outranks truncation read hint in report next; eval seed generation gains max_tag/--up-to and the frozen-corpus test pins to the corpus's last tag (every release no longer breaks reproducibility); tomli fallback for py3.10. New tests.
+
 ## 0.3.51 — 2026-12-19
 Per-task round cap as checkpoint (owner removed the no-cap rule; pi-style maxTurns, agy direct repair, manager-verified): `task create/resume --max-rounds N` (unset = no cap); the round reaching the cap finishes its tools, then the run stops resumable with AK-TURN-LIMIT; resume grants a fresh per-segment budget and may override the cap. Enforced in builtin worker, claude_code backend, and external brake observer; status/report show max_rounds + segment_rounds. No-edit brake 15/25 unchanged. New tests.
 

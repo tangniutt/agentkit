@@ -460,12 +460,18 @@ def test_real_run_skips_an_entry_without_a_base_ref(tmp_path):
     assert rec["pass"] is False and rec["usage"]["source"] == "unmeasured"
 
 
+def _load_toml(text: str) -> dict:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+    return tomllib.loads(text)
+
+
 def test_real_config_writes_usage_and_sandbox_but_never_a_key(tmp_path):
     cfg = G._real_config("builtin", "gw", base_url="http://127.0.0.1:9/v1", model_id="m",
                          key_env="C26_KEY_VAR", gateway_db="/tmp/gw.db")
-    import tomllib
-
-    parsed = tomllib.loads(cfg)
+    parsed = _load_toml(cfg)
     assert parsed["models"]["gw"]["base_url"] == "http://127.0.0.1:9/v1"
     assert parsed["models"]["gw"]["key_env"] == "C26_KEY_VAR"
     assert parsed["usage"] == {"enabled": True, "gateway_db": "/tmp/gw.db"}
