@@ -181,8 +181,8 @@ def _path_rank(query: str, chunks: list) -> list:
     return [i for _, i in scored]
 
 
-def rank(query: str, chunks: list, arms=("bm25", "symbol", "path")) -> list:
-    """Chunk indices by fused rank. arms=('bm25',) is the BM25-only baseline."""
+def rank_with_scores(query: str, chunks: list, arms=("bm25", "symbol", "path")) -> list:
+    """``[(chunk_index, RRF score)]`` by fused rank; the score is the real fusion value."""
     rankings = []
     if "bm25" in arms:
         rankings.append(_bm25_rank(query, chunks))
@@ -194,7 +194,12 @@ def rank(query: str, chunks: list, arms=("bm25", "symbol", "path")) -> list:
     for r in rankings:
         for pos, i in enumerate(r):
             score[i] = score.get(i, 0.0) + 1.0 / (RRF_K + pos + 1)
-    return sorted(score, key=lambda i: (-score[i], i))
+    return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def rank(query: str, chunks: list, arms=("bm25", "symbol", "path")) -> list:
+    """Chunk indices by fused rank. arms=('bm25',) is the BM25-only baseline."""
+    return [i for i, _ in rank_with_scores(query, chunks, arms)]
 
 
 def build(ctx: Ctx, query: str, tokens: int = 2000, files: Optional[list] = None) -> dict:

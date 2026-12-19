@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.61）**：第五片 task-ranked code zone 接进 pack：`evidence.rank_with_scores()` 返回真实 RRF 分数，pack 以 `[pack] code_tokens > 0` 显式开启 code zone，按 `code_top_k`（默认 5）提出任务相关代码片段；默认 0 预算时 pack 输出、manifest 与仓库扫描都不变。`config.py` 与 arbiter 稳定 zone 顺序同步登记；新增 `tests/test_code_zone.py` 锁住默认关闭、排序、top_k、manifest 分数与 must 不漂移。真实 benchmark 报告出现前不默认开启。CLI 面未变，手册预算未抬高。
+
 **2026-12-20（0.3.60）**：第四片真实模型 benchmark substrate：`eval/swebench_lite_bench.py` 固定 SWE-bench Lite 40 题 ×3 trial、种子 20261220；worker 只看 `problem_statement`，gold patch/test patch/hints/测试名/repo/base 元数据都不进题面。真实运行强制要求 WP0 gateway DB，token 只认网关实测，`unmeasured` 不按 0 计；每 trial 单独导出 `predictions.jsonl`，resolved 只认 SWE-bench 官方 evaluator。新增 `tests/test_swebench_lite_bench.py` 与 `eval/README-swebench-lite.md`。本机无真实网关凭据且 Docker daemon 不可用，未声称已跑真实 benchmark，也未伪造结果。CLI 面未变，手册预算未抬高。
 
 **2026-12-20（0.3.59）**：0.3.58 真实 CI 修红：HMAC MAC 改存 `task["acceptance_mac"]`，不再覆盖每个 task 自带的冻结 `acceptance` checks/allow 条件；旧字段冲突会让真实任务看似已 enroll 但带外部 MAC，合法 accept/reject 失败关闭为 `AK-ACCEPT-SECRET`。新增回归覆盖验收条件保持完整且 MAC 单独绑定。CLI 面未变，手册预算未抬高。

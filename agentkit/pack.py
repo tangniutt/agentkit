@@ -35,16 +35,20 @@ from .core import Ctx, atomic_write, dumps
 from .tokens import estimate
 
 VERSION = 1
-ZONES = ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")
+ZONES = ("project", "code", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")
 # 0.3.22: procedures 400 -> 200 after the 0.3.21 relevance floor landed. The 0.3.20 ablation (26
 # briefs) said a cap of 200 was safe but unmeasured against the floor; re-run on the box corpus
 # (37 briefs, procedures floor on) the zone keeps 296.8 mean tok at 400, 121.6 at 300 and 121.6 at
 # 200 -- so 300 already binds and 200 costs nothing: must-item loss 0 at every cap. Pinned by
 # ``tests/test_procedures_cap.py``.
-DEFAULT_BUDGET = {"project": 300, "skills": 1200, "docs": 1200, "decisions": 600, "procedures": 200, "memory": 800,
-                  "resume": 1500, "tools": 1500}
+DEFAULT_BUDGET = {"project": 300, "code": 0, "skills": 1200, "docs": 1200, "decisions": 600, "procedures": 200,
+                  "memory": 800, "resume": 1500, "tools": 1500}
 REMINDER_TOKENS = 200
 EXTERNAL = ("codex", "opencode", "qoder", "cursor", "claude_code")
+# Task-ranked code zone (fifth slice): a budget of 0 keeps the pre-slice pack byte-identical.
+# Evidence.rank already measured recall@5 0.854 vs BM25 0.750; the real-model benchmark must
+# decide whether this zone earns a nonzero default. Until then it is explicit opt-in only.
+CODE_TOP_K = 5
 # C-26 WP1 tools zone defaults (overridable under [pack], like every other zone's budget).
 TOOLS_TOP_K = 8
 TOOLS_DEFER_THRESHOLD = 2000
@@ -143,6 +147,7 @@ def settings(cfg: dict) -> dict:
     floor = raw.get("memory_floor")
     proc_floor = raw.get("procedures_floor")
     snapshot = raw.get("memory_snapshot")
+    code_top_k = raw.get("code_top_k")
     return {"enabled": enabled is not False, "budget": budget,
             # te44129: relevance floor for the memory zone (see MEMORY_FLOOR for the scale).
             "memory_floor": (float(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool)
@@ -168,7 +173,16 @@ def settings(cfg: dict) -> dict:
                                       and threshold >= 0 else TOOLS_DEFER_THRESHOLD),
             "tools_native_keep": [str(x) for x in keep] if isinstance(keep, list) else [],
             # Deferred loading (WP1 item 5) is off by default and switches independently of the zone.
-            "tools_deferred": raw.get("tools_deferred", False) is True}
+            "tools_deferred": raw.get("tools_deferred", False) is True,
+            # Task-ranked code zone: a hard count, not a budget. It only matters when code_tokens
+            # is explicitly nonzero, so the default pack cannot change by accident.
+            "code_top_k": (code_top_k if isinstance(code_top_k, int) and not isinstance(code_top_k, bool)
+                           and code_top_k >= 0 else CODE_TOP_K)}
+
+
+def code_zone_active(st: dict) -> bool:
+    """True only when the task explicitly bought a code zone (``[pack] code_tokens > 0``)."""
+    return int((st or {}).get("budget", {}).get("code", 0) or 0) > 0
 
 
 def enabled(cfg: dict) -> bool:
@@ -1087,6 +1101,40 @@ def _retry_snapshot_text(t: dict, d: Path, budget: int) -> str:
         return ""
 
 
+# ---------------------------------------------------------------- task-ranked code zone
+
+
+def _code_items(ctx: Ctx, goal: str, touched, st: dict, manifest: dict) -> list:
+    """Propose code passages ranked by ``evidence.rank`` for THIS goal.
+
+    This is opt-in: ``build`` calls it only when ``code_tokens`` is nonzero. The score in each
+    Item is the real RRF fusion value returned by evidence, so the arbiter's global dedup can
+    compare code passages with other zones on the same rank evidence, and the manifest records
+    why a passage earned (or failed to earn) a slot.
+    """
+    from . import evidence
+
+    query = str(goal or "").strip() + "\n" + "\n".join(str(p) for p in (touched or []))
+    chunks = evidence.index(ctx)
+    manifest["code_zone"] = {
+        "indexed": len(chunks), "top_k": int(st["code_top_k"]),
+        "query_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest()[:12],
+    }
+    if not chunks or st["code_top_k"] == 0:
+        return []
+    ranked = evidence.rank_with_scores(query, chunks)
+    manifest["code_zone"]["ranked"] = len(ranked)
+    items = []
+    for idx, score in ranked[:int(st["code_top_k"])]:
+        c = chunks[idx]
+        where = f"{c['path']}:{c['start']}-{c['end']}"
+        label = f" ({c['symbol']})" if c.get("symbol") else ""
+        text = f"## {where}{label}\n```\n{c.get('text', '')}\n```\n"
+        items.append(Item("code", f"code:{where}", text, float(score), False, "L2",
+                          "evidence.rank", rel=float(score)))
+    return items
+
+
 # ---------------------------------------------------------------- build
 
 
@@ -1101,7 +1149,9 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
 
     # The manifest budget lists the zones this task actually packs: a task without a tools
     # zone omits it, so pre-C-26 manifests stay byte-identical even with pack enabled.
-    budget_shown = {z: v for z, v in st["budget"].items() if z != "tools" or tools_zone_active(t)}
+    budget_shown = {z: v for z, v in st["budget"].items()
+                    if (z != "tools" or tools_zone_active(t))
+                    and (z != "code" or code_zone_active(st))}
     manifest: dict = {"version": VERSION, "backend": backend, "enabled": on, "budget": budget_shown,
                       "language": {**language_settings(cfg), **goal_meta(t)},
                       "tokens": {"total": 0, "by_zone": {}}, "kept": [], "dropped": [], "fallback": None}
@@ -1118,11 +1168,13 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     budget = st["budget"]
     # The global cap is the sum of the partitions that actually render (tools only when its zone
     # is active); zone caps below remain the per-zone proposals.
-    brief_zones = ("project", "skills", "docs", "decisions", "procedures", "memory", "tools")
-    global_budget = sum(budget[z] for z in brief_zones
-                        if z in budget and (z != "tools" or tools_zone_active(t)))
+    brief_zones = ("project", "code", "skills", "docs", "decisions", "procedures", "memory", "tools")
+    active_zones = tuple(z for z in brief_zones
+                         if z in budget and (z != "tools" or tools_zone_active(t))
+                         and (z != "code" or code_zone_active(st)))
+    global_budget = sum(budget[z] for z in active_zones)
     arb = A.Arbiter(budget=global_budget,
-                    zone_caps={z: budget[z] for z in brief_zones if z in budget},
+                    zone_caps={z: budget[z] for z in active_zones},
                     must_reserve=st["must_tokens"] or 0)
     ctx = Ctx(root=root, cwd=root)
     goal = str(t.get("goal_original") or t.get("goal") or "") + "\n" + str(t.get("goal_summary_en") or "")
@@ -1161,6 +1213,18 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # fetch it on demand. The allowance is spent on top of the zone budget, never taken from it.
     zones["project"] += _dropped_index(
         proj, [r for r in manifest["dropped"] if r["zone"] == "project"], INDEX_ALLOWANCE)
+
+    # Task-ranked code zone: explicit opt-in only. A zero budget leaves the pre-slice pack
+    # byte-identical (no manifest entry, no indexed chunk scan, no brief text).
+    if code_zone_active(st):
+        try:
+            zones["code"] = _fill(dedup(_code_items(ctx, goal, touched, st, manifest)),
+                                  budget["code"], manifest)
+        except Exception as e:  # a broken index must not block the task: record, then continue
+            manifest["code_zone"] = {"error": str(e)[:200]}
+            zones["code"] = []
+    else:
+        zones["code"] = []
 
     # skills / docs mounted for this task (pack mode stores mounts, not text in the goal)
     for zone, key in (("skills", "skill"), ("docs", "doc")):
@@ -1437,7 +1501,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         trust_table = provenance.index(ctx)
     except Exception:  # noqa: BLE001 -- a provenance read must never break context assembly
         trust_table = {}
-    for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "tools"):
+    for z in active_zones:
         for it in zones.get(z) or []:
             index_line = z == "memory" and it.id.startswith("index:")
             cands.append(A.Candidate(it, trust=_trust_of(ctx, it, trust_table),
@@ -1466,15 +1530,15 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     manifest["arbiter"] = verdict.summary()
     manifest["arbiter_decisions"] = [d.row() for d in verdict.log]
     zones = {z: [c.item for c, _ in verdict.admitted if c.item.zone == z]
-             for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "tools")}
+             for z in active_zones}
 
     # render: stable zones first (cache-friendly), volatile last; goal/checks live in the backend frame
-    titles = {"project": "PROJECT RULES", "skills": "MOUNTED SKILLS (binding for this task)",
+    titles = {"project": "PROJECT RULES", "code": "TASK-RANKED CODE", "skills": "MOUNTED SKILLS (binding for this task)",
               "docs": "MOUNTED DOCS", "decisions": "DECISIONS (binding; rejected options stay rejected)",
               "procedures": "PROCEDURES (proven steps for this kind of task)", "memory": "PROJECT MEMORY",
               "tools": "TOOLS FOR THIS TASK (MCP; call only these)"}
     parts = []
-    for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "tools"):
+    for z in active_zones:
         its = zones.get(z) or []
         if not its:
             continue

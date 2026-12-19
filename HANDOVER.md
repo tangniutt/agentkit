@@ -5,12 +5,13 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.60**（tag `v0.3.60`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 最新版本 **0.3.61**（tag `v0.3.61`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
 - 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
 - 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
 - 第 4 片（0.3.60）已落地真实 benchmark harness 与测试；本机无真实网关凭据、Docker daemon 不可用，因此尚未产生真实运行报告，禁止用 fake-run 结果代替。
-- 下一片是队列第 5 项：task-ranked code zone 进 pack，并用 benchmark 验证；在真实 benchmark 报告出现前不要打开新的 default-on。
+- 第 5 片（0.3.61）已把 task-ranked code zone 接入 pack，但默认预算 0 保持关闭；真实 benchmark 报告出现前不要打开新的 default-on。
+- 下一片是队列第 6 项（低优先）：test selection / 快速反馈、短 plan step、刹车 resume 后不重新触发、external steer record-only；需 owner 确认优先级。
 
 ### 最近落地的关键能力（0.3.44–0.3.52）
 
@@ -66,11 +67,11 @@ P0-B（0.3.44）只是第一道屏障。下一步用 HMAC 做验收隔离：验�
 
 外部评审结论（已接受）：现有 eval 证据太薄（heldout 5、token 未计量、16 条 brief 含答案、fake-model harness 感受不到上下文价值）。在 benchmark 存在之前，**冻结新的测量脚本/miner/curator 功能**。benchmark 形状：SWE-bench Lite 30–50 题 ×3，计量 token。default-on 类决策等 benchmark 数据，不要引现有 corpus 当定论。
 
-### 5. [NEXT] 任务排序的代码区进 pack
+### 5. [DONE 0.3.61 — opt-in only; default-on waits for benchmark] 任务排序的代码区进 pack
 
 pack 目前不带任务相关的代码上下文，被怀疑是长任务跑很多轮的主因。`evidence.rank` 已有 recall@5 0.854（BM25 0.750），但还没接进 pack。在 benchmark 之后把 task-ranked code zone 接入，并用 benchmark 验证。
 
-### 6. 之后（低优先）
+### 6. [NEXT, low priority] 之后（低优先）
 
 test selection / 快速反馈；短 plan step；刹车 resume 后不重新触发的问题（citail2/citail3 观察到，折进一片刹车修复）；external steer 目前只是 record-only。
 

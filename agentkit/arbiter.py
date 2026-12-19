@@ -49,7 +49,7 @@ REFUSED_TRUST = ("provisional", "revoked")
 INDEX_NOISE_IDS = ("outcome", "model-stats", "task-failures")
 
 # Stable render order; the arbiter never reorders zones (prompt-cache prefix stability).
-ZONE_ORDER = ("project", "skills", "docs", "decisions", "procedures", "memory", "tools")
+ZONE_ORDER = ("project", "code", "skills", "docs", "decisions", "procedures", "memory", "tools")
 
 _SHINGLE = 5
 # Words for shingling. Digits are part of a token on purpose: "note-1" and "note-2" are two

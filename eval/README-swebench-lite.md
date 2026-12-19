@@ -78,6 +78,14 @@ Per trial the harness writes `predictions-t1.jsonl`, `predictions-t2.jsonl`,
 `predictions-t3.jsonl` under `--work-dir`. Each file contains one prediction per instance and
 no test/gold fields.
 
+### Optional code-zone arm
+
+The task-ranked code zone is wired but off by default. To measure it as a second arm, add
+`[pack] code_tokens = 800` (and optionally `code_top_k = 5`) to the worker config; without a
+nonzero `code_tokens`, the pack output stays byte-identical and no repository scan happens.
+Run the whole 40×3 matrix with the same config; do not turn the zone on by default from
+retrieval recall alone.
+
 ## Official evaluation (requires MIT-licensed `swebench` + Docker)
 
 Add `--evaluate` to call the official evaluator after all three worker trials:

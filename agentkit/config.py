@@ -340,8 +340,10 @@ _RULES = {
                "scratchpad_tokens": ("nonnegative_int", "an integer >= 0")},
     "pack": {"enabled": ("bool", "a boolean"), "skill_sections": ("bool", "a boolean"),
              **{f"{z}_tokens": ("nonnegative_int", "an integer >= 0")
-                for z in ("project", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
+                for z in ("project", "code", "skills", "docs", "decisions", "procedures", "memory", "resume", "tools")},
              "reminder_rounds": ("int_list", "a list of positive integers"),
+             # Task-ranked code zone: opt-in via code_tokens > 0; top_k is a hard result count.
+             "code_top_k": ("nonnegative_int", "an integer >= 0"),
              # C-26 WP1 tools zone: top_k / defer threshold are counts, the override table is a list.
              "tools_top_k": ("nonnegative_int", "an integer >= 0"),
              "tools_min_score": ("nonnegative_number", "a number >= 0"),

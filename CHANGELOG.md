@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.61 — 2026-12-20
+Task-ranked code zone (fifth slice): `evidence.rank_with_scores()` exposes the real RRF fusion value, and `pack` can propose top-ranked code passages as a new `code` zone. The zone is explicit opt-in via `[pack] code_tokens > 0` (`code_top_k` defaults to 5); at the default zero budget the pack output, manifest and repository scan are unchanged. `config.py` and the arbiter's stable zone order know the new zone, and `tests/test_code_zone.py` pins default-off, rank ordering, top_k, manifest scoring and no must-item drift. No CLI surface or manual budget change; default-on still waits for the real-model benchmark.
+
 ## 0.3.60 — 2026-12-20
 Real-model benchmark substrate (fourth slice): `eval/swebench_lite_bench.py` pre-registers a deterministic 40-instance SWE-bench Lite selection and 3 independent trials per instance. The worker goal is only `problem_statement`; gold patch, test patch, hints, fail-to-pass names and repo/base metadata are never sent to the worker. Real runs require a WP0 gateway DB, record `unmeasured` honestly, export per-trial `predictions.jsonl` and take resolved/unresolved only from the official SWE-bench evaluator. Added `tests/test_swebench_lite_bench.py` and `eval/README-swebench-lite.md`. No real benchmark result is claimed by this change (no gateway credentials or Docker daemon were available); no CLI surface or manual budget change.
 
