@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1642 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4971 tokens).
+JSON form: `agentkit manual` (overview, ~1647 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4980 tokens).
 
 ## Quick start (supervisor)
 
@@ -561,33 +561,34 @@ dispatch
 
 | arg | type | default | notes |
 |---|---|---|---|
-| `goal` | str |  | optional; goal text |
-| `--goal` | str |  | goal (same) |
+| `goal` | str |  | optional; goal |
+| `--goal` | str |  | alias |
 | `--goal-summary-en` | str |  | English summary |
-| `--check` | str |  | repeatable; check cmd |
+| `--check` | str |  | repeatable; cmd |
 | `--allow-baseline-pass` | bool |  | base may pass |
-| `--allow` | str |  | repeatable; allowed paths |
+| `--allow` | str |  | repeatable; paths |
 | `--attach` | str |  | repeatable; image |
 | `--skill` | str |  | repeatable; skill |
-| `--doc` | str |  | repeatable; project doc |
+| `--doc` | str |  | repeatable; doc |
 | `--mcp` | str |  | repeatable; grant [mcp_servers.NAME] or one NAME:TOOL, repeatable |
 | `--mcp-auto` | bool |  | scope; packer picks tools |
 | `--mcp-allow` | str |  | repeatable; with --mcp-auto: narrow scope, repeatable |
 | `--script` | str |  | repeatable; grant a verified script tool, repeatable |
 | `--memory` | str |  | repeatable; mem id |
-| `--memory-category` | str |  | repeatable; mem category |
-| `--reviewer` | str |  | reviewer != worker |
-| `--budget-tokens` | int |  | stop after N tokens |
-| `--budget-usd` | float |  | stop after N USD |
-| `--budget-minutes` | float |  | stop after N minutes |
-| `--max-rounds` | int |  | per-segment round cap (>=1, resumable) |
+| `--memory-category` | str |  | repeatable; mem cat |
+| `--reviewer` | str |  | other reviewer |
+| `--budget-tokens` | int |  | N tokens |
+| `--budget-usd` | float |  | N USD |
+| `--budget-minutes` | float |  | N min |
+| `--max-rounds` | int |  | round cap |
+| `--effort` | str |  | effort |
 | `--usage-token` | str |  | gateway token name (never a key) |
-| `--tier` | str |  | model tier |
-| `--model` | str |  | model id |
-| `--backend` | str | `builtin` | worker backend |
+| `--tier` | str |  | tier |
+| `--model` | str |  | model |
+| `--backend` | str | `builtin` | backend |
 | `--fresh` | bool |  | no dedupe |
 
-- **Output `data`:** `id,status,deduped,budget,language,grants?,warnings?`
+- **Output `data`:** `id,status,deduped,budget,language,warnings?`
 - **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-LINT` (dispatch lint refused the brief ([tasks] lint = "refuse")), `AK-SCRIPT-NAME` (invalid script name), `AK-SCRIPT-UNKNOWN` (no stored script with that name)
 - **Side effects:** tokens, net, exec
 - **Example:** `agentkit task create x --check true --script s`
@@ -649,7 +650,7 @@ wait; inline done report
 
 ### `agentkit task resume`
 
-resume; batch paused
+resume; --effort; batch paused
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -658,6 +659,7 @@ resume; batch paused
 | `--budget-usd` | float |  |  |
 | `--budget-minutes` | float |  | time budget for this resumed run |
 | `--max-rounds` | int |  | override per-segment round cap (>=1) |
+| `--effort` | str |  | override effort |
 | `--model` | str |  | target model |
 | `--backend` | str |  | target backend |
 | `--all-paused` | bool |  | resume every paused task; opt-in batch recovery |
@@ -669,7 +671,7 @@ resume; batch paused
 
 ### `agentkit task handoff`
 
-handoff; keep budgets
+handoff; keep budgets; --effort
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -679,6 +681,7 @@ handoff; keep budgets
 | `--budget-tokens` | int |  | new total token budget for the task |
 | `--budget-usd` | float |  |  |
 | `--budget-minutes` | float |  | time budget for this resumed run |
+| `--effort` | str |  | override effort |
 
 - **Output `data`:** `id,status,resumes,from_model,to_model`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
