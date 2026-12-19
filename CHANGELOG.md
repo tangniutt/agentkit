@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.50 — 2026-12-19
+CI tail part 3 (agy direct repair, manager-verified): explore nudge/watchdog no longer disabled by evidence-pack resume flag (changed_once requires a real diff fingerprint); context compaction second pass drops folded-stub head previews to meet the token ceiling; fake model marker tie-break by earliest occurrence (auto_memory). 4 stale m2 assertions updated to current contracts (lean-create key subset, watchdog terminal shape, retry events carry no round cap). 8 new tests.
+
 ## 0.3.49 — 2026-12-19
 CI tail part 1: manual overview back under hard cap; eval corpus seed regenerated and reproducible; CI checkout fetches full history+tags so seed tests can reproduce from git history. 3 new tests.
 

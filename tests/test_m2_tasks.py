@@ -110,7 +110,8 @@ def test_lean_create_and_wait_with_inline_report(ak, repo, fake):
     project(repo, ak, fake)
     fake.add("[LEAN]", FIX)
     r = ak("task", "create", "fix add [LEAN]", "--check", CHECK)
-    assert set(r["data"]) == {"id", "status", "deduped", "budget"} and r["data"]["deduped"] is False
+    assert {"id", "status", "deduped", "budget"} <= set(r["data"]) and r["data"]["deduped"] is False
+    assert r["data"]["language"]["summary_missing"] is True
     assert r["data"]["budget"]["minutes"] == 30
     assert r["next"].startswith("agentkit task wait " + r["data"]["id"])
     w = ak("task", "wait", r["data"]["id"], "--timeout", "90")
@@ -403,8 +404,8 @@ def test_stuck_worker_auto_retries_before_failing(ak, repo, fake):
 
 @pytest.mark.requires_bwrap
 def test_rounds_worker_auto_retries_before_failing(ak, repo, fake):
-    """Issue #34: a worker that exhausts its rounds is automatically retried
-    (resume transcript, floored budget), up to max_handoffs times, not failed outright."""
+    """Issue #34 (updated for no-max_rounds contract): max_rounds no longer caps rounds, so an
+    exploring worker hits the watchdog and still auto-retries up to max_handoffs times."""
     project(repo, ak, fake, cfg="max_rounds = 4\nmax_handoffs = 1\n")
     (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
     git(repo, "add", "-A")
@@ -413,7 +414,7 @@ def test_rounds_worker_auto_retries_before_failing(ak, repo, fake):
     fake.add("[ROUNDS]", explore)
     tid = create(ak, "fix add [ROUNDS]")
     s = wait(ak, tid)
-    assert s["status"] == "stopped" and "rounds" in s["why"], s
+    assert s["status"] == "failed" and s["stopped"] == "stuck" and "without any edit" in s["why"], s
     assert tjson(repo, tid).get("auto_retries") == 1
 
 
@@ -429,7 +430,7 @@ def test_no_diff_stuck_worker_auto_retries_before_failing(ak, repo, fake):
 
 @pytest.mark.requires_bwrap
 def test_retry_rounds_floor(ak, repo, fake):
-    """Issue #34: retry segments get floored round budgets (40->20->15)."""
+    """Issue #34 (updated for no-max_rounds contract): auto-retries carry no round cap."""
     project(repo, ak, fake, cfg="max_handoffs = 2\n")
     (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
     git(repo, "add", "-A")
@@ -437,13 +438,18 @@ def test_retry_rounds_floor(ak, repo, fake):
     explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(12)]
     fake.add("[FLOOR40]", explore)
     tid = create(ak, "fix add [FLOOR40]")
-    s = wait(ak, tid)
-    assert [e.get("max_rounds") for e in auto_retries(repo, tid)] == [20, 15]
+    wait(ak, tid)
+    evs = auto_retries(repo, tid)
+    assert [(e.get("retry"), e.get("stopped"), e.get("max_rounds")) for e in evs] == [
+        (1, "stuck", None),
+        (2, "stuck", None),
+    ]
 
 
 @pytest.mark.requires_bwrap
 def test_retry_rounds_floor_small_budget(ak, repo, fake):
-    """Issue #34: the floor never shrinks a small budget (10->10)."""
+    """Issue #34 (updated for no-max_rounds contract): small max_rounds config is ignored and
+    auto-retry still fires once without a round cap."""
     project(repo, ak, fake, cfg="max_rounds = 10\nmax_handoffs = 1\n")
     (repo / "notes.txt").write_text("".join(f"line {i}\n" for i in range(60)))
     git(repo, "add", "-A")
@@ -451,8 +457,11 @@ def test_retry_rounds_floor_small_budget(ak, repo, fake):
     explore = [{"call": "read", "args": {"spec": f"notes.txt:{i * 5 + 1}-{i * 5 + 5}"}} for i in range(12)]
     fake.add("[FLOOR10]", explore)
     tid = create(ak, "fix add [FLOOR10]")
-    s = wait(ak, tid)
-    assert [e.get("max_rounds") for e in auto_retries(repo, tid)] == [10]
+    wait(ak, tid)
+    evs = auto_retries(repo, tid)
+    assert [(e.get("retry"), e.get("stopped"), e.get("max_rounds")) for e in evs] == [
+        (1, "stuck", None),
+    ]
 
 
 @pytest.mark.requires_bwrap

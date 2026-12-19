@@ -103,9 +103,12 @@ class FakeOpenAI:
 
     def _pick(self, messages: list):
         text = json.dumps(messages)
-        for marker in sorted(self.scripts, key=len, reverse=True):
-            if marker in text:
-                return marker, self.scripts[marker]
+        # Prefer the longest matching marker; break ties by earliest occurrence so the
+        # current task's goal beats an older task's marker recalled inside PROJECT MEMORY.
+        hits = [(len(m), -text.find(m), m) for m in self.scripts if m in text]
+        if hits:
+            _, _, marker = max(hits)
+            return marker, self.scripts[marker]
         return None, self.default
 
     def respond(self, body: dict):

@@ -965,6 +965,17 @@ class Worker:
                     m["content"] = str(m["content"])[:300] + " …[folded]"
             if self.est_tokens() <= limit:
                 break
+        if self.est_tokens() > limit:
+            # Second pass: when still over budget after folding, drop the `; head: ...` preview
+            # from already-folded tool stubs (keep the marker, ok/error status, and size).
+            cut = asst[-1] if asst else 0
+            for i in range(2, cut):
+                m = self.messages[i]
+                c = str(m.get("content", ""))
+                if m.get("role") == "tool" and c.startswith("[folded]") and "; head:" in c:
+                    m["content"] = c.split("; head:", 1)[0]
+                if self.est_tokens() <= limit:
+                    break
         self._log({"role": "_compaction", "content": f"compacted to ~{self.est_tokens()} tokens (limit {limit})"})
 
     def _model_fail(self, e: ModelError) -> Outcome:
@@ -1022,7 +1033,9 @@ class Worker:
             self._add({"role": "user", "content": task_text})
         format_errors = 0
         last_fp = self.diff_fingerprint()
-        changed_once = bool(resume)  # a resumed task usually carries a diff already
+        # Only treat a resume as having already edited when the worktree actually carries a diff;
+        # a fresh task with an evidence pack passed as `resume` has not edited anything yet.
+        changed_once = bool(resume and last_fp and last_fp != hashlib.sha256().hexdigest())
         seen_results: set = set()
         no_change = 0
         last_err, same_err, err_round = None, 0, -1
