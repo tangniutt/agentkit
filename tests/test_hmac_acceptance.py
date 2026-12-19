@@ -47,6 +47,16 @@ def _root(tmp_path):
     return root
 
 
+def test_secret_round_trips_even_when_random_bytes_end_in_whitespace(home, monkeypatch):
+    raw_key = b"K" * 31 + b"\n"
+    monkeypatch.setattr(acceptance.secrets, "token_bytes", lambda n: raw_key)
+    first = acceptance._secret()
+    second = acceptance._secret()
+    assert first == second == raw_key
+    stored = (home / "accept.secret").read_bytes().strip()
+    assert len(stored) == 64 and bytes.fromhex(stored.decode("ascii")) == raw_key
+
+
 def test_manager_accept_binds_mac_and_keeps_secret_out_of_repo(tmp_path, home):
     root = _root(tmp_path)
     t = _task(root, "t111aaa")

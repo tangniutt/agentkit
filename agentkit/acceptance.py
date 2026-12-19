@@ -46,11 +46,24 @@ def _secret() -> bytes:
             pass
         with file_lock(p.with_name(_SECRET_NAME + ".lock")):
             if p.exists():
-                data = p.read_bytes().strip()
-                if len(data) >= 32:
-                    return data
+                # Store hex, never raw bytes: stripping raw random bytes can silently shorten
+                # a key that happens to end in whitespace, changing the key between processes.
+                encoded = p.read_bytes().strip()
+                try:
+                    data = bytes.fromhex(encoded.decode("ascii"))
+                except (UnicodeDecodeError, ValueError) as e:
+                    raise AKError("acceptance secret is corrupt",
+                                  "the manager HMAC key is not 32 hex-encoded bytes",
+                                  "re-create the manager home key only after verifying no task is in flight",
+                                  code="AK-ACCEPT-SECRET") from e
+                if len(data) != 32:
+                    raise AKError("acceptance secret is corrupt",
+                                  "the manager HMAC key is not 32 bytes",
+                                  "re-create the manager home key only after verifying no task is in flight",
+                                  code="AK-ACCEPT-SECRET")
+                return data
             data = secrets.token_bytes(32)
-            atomic_write(p, data, mode=0o600)
+            atomic_write(p, data.hex().encode("ascii"), mode=0o600)
             return data
     except OSError as e:
         raise AKError("acceptance secret unavailable",

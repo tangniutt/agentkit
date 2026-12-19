@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.58 — 2026-12-20
+CI fix for 0.3.57: the manager HMAC key is now stored as 64 hex characters and decoded without stripping raw random bytes. Random keys ending in whitespace bytes previously changed between processes, so manager accept/reject failed closed with `AK-ACCEPT-SECRET` after a legitimate task run. Added a regression test for a key ending in a newline byte. `acceptance.py` was added to the release module allowlist. No CLI surface or manual budget change.
+
 ## 0.3.57 — 2026-12-20
 HMAC acceptance isolation (third slice): the manager keeps one HMAC key under `$AGENTKIT_HOME`, outside the repo and outside the worker sandbox home; each task record now carries only per-actor/per-decision MACs derived from that key. `decide()` verifies the exact MAC before any accept/reject, so a worker that can read its own task record cannot retarget a decision to another task, actor, or decision. P0-B's `AGENTKIT_WORKER_TASK` check remains first and unchanged. A wrong or tampered MAC fails closed with the registered `AK-ACCEPT-SECRET`; legacy task records are enrolled once by the manager. New tests cover manager accept, forged task records, worker env scrubbing, and the real CLI accept path. No CLI surface or manual budget change.
 
