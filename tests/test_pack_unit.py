@@ -130,7 +130,12 @@ def test_resume_diff_goes_through_the_git_diff_filter(proj):
 def test_old_memory_files_without_new_fields_still_load_and_render(proj):
     root, d = proj
     p = pack.build(root, {}, dict(TASK), "builtin", root, d)
-    assert "Small functions, type hints, no globals." in p.brief
+    # The old assertion required the full body of an unscored pinned entry. That let an
+    # unranked filler spend memory-zone budget while weak-scored entries were demoted. The
+    # entry is still rendered as an L0 pointer, so "dropped" does not mean invisible.
+    assert "Small functions, type hints, no globals." not in p.brief
+    assert "index:style" in {k["id"] for k in p.manifest["kept"] if k["zone"] == "memory"}
+    assert any(r.get("reason") == "unscored" for r in p.manifest["dropped"])
 
 
 def test_manifest_is_written_and_cli_shows_context(ak, repo):

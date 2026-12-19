@@ -43,9 +43,10 @@ def test_required_edges_and_actors():
     assert SM.allowed_actors(SM.RUNNING, SM.VERIFYING) == SM.SYSTEM
     for to in (SM.PASSED, SM.NEEDS_REVIEW, SM.FAILED, SM.TIMED_OUT, SM.INFRA_FAILED):
         assert SM.allowed_actors(SM.VERIFYING, to) == SM.SYSTEM, to
-    # a clean pass accepts from system or human; a flagged record only from a human
+    # a clean pass accepts from system or human; a flagged record only from a decisive seat
+    # (human, or plan on the narrow confirm-only edge enforced in tasks.decide).
     assert SM.allowed_actors(SM.PASSED, SM.ACCEPTED) == SM.BOTH
-    assert SM.allowed_actors(SM.NEEDS_REVIEW, SM.ACCEPTED) == SM.HUMAN
+    assert SM.allowed_actors(SM.NEEDS_REVIEW, SM.ACCEPTED) == SM.CONFIRM
     assert SM.allowed_actors(SM.NEEDS_REVIEW, SM.REJECTED) == SM.HUMAN
     # retries
     assert SM.allowed_actors(SM.FAILED, SM.QUEUED) == SM.BOTH
@@ -55,12 +56,13 @@ def test_required_edges_and_actors():
 def test_needs_review_is_never_widened_for_system():
     for (src, dst), actors in SM.TRANSITIONS.items():
         if src == SM.NEEDS_REVIEW and dst == SM.ACCEPTED:
-            assert actors == SM.HUMAN
+            assert actors == SM.CONFIRM
     with pytest.raises(AKError) as e:
         SM.check(SM.NEEDS_REVIEW, SM.ACCEPTED, "system")
     assert e.value.code == "AK-TASK-STATE"
-    # the human may
+    # the two decisive seats may; plan's narrow condition is rechecked in tasks.decide
     SM.check(SM.NEEDS_REVIEW, SM.ACCEPTED, "human")
+    SM.check(SM.NEEDS_REVIEW, SM.ACCEPTED, "plan")
 
 
 # ---------------------------------------------------------------- transition + event log
@@ -166,7 +168,7 @@ def _receipt(repo, tid, checks):
 
 def test_decide_accepts_a_clean_pass_and_logs_transition(repo):
     tid = _task(repo)
-    out = tasks.decide(repo, tid, True)
+    out = tasks.decide(repo, tid, True, actor="human")
     assert out["accepted"]
     rec = tasks.load(repo, tid)
     assert rec["state"] == SM.ACCEPTED
@@ -206,7 +208,7 @@ def test_decide_human_force_still_refuses_a_failed_check(repo):
 
 def test_decide_reject_routes_through_transition(repo):
     tid = _task(repo, verdict="needs_review")
-    out = tasks.decide(repo, tid, False, "wrong approach")
+    out = tasks.decide(repo, tid, False, "wrong approach", actor="human")
     assert out["rejected"]
     rec = tasks.load(repo, tid)
     assert rec["state"] == SM.REJECTED
@@ -217,7 +219,7 @@ def test_decide_reject_routes_through_transition(repo):
 def test_decide_refuses_a_task_with_no_verdict(repo):
     tid = _task(repo, status="running", verdict=None)
     with pytest.raises(AKError) as e:
-        tasks.decide(repo, tid, True)
+        tasks.decide(repo, tid, True, actor="human")
     assert e.value.code == "AK-TASK-STATE"
 
 
@@ -242,13 +244,15 @@ def test_group_step_decides_as_system(monkeypatch):
     assert seen == []
 
 
-def test_plan_confirm_only_decides_as_human():
+def test_plan_confirm_only_decides_as_plan():
     import inspect
 
     from agentkit import plans
 
     src = inspect.getsource(plans.step)
-    assert 'actor="human" if confirm_only else "system"' in src
+    # The old assertion expected actor="human" here. That encoded the defect: a plan runner
+    # claimed a human had accepted the flagged record. Plan now has its own logged seat.
+    assert 'actor="plan" if confirm_only else "system"' in src
 
 
 # ---------------------------------------------------------------- timeout end-to-end

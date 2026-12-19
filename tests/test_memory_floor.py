@@ -93,15 +93,23 @@ def test_the_on_task_entry_stays(proj):
     assert "corpus-harvest" in {k["id"] for k in p.manifest["kept"] if k["zone"] == "memory"}
 
 
-def test_an_entry_recall_never_scored_is_admitted(proj):
-    """No relevance evidence either way is not a refusal: a store entry the recall arms never
-    ranked (an old pinned note that matches nothing in the goal) keeps the old behaviour."""
+def test_an_entry_recall_never_scored_is_index_only(proj):
+    """An unscored filler must not outrank a weak-scored entry the floor refused.
+
+    The old assertion admitted the full body ("no evidence either way is not a refusal").
+    That was the default-allow half of the floor: an unranked entry spent L2 budget while a
+    weak-scored one was demoted to an index line. The default-deny rule sends both to the
+    index path and records the reason as ``unscored``.
+    """
     root, d, task = proj
     memory.add(Ctx(root=root, cwd=root), "Repo style", "Small functions, no globals.", "conventions",
                pinned=True, mid="owner-style")
     p = _build(root, d, task)
-    assert "Small functions, no globals." in p.brief
-    assert "owner-style" in {k["id"] for k in p.manifest["kept"] if k["zone"] == "memory"}
+    assert "Small functions, no globals." not in p.brief
+    assert "owner-style" not in {k["id"] for k in p.manifest["kept"] if k["zone"] == "memory"}
+    assert "index:owner-style" in {k["id"] for k in p.manifest["kept"] if k["zone"] == "memory"}
+    row = next(r for r in p.manifest["dropped"] if r["id"] == "owner-style")
+    assert row["reason"] == "unscored" and row["score"] is None
 
 
 def test_must_items_and_index_lines_are_exempt_whatever_their_score(proj):

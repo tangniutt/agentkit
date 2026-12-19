@@ -476,15 +476,15 @@ def test_must_content_survives_byte_for_byte(proj):
     agents = (root / "AGENTS.md").read_text(encoding="utf-8")
     assert "Run `python -m pytest -q` before finishing." in p.brief
     assert "Keep functions small." in p.brief
-    # pinned decision bodies arrive exactly as stored
-    for mid, body in (("test-command", "python -m pytest -q"),
-                      ("style", "Small functions, type hints, no globals.")):
-        m = [x for x in memory.load_all(Ctx(root=root, cwd=root)) if x.get("id") == mid][0]
-        assert body in pack._entry_text(m), mid
-        assert body in p.brief, mid
-    # the arbiter may not rewrite text, only select it; pinned content arrives as a full entry
+    # A scored pinned entry still arrives byte-for-byte. The old assertion also required the
+    # full body of `style`, which recall never scored; that let an unranked filler outrank a
+    # weak-scored entry. It now gets an L0 pointer, and the arbiter still never rewrites text.
+    m = [x for x in memory.load_all(Ctx(root=root, cwd=root)) if x.get("id") == "test-command"][0]
+    body = "python -m pytest -q"
+    assert body in pack._entry_text(m)
+    assert body in p.brief
     kept_texts = {k["id"]: k for k in p.manifest["kept"]}
     assert kept_texts["test-command"]["must"] is False        # pinned entries fill, not must=True
-    assert kept_texts["style"]["must"] is False
+    assert kept_texts["index:style"]["must"] is True
     assert ("memory", "test-command") in {(k["zone"], k["id"]) for k in p.manifest["kept"]}
     assert agents  # fixture sanity

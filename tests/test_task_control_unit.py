@@ -138,9 +138,9 @@ def test_answer_clears_question_and_resumes(repo, monkeypatch):
 
 def test_accept_requires_pass_and_reject_records_reason(repo):
     tid, _ = _task(repo)
-    accepted = tasks.decide(repo, tid, True)
+    accepted = tasks.decide(repo, tid, True, actor="human")
     assert accepted["accepted"] and not accepted["merged"]
-    rejected = tasks.decide(repo, tid, False, "wrong approach")
+    rejected = tasks.decide(repo, tid, False, "wrong approach", actor="human")
     assert rejected["rejected"] and tasks.load(repo, tid)["rejection_reason"] == "wrong approach"
 
 
@@ -155,7 +155,7 @@ def _receipt(repo, tid, checks):
 def test_accept_force_needs_review_all_checks_pass(repo):
     tid, _ = _task(repo, verdict="needs_review")
     flags = _receipt(repo, tid, [{"result": "pass"}, {"result": "pass"}])
-    out = tasks.decide(repo, tid, True, force=True)
+    out = tasks.decide(repo, tid, True, force=True, actor="human")
     assert out["accepted"]
     rec = tasks.load(repo, tid)
     assert rec["suspicious_override"] == {"forced": True, "flags": flags}
@@ -165,7 +165,7 @@ def test_accept_force_refuses_failed_check(repo):
     tid, _ = _task(repo, verdict="needs_review")
     _receipt(repo, tid, [{"result": "pass"}, {"result": "fail"}])
     with pytest.raises(AKError) as exc:
-        tasks.decide(repo, tid, True, force=True)
+        tasks.decide(repo, tid, True, force=True, actor="human")
     assert exc.value.code == "AK-TASK-STATE"
 
 
@@ -173,7 +173,7 @@ def test_accept_force_needs_review_without_force_refuses(repo):
     tid, _ = _task(repo, verdict="needs_review")
     _receipt(repo, tid, [{"result": "pass"}])
     with pytest.raises(AKError) as exc:
-        tasks.decide(repo, tid, True)
+        tasks.decide(repo, tid, True, actor="human")
     assert exc.value.code == "AK-TASK-STATE"
 
 
@@ -232,7 +232,7 @@ def test_accept_lands_worktree_changes_on_task_branch(repo):
     (wt / "new.py").write_text("NEW = 1\n", encoding="utf-8")
     (wt / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
     (wt / "ignored.log").write_text("noise\n", encoding="utf-8")
-    accepted = tasks.decide(repo, tid, True)
+    accepted = tasks.decide(repo, tid, True, actor="human")
     assert accepted["accepted"] and accepted.get("committed"), accepted
     assert tasks._git(repo, "show", f"agentkit/{tid}:a.py") == "A = 2\n"
     assert tasks._git(repo, "show", f"agentkit/{tid}:new.py") == "NEW = 1\n"
@@ -252,7 +252,7 @@ def test_accept_lands_staged_deletions(repo):
     tid, wt = _task(repo)
     (wt / "new.py").write_text("NEW = 1\n", encoding="utf-8")
     tasks._git(wt, "rm", "-q", "a.py")
-    accepted = tasks.decide(repo, tid, True)
+    accepted = tasks.decide(repo, tid, True, actor="human")
     assert accepted["accepted"] and accepted.get("committed"), accepted
     tree = tasks._git(repo, "ls-tree", "-r", "--name-only", f"agentkit/{tid}")
     assert "a.py" not in tree and "new.py" in tree
@@ -265,7 +265,7 @@ def test_accept_with_clean_worktree_commits_nothing(repo):
     """Issue #14 guardrail: a no-change task must not gain a manufactured commit."""
     tid, _ = _task(repo)
     base = tasks._git(repo, "rev-parse", f"agentkit/{tid}").strip()
-    accepted = tasks.decide(repo, tid, True)
+    accepted = tasks.decide(repo, tid, True, actor="human")
     assert accepted["accepted"] and not accepted.get("committed")
     assert tasks._git(repo, "rev-parse", f"agentkit/{tid}").strip() == base
 

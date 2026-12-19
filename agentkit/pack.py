@@ -1218,6 +1218,9 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
                                     "reason": "memory-store-absent", "status": store_state,
                                     "detail": detail[:160]})
     by_id = {m["id"]: m for m in mems}
+    # Snapshot entries are already gated by their exported provisional/front matter; this host
+    # cannot have a provenance record for them, so they must not be denied by the local ledger.
+    snapshot_ids = {m["id"] for m in snapshot_mems} if snapshot_mems else set()
     pack_ids = [i for i in (t.get("memory_pack") or []) if i in by_id]
     # te44129: a memory filler has to be relevant to THIS task, not merely budget-shaped. The
     # relevance is the recall's own RRF score against the goal/touched paths; a score below
@@ -1234,6 +1237,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         rel = {}
     below_floor: list = []
     proc_below_floor: list = []
+    floor_decisions: dict = {"memory": {}, "procedures": {}}
 
     dec_items, mem_items = [], []
     used_ids: set = set()
@@ -1241,27 +1245,38 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         if m.get("category") != "decisions":
             continue
         forced = _hits(_anchor_paths(m), touched) or m.get("pinned")
+        src = "snapshot" if m["id"] in snapshot_ids else m["id"]
         it = Item("decisions", m["id"], _entry_text(m), 2.0 if m["id"] in pack_ids else 1.0, bool(forced), "L2",
-                  m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))])
+                  src, alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))])
         dec_items.append(it)
         used_ids.add(m["id"])
     for rank, m in enumerate([by_id[i] for i in pack_ids if i not in used_ids and not _weak_observation(by_id[i])] +
                              [m for m in mems if m.get("pinned") and m["id"] not in used_ids and m["id"] not in pack_ids
                               and not _weak_observation(m)]):
         score = 10.0 - rank * 0.1 if m["id"] in pack_ids else 5.0 - rank * 0.01
-        # te44129: the floor is on the RECALL score, never on the ad-hoc fill order above. Only
-        # entries recall actually scored can be refused: an entry recall never ranked (a pinned
-        # host note that matches nothing in the goal) has no relevance evidence either way, exactly
-        # like a build where recall failed, so it is admitted -- the pre-0.3.15 behaviour. Must
-        # items and index lines never reach this loop. A pinned entry is NOT exempt: the machine-
-        # maintained auto entries (model-stats, outcome-*, task-failures) are written pinned, and
-        # exempting them would exempt exactly the noise this gate exists to refuse.
+        # The floor is on the RECALL score, never on the ad-hoc fill order above. An entry recall
+        # never ranked has no relevance evidence, so it may not outrank a weak-scored entry the
+        # floor refused: both drop to the L0 index path. Must items and index lines never reach
+        # this loop. A pinned entry is NOT exempt: the machine-maintained auto entries
+        # (model-stats, outcome-*, task-failures) are written pinned, and exempting them would
+        # exempt exactly the noise this gate exists to refuse.
         r = rel.get(m["id"])
-        if floor > 0 and r is not None and r < floor:
-            below_floor.append({"id": m["id"], "score": round(r, 5), "tokens": estimate(_entry_text(m))})
+        if floor > 0 and r is None:
+            below_floor.append({"id": m["id"], "score": None, "reason": "unscored",
+                                "tokens": estimate(_entry_text(m))})
+            floor_decisions["memory"][m["id"]] = "unscored"
             used_ids.add(m["id"])
             continue
-        mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", m["id"],
+        if floor > 0 and r < floor:
+            below_floor.append({"id": m["id"], "score": round(r, 5), "reason": "below-floor",
+                                "tokens": estimate(_entry_text(m))})
+            floor_decisions["memory"][m["id"]] = "below-floor"
+            used_ids.add(m["id"])
+            continue
+        if floor > 0:
+            floor_decisions["memory"][m["id"]] = "scored"
+        src = "snapshot" if m["id"] in snapshot_ids else m["id"]
+        mem_items.append(Item("memory", m["id"], _entry_text(m), score, False, "L2", src,
                               alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))], rel=r))
         used_ids.add(m["id"])
     # C-22 5.1 project pages: constraints + rejected bind (decisions zone, must); the other two rank in memory
@@ -1277,8 +1292,8 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # item score below (``1.0 + 0.1 * len(evidence)``) is seniority, not relevance, so it cannot
     # decide admission on its own; the recall's RRF score against this task's goal does. A
     # procedure below ``[pack] procedures_floor`` is refused even with room left, recorded
-    # ``below-floor`` with its score, and put back into the L0 index pass below. Items recall
-    # never scored (no evidence either way) and index lines are admitted, as in the memory zone.
+    # ``below-floor`` with its score, and put back into the L0 index pass below. An unscored
+    # procedure is recorded ``unscored`` and uses the same index path; index lines are exempt.
     ttype = str(t.get("type") or "")
     proc_items = []
     for m in mems:
@@ -1288,20 +1303,30 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         if applies and ttype not in applies and "*" not in applies:
             continue
         r = rel.get(m["id"])
-        if proc_floor > 0 and r is not None and r < proc_floor:
-            proc_below_floor.append({"id": m["id"], "score": round(r, 5),
+        if proc_floor > 0 and r is None:
+            proc_below_floor.append({"id": m["id"], "score": None, "reason": "unscored",
                                      "tokens": estimate(_entry_text(m))})
+            floor_decisions["procedures"][m["id"]] = "unscored"
             used_ids.add(m["id"])
             continue
+        if proc_floor > 0 and r < proc_floor:
+            proc_below_floor.append({"id": m["id"], "score": round(r, 5), "reason": "below-floor",
+                                     "tokens": estimate(_entry_text(m))})
+            floor_decisions["procedures"][m["id"]] = "below-floor"
+            used_ids.add(m["id"])
+            continue
+        if proc_floor > 0:
+            floor_decisions["procedures"][m["id"]] = "scored"
+        src = "snapshot" if m["id"] in snapshot_ids else m["id"]
         proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
-                               False, "L2", m["id"], alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))], rel=r))
+                               False, "L2", src, alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))], rel=r))
         used_ids.add(m["id"])
     zones["decisions"] = _fill(dedup(dec_items), budget["decisions"], manifest,
                                reserve=st["must_tokens"] or 0)
     zones["procedures"] = _fill(dedup(proc_items), budget["procedures"], manifest)
     for row in proc_below_floor:
         manifest["dropped"].append({"zone": "procedures", "id": row["id"], "tokens": row["tokens"],
-                                    "reason": "below-floor", "score": row["score"]})
+                                    "reason": row.get("reason", "below-floor"), "score": row["score"]})
     if proc_floor > 0:
         manifest["procedures_floor"] = proc_floor
     if proc_below_floor:
@@ -1331,9 +1356,13 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # (0.3.13's rule). `used_ids` keeps it out of the procedures re-proposal.
     for row in below_floor:
         manifest["dropped"].append({"zone": "memory", "id": row["id"], "tokens": row["tokens"],
-                                    "reason": "below-floor", "score": row["score"]})
+                                    "reason": row.get("reason", "below-floor"), "score": row["score"]})
     if floor > 0:
         manifest["memory_floor"] = floor
+    if floor > 0 or proc_floor > 0:
+        # Both the drop and the admit side are auditable: a reader can tell whether an entry
+        # earned its L2 slot by a recall score, or was demoted for no score at all.
+        manifest["floor_decisions"] = {z: rows for z, rows in floor_decisions.items() if rows}
     rest = [by_id[r["id"]] for r in below_floor if r["id"] in by_id] + \
            [m for m in mems if m["id"] not in used_ids]
     if rest:
@@ -1509,9 +1538,9 @@ def _trust_of(ctx, it: Item, table: Optional[dict] = None) -> Optional[str]:
     """The provenance trust of one proposed item, read from the ledger; never overridden.
 
     Only persistent worker output has a record (memory entries, pages, scratchpad findings);
-    project/skill/doc content and owner rules are owner-controlled or repo-checked, and an
-    entry with no record is legacy-like and passes. Step 3 gates already refuse provisional
-    output before it is proposed; the arbiter re-checks as the last word.
+    project/skill/doc content and owner rules are owner-controlled or repo-checked and return
+    no trust here. After the one-shot legacy migration, a memory/scratchpad output with no
+    record is provisional, not legacy-pass. The arbiter re-checks as the last word.
 
     ``table`` is one ``provenance.index(ctx)`` read shared across every candidate, so an N-entry
     memory does not pay N store reads and N lock acquisitions per build."""
@@ -1524,13 +1553,16 @@ def _trust_of(ctx, it: Item, table: Optional[dict] = None) -> Optional[str]:
             kind = "memory"
         elif zone == "scratchpad":
             kind = "scratchpad"
-        if kind is None or not key:
+        # Index lines are pointers, not worker output; a snapshot entry was already gated by
+        # the exported provisional mirror on the host that wrote it.
+        if kind is None or not key or key.startswith("index:") or str(it.source or "") == "snapshot":
             return None
         mid = key.replace("page:", "", 1) if key.startswith("page:") else key
         if table is not None:
-            return table.get(provenance._pid(kind, mid))
-        rec = provenance.get(ctx, kind, mid)
-        return (rec or {}).get("trust")
+            # index() has already crossed the migration line; an absent pid is provisional.
+            return table.get(provenance._pid(kind, mid), provenance.PROVISIONAL)
+        return (provenance.PROMOTED if provenance.usable(ctx, kind, mid)
+                else provenance.PROVISIONAL)
     except Exception:  # noqa: BLE001 -- a provenance read must never break context assembly
         return None
 

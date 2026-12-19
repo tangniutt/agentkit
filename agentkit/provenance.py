@@ -31,14 +31,19 @@ Both are idempotent and safe to re-run after a crash mid-decision: promotion re-
 memory flag clear even when the record was already moved.
 
 A record is stored under ``.agentkit/state/provenance.json`` (runtime state, gitignored).
-Output written before this module has no record; it is treated as ``promoted`` (legacy) and
-never silently dropped.
+Output written before this module has no record. On first trust read a one-shot migration
+gives every discoverable legacy output an explicit record (provisional front matter stays
+provisional; everything else keeps its access as promoted) and writes the migration event.
+After that marker, no record means provisional: a new unrecorded output is never promoted by
+accident.
 """
 
 from __future__ import annotations
 
 import importlib
 import json
+import os
+import re
 import secrets
 import sys
 import time
@@ -71,6 +76,7 @@ BIRTH = {"worker": PROVISIONAL, "system": PROMOTED, "human": PROMOTED}
 
 STATE_FILE = "provenance.json"
 LOCK_FILE = "provenance.lock"
+MIGRATED_AT = "legacy_migrated_at"
 
 
 def _now(now: Optional[float] = None) -> str:
@@ -122,6 +128,149 @@ def _save(ctx: Ctx, data: dict) -> None:
 
 def _pid(kind: str, key: Optional[str]) -> str:
     return f"{kind}:{key}" if key is not None else f"{kind}:{secrets.token_hex(8)}"
+
+
+# ---------------------------------------------------------------- one-shot legacy migration
+
+
+def _front_matter(path: Path) -> dict:
+    """Read the JSON front matter of a memory markdown file without importing memory.py."""
+    out: dict = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return out
+    if not text.startswith("---\n"):
+        return out
+    end = text.find("\n---", 4)
+    if end < 0:
+        return out
+    for line in text[4:end].splitlines():
+        if ":" not in line:
+            continue
+        key, raw = line.split(":", 1)
+        try:
+            out[key.strip()] = json.loads(raw.strip())
+        except ValueError:
+            out[key.strip()] = raw.strip()
+    return out
+
+
+def _legacy_record(pid: str, kind: str, key, origin_actor: str, origin_task: Optional[str],
+                   stamp: str, reason: str, extra: Optional[dict] = None) -> dict:
+    birth = BIRTH[origin_actor]
+    rec = {"id": pid, "kind": kind, "key": key, "origin_task": origin_task,
+           "origin_actor": origin_actor, "trust": birth, "created": stamp,
+           "promoted_by": origin_actor if birth == PROMOTED else None,
+           "promoted_at": stamp if birth == PROMOTED else None,
+           "events": [{"from": None, "to": birth, "actor": origin_actor, "ts": stamp,
+                       "reason": reason[:200]}]}
+    if extra:
+        rec.update({k: v for k, v in extra.items() if k not in rec})
+    return rec
+
+
+def _legacy_sources(ctx: Ctx) -> tuple:
+    """Discoverable legacy outputs. Nothing here upgrades a record that already exists."""
+    memory_dir = ctx.state_path("memory", create=False)
+    script_dir = ctx.state_path("scripts", create=False)
+    group_home = Path(os.path.expanduser(os.environ.get("AGENTKIT_HOME") or "~/.agentkit")) / "groups"
+    return memory_dir, script_dir, group_home
+
+
+def _migrate_unlocked(ctx: Ctx, data: dict, *, actor: str, now: Optional[float],
+                      reason: str) -> dict:
+    """Write explicit records for legacy outputs; caller holds the provenance lock."""
+    stamp = _now(now)
+    why = reason or "one-shot legacy provenance migration"
+    added: list = []
+    memory_dir, script_dir, group_home = _legacy_sources(ctx)
+
+    if memory_dir.is_dir():
+        for p in sorted(memory_dir.glob("*.md")):
+            meta = _front_matter(p)
+            key = str(meta.get("id") or p.stem)
+            provisional = meta.get("provisional") is True or str(meta.get("provisional")).lower() == "true"
+            origin_actor = "worker" if provisional else "system"
+            pid = _pid("memory", key)
+            if pid not in data["records"]:
+                data["records"][pid] = _legacy_record(
+                    pid, "memory", key, origin_actor,
+                    (str(meta.get("task")) if provisional and meta.get("task") else None),
+                    stamp, why + (" (provisional preserved)" if provisional else " (access preserved)"))
+                added.append(pid)
+
+    if script_dir.is_dir():
+        for d in sorted(p for p in script_dir.iterdir() if p.is_dir()):
+            meta = {}
+            try:
+                meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                pass
+            key = str(meta.get("name") or d.name)
+            pid = _pid("script", key)
+            if pid not in data["records"]:
+                extra = {"verified_sha": str(meta["verified_sha"])} if meta.get("verified_sha") else None
+                data["records"][pid] = _legacy_record(pid, "script", key, "system", None,
+                                                      stamp, why + " (access preserved)", extra)
+                added.append(pid)
+
+    if group_home.is_dir():
+        for gdir in sorted(p for p in group_home.iterdir() if p.is_dir()):
+            pad = gdir / "scratchpad.json"
+            if not pad.is_file():
+                continue
+            try:
+                doc = json.loads(pad.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                continue
+            if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+                continue
+            # Read-only: group state normally lives in the manager home. The migration must
+            # never rewrite a user's pad file; only entries that already carry a record id can
+            # be promoted explicitly and keep their access.
+            for entry in doc["entries"]:
+                if not isinstance(entry, dict) or not entry.get("file"):
+                    continue
+                pid = entry.get("record_id")
+                if not isinstance(pid, str) or not pid or pid in data["records"]:
+                    continue
+                data["records"][pid] = _legacy_record(
+                    pid, "scratchpad", pid, "system", None, stamp,
+                    why + " (scratchpad access preserved)")
+                added.append(pid)
+
+    data[MIGRATED_AT] = stamp
+    data["legacy_migration"] = {"actor": actor, "reason": why[:200], "added": added}
+    return {"migrated": len(added), "records": added, "at": stamp, "already": False}
+
+
+def migrate_legacy(ctx_or_root, *, actor: str = "system", now: Optional[float] = None,
+                   reason: str = "") -> dict:
+    """Run the one-shot legacy migration. Safe to call twice; later calls are no-ops.
+
+    Existing outputs keep their access: an explicit ``provisional`` front matter stays
+    provisional, everything else is recorded as promoted with a migration event. No trust
+    decision is inferred from a file's own claim beyond that mirror.
+    """
+    if actor not in ("system", "human"):
+        raise AKError("legacy migration needs actor system or human", "", None,
+                      data={"actor": actor}, code="AK-PROVENANCE")
+    ctx = _ctx(ctx_or_root)
+    with file_lock(_lock_path(ctx, create=True)):
+        data = _read(ctx)
+        if data.get(MIGRATED_AT):
+            return {"migrated": 0, "records": [], "at": data[MIGRATED_AT], "already": True}
+        out = _migrate_unlocked(ctx, data, actor=actor, now=now, reason=reason)
+        _save(ctx, data)
+        return out
+
+
+def _ensure_migrated(ctx: Ctx) -> None:
+    """Trust reads cross the migration line once; writes and raw get() stay untouched."""
+    if _read(ctx).get(MIGRATED_AT):
+        return
+    migrate_legacy(ctx)
 
 
 def check(frm: str, to: str, actor: str) -> None:
@@ -247,16 +396,19 @@ def trust(ctx_or_root, kind: str, key: str) -> Optional[str]:
 def usable(ctx_or_root, kind: str, key: str) -> bool:
     """The one gate: may a prompt, dispatch or reuse take this output?
 
-    An output with no record is legacy history and stays usable; a recorded output is usable
-    only once promoted. Provisional and revoked output is refused everywhere.
+    The first trust read migrates discoverable legacy outputs. After that no record means
+    provisional, never promoted: provisional and revoked output is refused everywhere.
     """
-    rec = get(ctx_or_root, kind, key)
-    return rec is None or rec.get("trust") == PROMOTED
+    ctx = _ctx(ctx_or_root)
+    _ensure_migrated(ctx)
+    rec = get(ctx, kind, key)
+    return rec is not None and rec.get("trust") == PROMOTED
 
 
 def index(ctx_or_root) -> dict:
     """``{pid: trust}`` for the whole store -- one read for a caller checking many entries."""
     ctx = _ctx(ctx_or_root)
+    _ensure_migrated(ctx)
     if not _store_path(ctx, create=False).exists():
         return {}
     with file_lock(_lock_path(ctx, create=False)):
@@ -267,15 +419,15 @@ def index(ctx_or_root) -> dict:
 def usable_pid(ctx_or_root, pid: Optional[str], *, known: Optional[dict] = None) -> bool:
     """Gate one record id (scratchpad / evidence entries carry their record id).
 
-    A missing id or a dangling id is legacy-like and stays usable; only a record that is
-    really present and not promoted is refused. ``known`` reuses one :func:`index` read.
+    After the one-shot migration a missing or dangling id is provisional: only a record that
+    is really present and promoted is admitted. ``known`` reuses one :func:`index` read.
     """
+    ctx = _ctx(ctx_or_root)
+    _ensure_migrated(ctx)
     if not pid:
-        return True
-    table = known if known is not None else index(ctx_or_root)
-    if pid not in table:
-        return True
-    return table[pid] == PROMOTED
+        return False
+    table = known if known is not None else index(ctx)
+    return table.get(pid) == PROMOTED
 
 
 def for_task(ctx_or_root, task_id: str) -> list:

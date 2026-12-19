@@ -629,6 +629,27 @@ def _readable(ctx: Ctx, path: str) -> Path:
     return real
 
 
+def _proposal_origin(ctx: Ctx, doc: dict) -> tuple:
+    """The evidence task behind a proposal and whether that task was accepted."""
+    def accepted(tid: str) -> bool:
+        try:
+            t = tasks.load(ctx.root, str(tid))
+        except AKError:
+            return False
+        return bool(t.get("accepted"))
+
+    tid = doc.get("task")
+    if isinstance(tid, str) and tid:
+        return tid, accepted(tid)
+    window = doc.get("window") if isinstance(doc.get("window"), dict) else {}
+    rows = window.get("tasks") if isinstance(window.get("tasks"), list) else []
+    ids = [str(r.get("id")) for r in rows if isinstance(r, dict) and r.get("id")]
+    if ids:
+        return "curator-window", all(accepted(i) for i in ids)
+    # Page drafts and other host-derived proposals have no unaccepted task behind them.
+    return None, True
+
+
 def apply_proposal(ctx: Ctx, path: str) -> dict:
     """Execute the valid actions of a proposal file. The only code path that writes memory entries."""
     p = _readable(ctx, path)
@@ -646,24 +667,55 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
     norm = _validate([_entry_brief(ctx, m) for m in memory.load_all(ctx)], doc)
     applied, skipped = [], [{"op": i.get("action", {}).get("op") if isinstance(i.get("action"), dict) else None,
                              "why": i["why"]} for i in norm["invalid"]]
+    # The guard used to live only in eval/. Wire it into the real apply path: a flagged action
+    # is skipped with a named reason, never silently applied. No corpus means no evidence, which
+    # is recorded on the proposal rather than guessed.
+    try:
+        from . import curator_guard as G
+
+        guard = G.check_store(ctx, p)
+    except Exception:  # noqa: BLE001 -- a missing/broken corpus must not corrupt a valid apply
+        guard = {"available": False, "reason": "guard-error"}
+    doc["guard"] = guard
+    flagged = {str(f.get("id")) for f in (guard.get("findings") or [])
+               if isinstance(f, dict) and f.get("id")} if guard.get("available") else set()
+    origin_task, source_accepted = _proposal_origin(ctx, doc)
     for a in norm["actions"]:
         op = a["op"]
+        if a.get("id") in flagged:
+            kinds = [f.get("kind") for f in guard.get("findings") or []
+                     if isinstance(f, dict) and f.get("id") == a.get("id")]
+            skipped.append({"op": op, "id": a.get("id"), "why": "guard:" + ",".join(sorted(str(k) for k in kinds))})
+            continue
         if op == "noop":
             skipped.append({"op": "noop", "id": a.get("id"), "why": "noop"})
             continue
         try:
             if op == "add":
+                # A curator entry derived from an unaccepted task is worker output: it stays
+                # provisional until that task is accepted. Host/page proposals stay promoted.
+                provisional = not source_accepted
                 m = memory.add(ctx, a["title"], a["body"], a["category"], mid=a["id"], source="curator",
-                               kind=a.get("kind"), applies_to=a.get("applies_to"))
-            elif op == "update":
-                m = memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
-                                        category=a.get("category"))
+                               kind=a.get("kind"), applies_to=a.get("applies_to"),
+                               provisional=provisional,
+                               task=(origin_task if provisional and origin_task else None),
+                               evidence_task=(origin_task if source_accepted and origin_task else None))
             else:
-                mp = memory._memory_path(ctx, a["id"])
-                if not mp.exists():
-                    raise AKError(f"no memory '{a['id']}'", "it disappeared since the proposal was written", None,
-                                  code="AK-MEMORY")
-                mp.unlink()
+                from . import provenance
+
+                trusted = provenance.trust(ctx, "memory", str(a["id"])) == provenance.PROMOTED
+                if not source_accepted and trusted:
+                    skipped.append({"op": op, "id": a.get("id"), "why": "unaccepted-task-cannot-write-trusted-memory"})
+                    continue
+                if op == "update":
+                    m = memory.update_entry(ctx, a["id"], title=a.get("title"), body=a.get("body"),
+                                            category=a.get("category"))
+                else:
+                    mp = memory._memory_path(ctx, a["id"])
+                    if not mp.exists():
+                        raise AKError(f"no memory '{a['id']}'", "it disappeared since the proposal was written", None,
+                                      code="AK-MEMORY")
+                    mp.unlink()
         except (AKError, OSError) as e:
             skipped.append({"op": op, "id": a.get("id"), "why": _clip(e, 200)})
             continue
@@ -682,4 +734,5 @@ def apply_proposal(ctx: Ctx, path: str) -> dict:
     atomic_write(p, json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
     return {"proposal": ctx.rel(p), "applied": len(applied), "skipped": len(skipped),
             "actions": applied, "skipped_actions": skipped, "applied_at": doc["applied_at"],
+            "guard": {"available": guard.get("available"), "verdict": guard.get("verdict")},
             **({"pages": pages_written} if pages_written else {})}

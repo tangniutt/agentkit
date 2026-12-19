@@ -55,10 +55,10 @@ def test_worker_marker_refuses_accept_and_reject(tmp_path, monkeypatch, quiet):
     t = _task(root)
     monkeypatch.setenv(MARKER, t["id"])
     with pytest.raises(AKError) as exc:
-        tasks.decide(root, t["id"], True)
+        tasks.decide(root, t["id"], True, actor="human")
     assert exc.value.code == "AK-SELF-ACCEPT"
     with pytest.raises(AKError) as exc:
-        tasks.decide(root, t["id"], False, "no")
+        tasks.decide(root, t["id"], False, "no", actor="human")
     assert exc.value.code == "AK-SELF-ACCEPT"
     # nothing changed: neither accepted nor rejected
     rec = tasks.load(root, t["id"])
@@ -83,7 +83,7 @@ def test_human_accept_of_passed_is_unchanged(tmp_path, monkeypatch, quiet):
     root = _root(tmp_path)
     t = _task(root)
     monkeypatch.delenv(MARKER, raising=False)
-    out = tasks.decide(root, t["id"], True)
+    out = tasks.decide(root, t["id"], True, actor="human")
     assert out["accepted"] is True
 
 
@@ -91,7 +91,7 @@ def test_human_force_accept_of_needs_review_with_passing_checks_is_unchanged(tmp
     root = _root(tmp_path)
     t = _task(root, verdict="needs_review", checks=[{"name": "pytest", "result": "pass"}])
     monkeypatch.delenv(MARKER, raising=False)
-    out = tasks.decide(root, t["id"], True, force=True)
+    out = tasks.decide(root, t["id"], True, force=True, actor="human")
     assert out["accepted"] is True
 
 

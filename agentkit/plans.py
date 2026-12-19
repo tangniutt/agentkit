@@ -333,11 +333,12 @@ def step(ctx: Ctx, pid: str, a=None) -> dict:
                          actor="system")
         else:
             # A confirm-only integration slice (no diff, every check green) is the manager-class
-            # decision the plan runner is trusted to make: it runs as `human` and confirms the
-            # flagged record. Everything else is a plain `system` accept of a clean pass, which the
-            # state machine refuses for a needs_review record no matter what flag is passed.
+            # decision the plan runner is trusted to make. It runs as its own `plan` seat so the
+            # state-event log never claims a human accepted the record; tasks.decide rechecks
+            # the narrow no_diff + all-checks-pass condition. Everything else stays a plain
+            # `system` accept of a clean pass.
             tasks.decide(ctx.root, tid, True, force=confirm_only,
-                         actor="human" if confirm_only else "system")
+                         actor="plan" if confirm_only else "system")
             t = tasks.load(ctx.root, tid)
             ident = [] if _git(ctx.root, "config", "user.email").stdout.strip() else \
                 ["-c", "user.name=agentkit", "-c", "user.email=agentkit@localhost"]   # same fallback as task accept

@@ -475,7 +475,7 @@ def test_s5_decide_accept_is_the_only_learning_gate(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(tasks, "learn", lambda *a, **k: calls.append(k.get("accepted")))
     monkeypatch.setattr(tasks, "_land_task_changes", lambda *a, **k: None)
-    tasks.decide(root, t["id"], True)
+    tasks.decide(root, t["id"], True, actor="human")
     assert calls == [True]
-    tasks.decide(root, t["id"], False, "no")
+    tasks.decide(root, t["id"], False, "no", actor="human")
     assert calls == [True, False]

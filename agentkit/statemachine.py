@@ -6,21 +6,22 @@ The task record keeps its historical ``status`` field for every existing consume
 output, groups, goals, plans), but every *stateful* decision is validated here against one
 closed transition table and recorded in the record's own ``state_events`` log. This is a
 structure, not a convention: an illegal transition raises the registered ``AK-TASK-STATE``
-error before any field changes, and the actor (``system`` vs ``human``) is part of the rule.
+error before any field changes, and the actor (``system``, ``human`` or ``plan``) is part of
+the rule.
 
 The lifecycle the brief fixes::
 
     queued -> running -> verifying -> passed | needs_review | failed | timed_out | infra_failed
     passed        -> accepted            (actor: system | human)
-    needs_review  -> accepted            (actor: human ONLY)
+    needs_review  -> accepted            (actor: human | plan[confirm-only])
     needs_review  -> rejected            (actor: human)
     failed        -> queued              (retry)
     timed_out     -> queued              (retry)
 
 Extra rows only preserve behaviour that already existed (pause on a rate limit, cancel,
-resume, reject a failed run, ...). They never widen the human-only rows above: the group
-scheduler and the plan runner call ``tasks.decide`` as ``system``; the manager-class
-confirm-only plan slice and the CLI pass ``human``.
+resume, reject a failed run, ...). They never widen the review rows above: the group
+scheduler and the ordinary plan slices call ``tasks.decide`` as ``system``; the CLI passes
+``human``; only a confirm-only integration slice uses the narrow ``plan`` actor.
 
 Two ways a record can be read. :func:`derive_state` is the lifecycle state used by the
 runner, ``recover``, ``resume`` and ``cancel``. :func:`verified_state` is the state the
@@ -58,13 +59,19 @@ INTERRUPTED = "interrupted"
 STATES = (QUEUED, RUNNING, VERIFYING, PASSED, NEEDS_REVIEW, FAILED, TIMED_OUT,
           INFRA_FAILED, ACCEPTED, REJECTED, PAUSED, STOPPED, CANCELLED, INTERRUPTED)
 
-ACTORS = ("system", "human")
+ACTORS = ("system", "human", "plan")
 SYSTEM = frozenset({"system"})
 HUMAN = frozenset({"human"})
-BOTH = frozenset(ACTORS)
+PLAN = frozenset({"plan"})
+# The two manager seats keep their old powers. ``plan`` is deliberately NOT in BOTH: adding
+# it would silently widen every retry/reject/cancel edge. Its only new power is CONFIRM.
+BOTH = frozenset({"system", "human"})
+CONFIRM = HUMAN | PLAN
 
 # (from, to) -> who may do it. The brief's rows are first; the rest are behaviour-preserving
-# lifecycle edges. ``needs_review -> accepted`` is human-only and is never widened.
+# lifecycle edges. ``needs_review -> accepted`` is reserved for the two decisive seats; the
+# plan seat may cross it only for a confirm-only integration (no_diff + every check passed),
+# a condition enforced in ``tasks.decide`` before this table is consulted.
 TRANSITIONS: dict[tuple[str, str], frozenset] = {
     (QUEUED, RUNNING): SYSTEM,
     (RUNNING, VERIFYING): SYSTEM,
@@ -74,7 +81,7 @@ TRANSITIONS: dict[tuple[str, str], frozenset] = {
     (VERIFYING, TIMED_OUT): SYSTEM,
     (VERIFYING, INFRA_FAILED): SYSTEM,
     (PASSED, ACCEPTED): BOTH,
-    (NEEDS_REVIEW, ACCEPTED): HUMAN,
+    (NEEDS_REVIEW, ACCEPTED): CONFIRM,
     (NEEDS_REVIEW, REJECTED): HUMAN,
     (FAILED, QUEUED): BOTH,
     (TIMED_OUT, QUEUED): BOTH,
@@ -237,6 +244,45 @@ def verified_state(task: dict) -> Optional[str]:
 # The public name the brief uses.
 state_of = derive_state
 
+# An explicit ``frm`` exists for legacy verdict records. It may point at a *narrower* source
+# than the derived lifecycle state (so a task still reads as failed, never as pass), but it may
+# never invent authority: a rejected/terminal record stays rejected/terminal, and a state that
+# can be accepted cannot be substituted for one that cannot.
+_ACCEPT_CAPABLE = frozenset({PASSED, NEEDS_REVIEW})
+_FRM_LOCKED = frozenset({ACCEPTED, REJECTED, FAILED, TIMED_OUT, INFRA_FAILED})
+
+
+def _resolve_frm(task: dict, derived: str, frm: Optional[str]) -> str:
+    """Validate an explicit source state; return the source the transition may use."""
+    if frm not in STATES:
+        return derived
+    if frm == derived:
+        return frm
+    if derived in _FRM_LOCKED:
+        raise AKError(
+            f"frm cannot override a {derived} task with {frm}",
+            "a terminal or rejected state is authoritative; fix the record instead of widening it",
+            "agentkit task status ID",
+            data={"derived": derived, "frm": frm}, code="AK-TASK-STATE")
+    verified = verified_state(task)
+    if verified is not None and frm == verified:
+        # The legacy case the argument exists for: status=paused/stopped but a verifier wrote a
+        # definitive verdict. That verdict is narrower evidence than the lifecycle status.
+        return frm
+    if frm in _ACCEPT_CAPABLE and derived not in _ACCEPT_CAPABLE:
+        raise AKError(
+            f"frm cannot widen {derived} to {frm}",
+            "an explicit source state may only narrow an unverified task, never make it acceptable",
+            "agentkit task status ID",
+            data={"derived": derived, "frm": frm}, code="AK-TASK-STATE")
+    if verified in _ACCEPT_CAPABLE and frm in _ACCEPT_CAPABLE and frm != verified:
+        raise AKError(
+            f"frm {frm} contradicts the recorded verdict state {verified}",
+            "a recorded verdict is authoritative; an explicit source must not change it",
+            "agentkit task status ID",
+            data={"derived": derived, "frm": frm, "verified": verified}, code="AK-TASK-STATE")
+    return frm
+
 
 def allowed_actors(from_state: str, to_state: str) -> frozenset:
     """Actors allowed for one edge (empty set when there is no such transition)."""
@@ -247,7 +293,7 @@ def check(t_from: str, to: str, actor: str) -> None:
     """Raise ``AK-TASK-STATE`` unless ``actor`` may move ``t_from`` to ``to``."""
     if actor not in ACTORS:
         raise AKError(f"unknown transition actor '{actor}'",
-                      "actors are system or human", "agentkit task status ID",
+                      f"actors are {', '.join(ACTORS)}", "agentkit task status ID",
                       data={"from": t_from, "to": to, "actor": actor}, code="AK-TASK-STATE")
     allowed = allowed_actors(t_from, to)
     if not allowed or actor not in allowed:
@@ -267,10 +313,11 @@ def transition(task: dict, to: str, actor: str, *, reason: str = "", now: Option
 
     Mutates ``task`` in place (``state`` plus one ``state_events`` entry) and returns the
     entry ``{from, to, actor, ts, reason}``. ``frm`` names the source state explicitly (for a
-    legacy record carrying a verdict); otherwise :func:`derive_state` decides. A same-state
-    call is an idempotent no-op (it is not an edge and records nothing); every other move goes
-    through the closed table and an illegal one raises before the record changes. Persisting
-    is the caller's job.
+    legacy record carrying a verdict); otherwise :func:`derive_state` decides. It may only
+    narrow the source, never override a terminal/rejected state or invent an acceptable state.
+    A same-state call is an idempotent no-op (it is not an edge and records nothing); every
+    other move goes through the closed table and an illegal one raises before the record
+    changes. Persisting is the caller's job.
     """
     if not isinstance(task, dict):
         raise AKError("task record must be a mapping", "internal state machine misuse",
@@ -278,7 +325,8 @@ def transition(task: dict, to: str, actor: str, *, reason: str = "", now: Option
     if to not in STATES:
         raise AKError(f"unknown task state '{to}'", f"states: {', '.join(STATES)}",
                       "agentkit task status ID", data={"to": to}, code="AK-TASK-STATE")
-    src = frm if frm in STATES else derive_state(task)
+    derived = derive_state(task)
+    src = _resolve_frm(task, derived, frm)
     stamp = round(now if now is not None else time.time(), 3)
     if src == to:
         return {"from": src, "to": to, "actor": actor, "ts": stamp, "reason": str(reason or "")[:300]}

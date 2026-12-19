@@ -3653,18 +3653,35 @@ def _task_receipt(root: Path, t: dict) -> Optional[dict]:
     return None
 
 
+def _suspicious_flag_names(value) -> set:
+    """Normalise a report/receipt ``suspicious`` list to the flag names it carries."""
+    names = set()
+    for row in value or []:
+        name = row.get("flag") if isinstance(row, dict) else row
+        if name:
+            names.add(str(name))
+    return names
+
+
 def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = False,
-           actor: str = "human") -> dict:
+           actor: str = "") -> dict:
     """The manager's decision, routed through the task state machine.
 
-    ``actor`` is the authority, not ``force``: a plan/scheduler decision passes ``system``
-    and may accept only a verified ``pass``; accepting a ``needs_review`` record is reserved
-    for ``human`` and no flag widens that. ``force`` survives as the human's explicit
-    confirmation of a flagged record (the CLI's ``--force``), and a flagged record is only
-    accepted when every check in the receipt really passed -- the old bypass is gone, but the
-    safety check stays. A process carrying ``AGENTKIT_WORKER_TASK`` is worker context and may
-    never decide anything.
+    ``actor`` is required: a missing seat is an error, never an implicit human. ``system``
+    may accept only a verified ``pass``; ``human`` may force-accept a flagged record when
+    every check in the receipt passed; ``plan`` may cross that same edge ONLY for a
+    confirm-only integration (``needs_review`` + exactly ``no_diff`` + every check passed).
+    No flag widens those rules. A process carrying ``AGENTKIT_WORKER_TASK`` is worker context
+    and may never decide anything.
     """
+    if actor not in SM.ACTORS:
+        raise AKError("decide needs an explicit actor",
+                      f"pass one of {', '.join(SM.ACTORS)}; the old implicit human default is gone",
+                      "agentkit task accept ID / agentkit task reject ID",
+                      data={"actor": actor}, code="AK-TASK-STATE")
+    # State events keep the real seat (``plan`` logs as plan). Trust moves use the nearest
+    # provenance actor: a plan confirmation is a system-side promotion, never a human one.
+    trust_actor = "system" if actor == "plan" else actor
     worker = os.environ.get(WORKER_TASK_ENV)
     if worker:
         # P0-B: a worker process (any backend) may not decide its own task, whatever actor
@@ -3698,6 +3715,15 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
                 flags = t.get("suspicious")
                 if flags is None and receipt is not None:
                     flags = receipt.get("suspicious")
+                if actor == "plan" and _suspicious_flag_names(flags) != {"no_diff"}:
+                    # A plan runner is not a human. Its narrow edge is only the manager-class
+                    # confirmation of an integration slice that produced no diff; any other
+                    # suspicious flag is a human decision.
+                    raise AKError(f"task {tid} needs a human accept",
+                                  "plan may confirm only no_diff integration slices whose checks all pass",
+                                  "agentkit task accept ID --force",
+                                  data={"flags": sorted(_suspicious_flag_names(flags))},
+                                  code="AK-TASK-STATE")
                 t["suspicious_override"] = {"forced": True, "flags": flags or []}
             elif verified == SM.PASSED:
                 SM.check(SM.PASSED, SM.ACCEPTED, actor)
@@ -3720,13 +3746,13 @@ def decide(root: Path, tid: str, accept: bool, reason: str = "", force: bool = F
     if accept:
         try:
             _record_instruction_provenance(root, Ctx(root=root, cwd=root), t,
-                                           _task_report(root, t), actor=actor)
+                                           _task_report(root, t), actor=trust_actor)
         except Exception:  # noqa: BLE001 -- provenance must never break an accept
             pass
     # S5: acceptance is the only gate that learns; rejection removes provisional auto entries.
     # Outside the task lock: learn() takes the same lock internally for its own updates.
     try:
-        learn(root, t, accepted=bool(accept), actor=actor)
+        learn(root, t, accepted=bool(accept), actor=trust_actor)
     except Exception:
         pass
     out = {"id": tid, "accepted": bool(t.get("accepted")), "rejected": bool(t.get("rejected")),
@@ -4103,7 +4129,7 @@ def cmd_task(ctx: Ctx, a) -> Result:
     if sub == "accept":
         return Result(decide(root, a.id, True, force=getattr(a, "force", False), actor="human"))
     if sub == "reject":
-        return Result(decide(root, a.id, False, a.reason or ""))
+        return Result(decide(root, a.id, False, a.reason or "", actor="human"))
     if sub == "cancel":
         if not a.ids:
             raise AKError("cancel needs task ids", "", "agentkit task cancel ID")

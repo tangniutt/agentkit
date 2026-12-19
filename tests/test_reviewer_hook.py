@@ -70,6 +70,6 @@ def test_accept_resurfaces_same_reviewer_warning(repo):
     t = tasks.load(repo, tid)
     t["verdict"] = "pass"
     tasks.save(repo, t)
-    accepted = tasks.decide(repo, tid, True)
+    accepted = tasks.decide(repo, tid, True, actor="human")
     assert accepted["accepted"]
     assert any("reviewer" in w for w in accepted.get("warnings", [])), accepted

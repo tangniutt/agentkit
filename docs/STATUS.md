@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-19（0.3.55）**：默认拒绝第二片（owner 选 A）：`tasks.decide()` 必须显式 actor，plan runner 用独立 `plan` actor 且只在 confirm-only/no_diff/checks 全过时走 `needs_review -> accepted` 窄边，state-event 记真实 actor；`frm` 只能收窄或恢复已记录 verdict，不能复活 rejected/terminal。provenance 一次性迁移 discoverable legacy 条目，迁移后无记录即 provisional，信任门默认拒绝；pack 信任门默认拒绝但豁免 index/snapshot，floor 记录 unscored/below-floor，未打分条目不能压过弱打分条目。curator guard 提升为产品模块并接入真实 `apply_proposal()`，flagged 动作被跳过并写原因，未验收任务生成的条目保持 provisional。新增 `tests/test_default_deny.py`，旧断言逐条点名修正；CLI 面未变，手册预算未抬高。本地相关测试通过；真实 Linux CI 待验。
+
 **2026-12-19（0.3.54）**：0.3.53 CI 修红：builtin 仅在任务设了 `--effort` 时才传 `reasoning_effort`（未设走原调用路径，逐字节不变）；MCP 工具 schema/argv 保持不变（effort 本片只走 CLI/task）。
 
 **2026-12-19（0.3.53）**：`--effort low|medium|high` 思考强度控制（`task create/resume/handoff --effort`，默认不设；builtin 请求带 `reasoning_effort`，Claude Code backend 透传 `--effort`；status/report 显示）；修复 `test_auto_memory_records_results`（zero-change 自动续跑状态机边被拒 + worker 进程内派发导致 AK-SANDBOX-UNAVAILABLE、任务 failed 无 verdict）。新增 `tests/test_effort.py`。手册 token 上限未抬高（只改措辞）。

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.55 — 2026-12-19
+Default-deny slice (owner chose plan-actor option A): `tasks.decide()` now requires an explicit actor; the old implicit `human` seat is gone. The plan runner uses its own `plan` actor for confirm-only no-diff integrations, with a narrow `needs_review -> accepted` edge and state-events that no longer claim a human decision; plan may not accept other suspicious flags or a clean pass. `frm` may only narrow/restore a recorded verdict, never revive rejected or terminal states. Provenance migrates discoverable legacy output once, then treats unrecorded output as provisional (`usable`, `usable_pid`, `index` default deny). Pack trust now defaults to deny with snapshot/index exemptions; the memory/procedures floor records `unscored` / `below-floor` decisions and never lets unscored entries outrank weak-scored ones. The curator recall guard moved from eval-only to a product module and is wired into `apply_proposal()`; flagged actions are skipped with reasons and memory from unaccepted tasks stays provisional. New tests in `tests/test_default_deny.py`; stale assertions updated with explicit reasons. No CLI surface added; manual token budgets unchanged.
+
 ## 0.3.54 — 2026-12-19
 CI fix for 0.3.53: the builtin worker now passes `reasoning_effort` only when the task has `--effort` set (unset keeps the exact old call path, so duck-typed test clients and default requests are unchanged); MCP tool schemas/argv stay byte-identical (effort is a CLI/task-level option for this slice). No other behavior change.
 

@@ -387,12 +387,16 @@ def test_promote_and_revoke_are_idempotent():
     assert provenance.trust(ctx2, "memory", "r") == "revoked"
 
 
-def test_legacy_entries_without_a_record_stay_usable():
+def test_legacy_entries_without_a_record_become_provisional_after_migration():
     ctx = _ctx()
+    # Old assertion said an unrecorded output stays usable forever. That was the default-allow
+    # defect: after the one-shot migration there is no way to tell a new unrecorded output from
+    # old history, so unrecorded must mean provisional. Discoverable legacy outputs are
+    # migrated to explicit records instead (see test_default_deny.py).
     assert provenance.get(ctx, "memory", "never-written") is None
-    assert provenance.usable(ctx, "memory", "never-written") is True
-    assert provenance.usable_pid(ctx, None) is True
-    assert provenance.usable_pid(ctx, "memory:dangling") is True
+    assert provenance.usable(ctx, "memory", "never-written") is False
+    assert provenance.usable_pid(ctx, None) is False
+    assert provenance.usable_pid(ctx, "memory:dangling") is False
 
 
 # ---------------------------------------------------------------- memory gate reads trust
