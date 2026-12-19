@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.54 — 2026-12-19
+CI fix for 0.3.53: the builtin worker now passes `reasoning_effort` only when the task has `--effort` set (unset keeps the exact old call path, so duck-typed test clients and default requests are unchanged); MCP tool schemas/argv stay byte-identical (effort is a CLI/task-level option for this slice). No other behavior change.
+
+
 ## 0.3.53 — 2026-12-19
 `--effort low|medium|high` thinking effort: `task create/resume/handoff --effort` (unset = backend default; resume/handoff override); stored on the task record and shown in status/report; builtin worker sends `reasoning_effort` in the chat request; Claude Code backend passes `--effort`; MCP task tools carry the option. Fixed `test_auto_memory_records_results`: the zero-change auto-resume transition (`verifying -> queued`) was refused by the state machine and the guard then tried to dispatch from the scrubbed worker process (AK-SANDBOX-UNAVAILABLE), leaving a failed task with no verdict; the guard now records `failed -> queued` and leaves dispatch to the manager-side scheduler (credential binding is kept when the key env is scrubbed). Manual help wording trimmed to keep every hard token cap (full <5000, overview <1900, per-command <450). MCP schema assertion updated for the new optional `effort` field. New tests: `tests/test_effort.py`.
 

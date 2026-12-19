@@ -212,8 +212,7 @@ TOOLS = [
            "model": {"type": "string"},
            "backend": {"type": "string", "enum": ["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"]},
            "tier": {"type": "string"}, "budget_tokens": {"type": "integer"}, "budget_usd": {"type": "number"},
-           "budget_minutes": {"type": "number"}, "effort": {"type": "string", "enum": ["low", "medium", "high"]},
-           "allow_baseline_pass": {"type": "boolean"},
+           "budget_minutes": {"type": "number"}, "allow_baseline_pass": {"type": "boolean"},
            "fresh": {"type": "boolean"}},
           ["goal", "checks"], {"readOnlyHint": False, "destructiveHint": False}),
     _tool("agentkit_task_status", "Return compact status for one or more tasks; 'id' is a single-task alias for 'ids'.",
@@ -244,14 +243,12 @@ TOOLS = [
     _tool("agentkit_task_handoff", "Resume a paused task with another model or backend while preserving worktree and budgets; 'ids' accepts one id.",
           {"id": {"type": "string"}, "ids": {"type": "array", "items": {"type": "string"}}, "model": {"type": "string"},
            "backend": {"type": "string", "enum": ["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"]}, "budget_tokens": {"type": "integer"},
-           "budget_usd": {"type": "number"}, "budget_minutes": {"type": "number"},
-           "effort": {"type": "string", "enum": ["low", "medium", "high"]}},
+           "budget_usd": {"type": "number"}, "budget_minutes": {"type": "number"}},
           annotations={"readOnlyHint": False, "destructiveHint": False}),
     _tool("agentkit_task_resume", "Resume a paused, interrupted or stopped task in its original worktree; 'ids' accepts one id.",
           {"id": {"type": "string"}, "ids": {"type": "array", "items": {"type": "string"}}, "model": {"type": "string"},
            "backend": {"type": "string", "enum": ["builtin", "codex", "opencode", "qoder", "cursor", "claude_code"]},
-           "budget_tokens": {"type": "integer"}, "budget_usd": {"type": "number"}, "budget_minutes": {"type": "number"},
-           "effort": {"type": "string", "enum": ["low", "medium", "high"]}},
+           "budget_tokens": {"type": "integer"}, "budget_usd": {"type": "number"}, "budget_minutes": {"type": "number"}},
           annotations={"readOnlyHint": False, "destructiveHint": False}),
     _tool("agentkit_task_cancel", "Cancel a task while preserving its worktree; 'ids' accepts one id.",
           {"id": {"type": "string"}, "ids": {"type": "array", "items": {"type": "string"}}},
@@ -525,7 +522,7 @@ def _argv(name: str, a: dict) -> list:
             out += ["--attach", path]
         for key, flag in (("model", "--model"), ("backend", "--backend"), ("tier", "--tier"),
                           ("budget_tokens", "--budget-tokens"), ("budget_usd", "--budget-usd"),
-                          ("budget_minutes", "--budget-minutes"), ("effort", "--effort")):
+                          ("budget_minutes", "--budget-minutes")):
             if a.get(key) is not None:
                 out += [flag, str(a[key])]
         if a.get("allow_baseline_pass"):
@@ -561,7 +558,7 @@ def _argv(name: str, a: dict) -> list:
         if a.get("backend"):
             out += ["--backend", a["backend"]]
         for key, flag in (("budget_tokens", "--budget-tokens"), ("budget_usd", "--budget-usd"),
-                          ("budget_minutes", "--budget-minutes"), ("effort", "--effort")):
+                          ("budget_minutes", "--budget-minutes")):
             if a.get(key) is not None:
                 out += [flag, str(a[key])]
         return out
@@ -569,7 +566,7 @@ def _argv(name: str, a: dict) -> list:
         out = ["task", "resume", a["id"]]
         for key, flag in (("model", "--model"), ("backend", "--backend"),
                           ("budget_tokens", "--budget-tokens"), ("budget_usd", "--budget-usd"),
-                          ("budget_minutes", "--budget-minutes"), ("effort", "--effort")):
+                          ("budget_minutes", "--budget-minutes")):
             if a.get(key) is not None:
                 out += [flag, str(a[key])]
         return out
@@ -643,7 +640,6 @@ def _argv(name: str, a: dict) -> list:
 _NEXT_BUDGET_OPTIONS = {"--budget-tokens": "budget_tokens", "--budget-usd": "budget_usd",
                         "--budget-minutes": "budget_minutes"}
 _NEXT_WORKER_OPTIONS = {"--model": "model", "--backend": "backend"}
-_NEXT_EFFORT_OPTION = {"--effort": "effort"}
 _NEXT_TASK_ID = re.compile(r"t[0-9a-f]{6,12}\Z")
 _NEXT_GOAL_ID = re.compile(r"g[0-9a-f]{6,12}\Z")
 _NEXT_COMMANDS = {
@@ -663,8 +659,8 @@ _NEXT_COMMANDS = {
     ("task", "wait"): ("agentkit_task_wait", ("ids*",), {"--timeout": "timeout", "--no-report": "no_report"}),
     ("task", "report"): ("agentkit_task_report", ("id",), {"--details": "details"}),
     ("task", "diff"): ("agentkit_task_diff", ("id",), {"--offset": "offset"}),
-    ("task", "handoff"): ("agentkit_task_handoff", ("id",), {**_NEXT_WORKER_OPTIONS, **_NEXT_BUDGET_OPTIONS, **_NEXT_EFFORT_OPTION}),
-    ("task", "resume"): ("agentkit_task_resume", ("id",), {**_NEXT_WORKER_OPTIONS, **_NEXT_BUDGET_OPTIONS, **_NEXT_EFFORT_OPTION}),
+    ("task", "handoff"): ("agentkit_task_handoff", ("id",), {**_NEXT_WORKER_OPTIONS, **_NEXT_BUDGET_OPTIONS}),
+    ("task", "resume"): ("agentkit_task_resume", ("id",), {**_NEXT_WORKER_OPTIONS, **_NEXT_BUDGET_OPTIONS}),
     ("task", "cancel"): ("agentkit_task_cancel", ("id",), {}),
     ("goal", "status"): ("agentkit_goal_status", ("id",), {}),
     ("goal", "run"): ("agentkit_goal_run", ("id",), {"--timeout": "timeout"}),

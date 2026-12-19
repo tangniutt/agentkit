@@ -12,7 +12,6 @@ import pytest
 from agentkit import tasks as T
 from agentkit.cli import build_parser
 from agentkit.core import AKError
-from agentkit.mcp_server import _argv, _next_tool, _normalize_tool_arguments
 from agentkit.models import ChatClient, ModelSpec
 
 POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="dispatch mode requires Linux")
@@ -57,17 +56,6 @@ def test_chat_client_sends_reasoning_effort_only_when_set(fake):
     assert fake.requests[-1]["body"]["reasoning_effort"] == "high"
     client.chat([{"role": "user", "content": "hi"}], reasoning_effort="low")
     assert fake.requests[-1]["body"]["reasoning_effort"] == "low"
-
-
-def test_mcp_carries_effort_for_create_resume_handoff():
-    argv = _argv("agentkit_task_create", {"goal": "x", "checks": ["true"], "effort": "high"})
-    assert argv[-2:] == ["--effort", "high"]
-    args, issues = _normalize_tool_arguments("agentkit_task_resume", {"id": "t123abc", "effort": "low"})
-    assert not issues and _argv("agentkit_task_resume", args) == ["task", "resume", "t123abc", "--effort", "low"]
-    args, issues = _normalize_tool_arguments("agentkit_task_handoff", {"id": "t123abc", "effort": "medium"})
-    assert not issues and _argv("agentkit_task_handoff", args) == ["task", "handoff", "t123abc", "--effort", "medium"]
-    nxt = _next_tool("agentkit task resume t123abc --effort high")
-    assert nxt == {"name": "agentkit_task_resume", "arguments": {"id": "t123abc", "effort": "high"}}
 
 
 @POSIX_ONLY

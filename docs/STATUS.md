@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-19（0.3.54）**：0.3.53 CI 修红：builtin 仅在任务设了 `--effort` 时才传 `reasoning_effort`（未设走原调用路径，逐字节不变）；MCP 工具 schema/argv 保持不变（effort 本片只走 CLI/task）。
+
 **2026-12-19（0.3.53）**：`--effort low|medium|high` 思考强度控制（`task create/resume/handoff --effort`，默认不设；builtin 请求带 `reasoning_effort`，Claude Code backend 透传 `--effort`；status/report 显示）；修复 `test_auto_memory_records_results`（zero-change 自动续跑状态机边被拒 + worker 进程内派发导致 AK-SANDBOX-UNAVAILABLE、任务 failed 无 verdict）。新增 `tests/test_effort.py`。手册 token 上限未抬高（只改措辞）。
 
 **2026-12-19 交接（0.3.52）**：最新版本 0.3.52（`be49e5c`，tag `v0.3.52`），已全部推送 GitHub，工作区干净。真实 CI：Linux py3.10 1 failed/2143 passed、py3.12 2 failed/2142 passed（`test_auto_memory_records_results` KeyError 'verdict' + 疑似 flake 的 duty_officer）；Windows 约 185 个平台失败不在范围内。**接手先读仓库根目录 `HANDOVER.md`**——当前状态、未完成队列（--effort+auto_memory → default-deny → HMAC → 真实模型 benchmark → 代码区进 pack）、工作规矩与发版流程都在里面。下面是 0.3.1 及更早的历史记录。

@@ -1121,8 +1121,11 @@ class Worker:
             self.item_id = ""
             tq = time.monotonic()
             try:
-                resp = self.client.chat(self._request_messages(), self.tools,
-                                        reasoning_effort=str(t.get("effort") or "") or None)
+                effort = str(t.get("effort") or "") or None
+                if effort:
+                    resp = self.client.chat(self._request_messages(), self.tools, reasoning_effort=effort)
+                else:
+                    resp = self.client.chat(self._request_messages(), self.tools)
             except ModelError as e:
                 from .events import model_code
 
