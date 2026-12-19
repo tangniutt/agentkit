@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.59 — 2026-12-20
+CI fix for 0.3.58: the HMAC MACs now live in `task["acceptance_mac"]`, not `task["acceptance"]`. The latter is the frozen checks/allow criteria created with every task, so the previous field collision made real tasks look already enrolled with a foreign MAC and fail closed with `AK-ACCEPT-SECRET`. Added regression coverage that acceptance criteria stay intact while MACs are bound separately. No CLI surface or manual budget change.
+
 ## 0.3.58 — 2026-12-20
 CI fix for 0.3.57: the manager HMAC key is now stored as 64 hex characters and decoded without stripping raw random bytes. Random keys ending in whitespace bytes previously changed between processes, so manager accept/reject failed closed with `AK-ACCEPT-SECRET` after a legitimate task run. Added a regression test for a key ending in a newline byte. `acceptance.py` was added to the release module allowlist. No CLI surface or manual budget change.
 

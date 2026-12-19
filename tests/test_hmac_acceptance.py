@@ -36,6 +36,7 @@ def _task(root, tid, verdict="pass"):
     (d / "receipt.json").write_text(json.dumps(rep), encoding="utf-8")
     t = {"id": tid, "status": "done", "verdict": verdict, "accepted": False, "model": "fake",
          "type": "bugfix", "goal": "fix add", "rounds": 1, "tokens": 10,
+         "acceptance": {"checks": ["python -m pytest -q"], "allow": [], "baseline_must_fail": False},
          "branch": f"agentkit/{tid}", "worktree": f".agentkit/worktrees/{tid}", "base": "HEAD"}
     tasks.save(root, t)
     return t
@@ -63,7 +64,9 @@ def test_manager_accept_binds_mac_and_keeps_secret_out_of_repo(tmp_path, home):
     out = tasks.decide(root, t["id"], True, actor="human")
     assert out["accepted"] is True
     rec = tasks.load(root, t["id"])
-    field = rec["acceptance"]
+    # The MAC field must not collide with the frozen acceptance criteria already on the task.
+    assert rec["acceptance"]["checks"] == ["python -m pytest -q"]
+    field = rec["acceptance_mac"]
     assert field["v"] == 1
     assert {f"{actor}:{decision}" for actor in ACTORS
             for decision in ("accept", "reject")} <= set(field["tokens"])
@@ -79,7 +82,7 @@ def test_worker_known_task_record_cannot_retarget_a_mac_to_another_task(tmp_path
     acceptance.bind_task(root, a)
     tasks.save(root, a)
     copied = tasks.load(root, b["id"])
-    copied["acceptance"] = tasks.load(root, a["id"])["acceptance"]
+    copied["acceptance_mac"] = tasks.load(root, a["id"])["acceptance_mac"]
     tasks.save(root, copied)
     with pytest.raises(AKError) as exc:
         tasks.decide(root, b["id"], True, actor="human")
@@ -93,7 +96,7 @@ def test_worker_known_task_record_cannot_change_actor_or_decision(tmp_path, home
     acceptance.bind_task(root, t)
     tasks.save(root, t)
     rec = tasks.load(root, t["id"])
-    tokens = rec["acceptance"]["tokens"]
+    tokens = rec["acceptance_mac"]["tokens"]
     tokens["human:accept"] = tokens["human:reject"]
     tokens["plan:accept"] = tokens["human:reject"]
     tasks.save(root, rec)
@@ -121,7 +124,7 @@ def test_worker_marker_still_precedes_the_hmac_gate(tmp_path, home, monkeypatch)
     acceptance.bind_task(root, t)
     tasks.save(root, t)
     rec = tasks.load(root, t["id"])
-    rec["acceptance"]["tokens"]["human:accept"] = "0" * 64
+    rec["acceptance_mac"]["tokens"]["human:accept"] = "0" * 64
     tasks.save(root, rec)
     monkeypatch.setenv(MARKER, t["id"])
     with pytest.raises(AKError) as exc:
@@ -140,7 +143,7 @@ def test_real_cli_accept_refuses_a_forged_task_mac(ak, repo, home):
     acceptance.bind_task(repo, a)
     tasks.save(repo, a)
     copied = tasks.load(repo, b["id"])
-    copied["acceptance"] = tasks.load(repo, a["id"])["acceptance"]
+    copied["acceptance_mac"] = tasks.load(repo, a["id"])["acceptance_mac"]
     tasks.save(repo, copied)
     res = ak("task", "accept", b["id"], env={"AGENTKIT_HOME": str(home)})
     assert not res["ok"] and res["error"]["code"] == "AK-ACCEPT-SECRET"

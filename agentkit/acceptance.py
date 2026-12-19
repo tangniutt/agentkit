@@ -27,7 +27,8 @@ from .core import AKError, atomic_write, file_lock
 
 VERSION = 1
 _SECRET_NAME = "accept.secret"
-_FIELD = "acceptance"
+# Do not reuse task["acceptance"]: that field is the frozen checks/allow criteria set at create.
+_FIELD = "acceptance_mac"
 
 
 def secret_path() -> Path:

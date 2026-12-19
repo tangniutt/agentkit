@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.59）**：0.3.58 真实 CI 修红：HMAC MAC 改存 `task["acceptance_mac"]`，不再覆盖每个 task 自带的冻结 `acceptance` checks/allow 条件；旧字段冲突会让真实任务看似已 enroll 但带外部 MAC，合法 accept/reject 失败关闭为 `AK-ACCEPT-SECRET`。新增回归覆盖验收条件保持完整且 MAC 单独绑定。CLI 面未变，手册预算未抬高。
+
 **2026-12-20（0.3.58）**：0.3.57 真实 CI 修红（Linux 3.10/3.12 各 8 failed）：HMAC key 原先写原始 32 字节、读时 `strip()`，随机 key 以空白字节结尾时会跨进程变形，合法 accept/reject 被误判为 `AK-ACCEPT-SECRET`；改为写 64 位 hex 并定长解码，补 newline 结尾 key 回归；`acceptance.py` 加入发布白名单。CLI 面未变，手册预算未抬高。
 
 **2026-12-20（0.3.57）**：HMAC 验收隔离第三片：manager 在 `$AGENTKIT_HOME` 持有 HMAC key（不在仓库、不在 worker sandbox home），task 记录只存按 actor/决策派生的 MAC；`decide()` 在任何 accept/reject 前校验精确 MAC，worker 即使读到自己的任务记录也不能改任务、actor 或 accept/reject 目标。P0-B 的 `AGENTKIT_WORKER_TASK` 仍是第一道门；篡改/错误 MAC 以 `AK-ACCEPT-SECRET` 失败关闭，旧任务由 manager 一次性 enroll。新增真实 CLI 接受路径测试；错误码已登记；CLI 面未变，手册预算未抬高。
