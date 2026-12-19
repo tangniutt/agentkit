@@ -274,7 +274,7 @@ def fast_check_lines(task: dict) -> list:
 
 
 def fast_check_block(task: dict) -> str:
-    """The SYSTEM-template fragment; empty for the default path (no extra blank line)."""
+    """Text inserted into the rendered SYSTEM frame; empty on the default path."""
     lines = fast_check_lines(task)
     return ("\n".join(lines) + "\n") if lines else ""
 
@@ -309,7 +309,7 @@ GOAL:
 
 CHECKS the verifier will run:
 {checks}
-{fast_checks}
+
 ALLOWED PATHS: {allow}
 
 PROJECT MEMORY (brief):
@@ -1037,9 +1037,13 @@ class Worker:
         t = self.task
         self.deferred.attach(self.events)
         sysmsg = SYSTEM.format(goal=goal_text(t), checks="\n".join(f"- {c}" for c in t.get("checks") or []) or "- (none given)",
-                               fast_checks=fast_check_block(t),
                                allow=", ".join(t.get("allow") or []) or "(any)", brief=brief or "(none)",
                                style=STYLE_TERSE if self._style_at_start() else "")
+        # Old callers render SYSTEM with the original keys only; insert advisory fast checks
+        # after formatting so those frames stay valid and remain byte-identical by default.
+        fast = fast_check_block(t)
+        if fast:
+            sysmsg = sysmsg.replace("\n\nALLOWED PATHS: ", "\n" + fast + "\nALLOWED PATHS: ", 1)
         # C-26 WP1 item 5: the deferred directory is APPENDED, so SYSTEM stays the exact frame
         # (and the exact bytes) tests and operators already know when nothing is deferred.
         directory = self.deferred.section()

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.63 — 2026-12-20
+CI fix for 0.3.62: the builtin `SYSTEM.format()` call keeps its original key set; advisory fast checks are inserted into the rendered frame only when the task actually has them. Existing pack/language frame tests that render `SYSTEM` themselves no longer need a new key, and the default prompt stays byte-identical. The new tests now read the fake gateway only after `wait()` has started the worker, and the advisory-only assertion no longer treats the explanatory phrase "then ALL acceptance checks" as a claim of acceptance. No behavior beyond the 0.3.62 advisory fast checks changed.
+
 ## 0.3.62 — 2026-12-20
 Advisory fast checks (sixth slice, first low-priority item): `task create --fast-check CMD` is repeatable and stores manager-selected quick feedback checks on the task record. Builtin and all external worker prompts show them as `FAST CHECKS (advisory only; run these first, then ALL acceptance checks)`; no fast checks means the old prompt bytes are unchanged. Fast checks are permission-checked like acceptance checks, capped at eight, deduplicated, and never enter the acceptance hash, receipt, or verifier run. Independent verification still executes every frozen `--check`. Added `tests/test_fast_checks.py`; manual help wording was trimmed instead of raising the hard token caps.
 

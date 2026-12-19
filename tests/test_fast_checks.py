@@ -40,7 +40,8 @@ def test_fast_check_block_is_empty_on_default_path():
 def test_fast_check_block_is_advisory_only():
     block = fast_check_block({"fast_checks": ["pytest -q tests/test_a.py"]})
     assert block == (FAST_CHECK_HEADER + "\n- pytest -q tests/test_a.py\n")
-    assert "acceptance" not in block.lower()
+    assert "advisory only" in block
+    assert "then ALL acceptance checks" in block
 
 
 @pytest.mark.parametrize("cls", [CodexBackend, OpenCodeBackend, QoderBackend, ClaudeCodeBackend, CursorBackend])
@@ -67,12 +68,11 @@ def test_fast_check_is_worker_advice_not_verification(ak, repo, fake):
     assert tjson(repo, tid)["fast_checks"] == [fast]
     assert tjson(repo, tid)["checks"] == [CHECK]
 
+    s = wait(ak, tid)
+    assert s["status"] == "done" and s["verdict"] == "pass", s
     system = fake.requests_for("[FAST]")[0]["body"]["messages"][0]["content"]
     assert FAST_CHECK_HEADER in system and f"- {fast}" in system
     assert "CHECKS the verifier will run:\n- " + CHECK in system
-
-    s = wait(ak, tid)
-    assert s["status"] == "done" and s["verdict"] == "pass", s
     receipt = json.loads((repo / ".agentkit" / "tasks" / tid / "receipt.json").read_text(encoding="utf-8"))
     assert [c["cmd"] for c in receipt["checks"]] == [CHECK]
     assert fast not in [c["cmd"] for c in receipt["checks"]]
@@ -86,7 +86,7 @@ def test_default_task_has_no_fast_check_prompt(ak, repo, fake):
     fake.add("[NOFAST]", FIX)
     tid = create(ak, "fix add [NOFAST]")
     assert "fast_checks" not in tjson(repo, tid)
-    system = fake.requests_for("[NOFAST]")[0]["body"]["messages"][0]["content"]
-    assert FAST_CHECK_HEADER not in system
     s = wait(ak, tid)
     assert s["status"] == "done" and s["verdict"] == "pass", s
+    system = fake.requests_for("[NOFAST]")[0]["body"]["messages"][0]["content"]
+    assert FAST_CHECK_HEADER not in system

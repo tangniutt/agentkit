@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.63）**：0.3.62 真实 CI 修红（Linux 3.10/3.12 各 5 failed）：builtin `SYSTEM.format()` 恢复原参数集合，advisory fast checks 改为渲染后条件插入，旧 pack/language frame 测试无需新 key 且默认 prompt 逐字节不变；新测试改为 `wait()` 后再读 fake 请求，advisory-only 断言不再误判说明文字。0.3.62 其余行为不变，真实 Linux CI 待验。
+
 **2026-12-20（0.3.62）**：第六片低优先第一项 advisory fast checks：`task create --fast-check CMD` 可重复，manager 选的快速反馈检查存进 task record；builtin 与外部 worker prompt 都以 `FAST CHECKS (advisory only; run these first, then ALL acceptance checks)` 展示，默认无 fast checks 时 prompt 字节不变。fast checks 与验收命令一样过权限检查、最多 8 条、去重；不进 acceptance hash、receipt 或 verifier，只做 worker 快速反馈，独立验收仍执行全部冻结 `--check`。新增 `tests/test_fast_checks.py`，手册预算未抬高。真实 Linux CI 待验。
 
 **2026-12-20（0.3.61）**：第五片 task-ranked code zone 接进 pack：`evidence.rank_with_scores()` 返回真实 RRF 分数，pack 以 `[pack] code_tokens > 0` 显式开启 code zone，按 `code_top_k`（默认 5）提出任务相关代码片段；默认 0 预算时 pack 输出、manifest 与仓库扫描都不变。`config.py` 与 arbiter 稳定 zone 顺序同步登记；新增 `tests/test_code_zone.py` 锁住默认关闭、排序、top_k、manifest 分数与 must 不漂移。真实 benchmark 报告出现前不默认开启。CLI 面未变，手册预算未抬高。
