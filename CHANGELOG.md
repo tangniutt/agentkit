@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.64 — 2026-12-20
+Short plan step (sixth slice, second low-priority item): the builtin `plan` tool now requires a short numbered plan of at most 3 lines and 600 characters. An overlong or unnumbered plan is refused with an actionable usage error instead of being silently truncated; the bounded plan is stored verbatim and still reaches later resume summaries. The tool schema and worker system rule state the bound explicitly. Added `tests/test_short_plan.py`. No CLI surface or manual token budget change.
+
 ## 0.3.63 — 2026-12-20
 CI fix for 0.3.62: the builtin `SYSTEM.format()` call keeps its original key set; advisory fast checks are inserted into the rendered frame only when the task actually has them. Existing pack/language frame tests that render `SYSTEM` themselves no longer need a new key, and the default prompt stays byte-identical. The new tests now read the fake gateway only after `wait()` has started the worker, and the advisory-only assertion no longer treats the explanatory phrase "then ALL acceptance checks" as a claim of acceptance. No behavior beyond the 0.3.62 advisory fast checks changed.
 

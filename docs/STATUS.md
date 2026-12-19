@@ -1,6 +1,8 @@
 # 进度
 
-**2026-12-20（0.3.63）**：0.3.62 真实 CI 修红（Linux 3.10/3.12 各 5 failed）：builtin `SYSTEM.format()` 恢复原参数集合，advisory fast checks 改为渲染后条件插入，旧 pack/language frame 测试无需新 key 且默认 prompt 逐字节不变；新测试改为 `wait()` 后再读 fake 请求，advisory-only 断言不再误判说明文字。0.3.62 其余行为不变，真实 Linux CI 待验。
+**2026-12-20（0.3.64）**：第六片第二项 short plan step：builtin `plan` 工具要求短计划（≤3 行、≤600 字符、编号步骤），超长或未编号直接返回可操作 usage 错误，不再静默截断；短计划原文仍进 resume 摘要。工具 schema 与 SYSTEM 规则同步写明上限，新增 `tests/test_short_plan.py`。CLI 面未变，手册预算未抬高。真实 Linux CI 待验。
+
+**2026-12-20（0.3.63）**：0.3.62 真实 CI 修红（Linux 3.10/3.12 各 5 failed）：builtin `SYSTEM.format()` 恢复原参数集合，advisory fast checks 改为渲染后条件插入，旧 pack/language frame 测试无需新 key 且默认 prompt 逐字节不变；新测试改为 `wait()` 后再读 fake 请求，advisory-only 断言不再误判说明文字。0.3.62 其余行为不变。真实 GitHub CI run `50529611152`：Linux Python 3.10/3.12 均 **2197 passed / 0 failed / 3 skipped**，release success，整体 success；Windows direct 仍非阻塞 red（185 failed），不在范围内。
 
 **2026-12-20（0.3.62）**：第六片低优先第一项 advisory fast checks：`task create --fast-check CMD` 可重复，manager 选的快速反馈检查存进 task record；builtin 与外部 worker prompt 都以 `FAST CHECKS (advisory only; run these first, then ALL acceptance checks)` 展示，默认无 fast checks 时 prompt 字节不变。fast checks 与验收命令一样过权限检查、最多 8 条、去重；不进 acceptance hash、receipt 或 verifier，只做 worker 快速反馈，独立验收仍执行全部冻结 `--check`。新增 `tests/test_fast_checks.py`，手册预算未抬高。真实 Linux CI 待验。
 

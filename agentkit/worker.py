@@ -32,6 +32,8 @@ from .redact import redact, redact_text
 from .tokens import estimate
 
 KEEP_TURNS = 4
+PLAN_MAX_LINES = 3
+PLAN_MAX_CHARS = 600
 
 TOOLS_SPEC = [
     ("read", "Read a file: 'path', 'path:START-END' or 'path#Symbol'. Output is budgeted; follow 'next' to page.",
@@ -59,7 +61,7 @@ TOOLS_SPEC = [
      {"query": "string", "prefix": "string", "k": "integer"}, ["query"]),
     ("code_defs", "Find symbol definitions with the configured code-intelligence backend.",
      {"symbol": "string", "prefix": "string", "k": "integer", "kind": "string", "lang": "string"}, ["symbol"]),
-    ("plan", "Record your numbered plan before working. On long tasks call this FIRST; it is kept for resumes.",
+    ("plan", "Record a SHORT numbered plan (<=3 lines, <=600 chars) before working. Call this FIRST; it is kept for resumes.",
      {"plan": "string"}, ["plan"]),
     ("finish", "Call when you believe the goal is met. Your claim is NOT trusted: the checks are re-run "
                "independently. Optional labelled lines are read into the completion report: "
@@ -142,6 +144,21 @@ def _parse_round_cap(value) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return n if n >= 1 else None
+
+def plan_error(steps: str) -> Optional[str]:
+    """A short-plan usage error, or None when the plan is bounded and numbered."""
+    text = str(steps or "").strip()
+    if not text:
+        return "plan needs the numbered plan"
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) > PLAN_MAX_LINES:
+        return f"plan too long: at most {PLAN_MAX_LINES} numbered steps"
+    if len(text) > PLAN_MAX_CHARS:
+        return f"plan too long: at most {PLAN_MAX_CHARS} characters"
+    if not re.match(r"^\s*(\d+[.)]\s+|[-*]\s+)", lines[0]):
+        return "plan needs numbered steps, e.g. '1. read calc.py\\n2. edit calc.py\\n3. run tests'"
+    return None
+
 
 READONLY_CMDS = frozenset({"sed", "grep", "rg", "cat", "head", "tail", "find", "ls", "wc", "nl", "awk",
                            "cut", "diff", "stat", "file"})
@@ -295,7 +312,7 @@ Rules:
 - Be frugal: prefer search / read with line ranges over reading whole files.
 - Batch: you MAY and SHOULD emit several independent tool calls in one reply. Group reads, searches and greps
   that do not depend on each other into one round instead of one call per round.
-- On any non-trivial task call `plan` as your FIRST action: list the numbered steps, then work them.
+- On any non-trivial task call `plan` as your FIRST action: list at most 3 short numbered steps, then work them.
 - Prefer a few large, complete edits over many small ones.
 - Once an edit is determined, write it. Never end a round having only read when an edit is already determined,
   and make the first edit within the first 3 rounds after you know what to change.
@@ -820,10 +837,11 @@ class Worker:
                 return self._cli(argv)
             if name == "plan":
                 steps = str(s("plan", "")).strip()
-                if not steps:
-                    return _err("plan needs the numbered plan")
-                self.plan_text = steps[:4000]
-                return {"ok": True, "data": "plan recorded", "error": None, "truncated": False, "next": None}
+                why = plan_error(steps)
+                if why:
+                    return _err(why)
+                self.plan_text = steps
+                return {"ok": True, "data": "short plan recorded", "error": None, "truncated": False, "next": None}
             if name.startswith(SCRIPT_TOOL_PREFIX):
                 from .scripts import run_granted
 
