@@ -1,0 +1,17 @@
+name: diag-effort
+on: [pull_request]
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap ripgrep
+      - run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - run: pip install -e .[dev]
+      - run: pytest -q tests/test_effort.py tests/test_m2_tasks.py::test_auto_memory_records_results
