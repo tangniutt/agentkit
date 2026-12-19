@@ -156,8 +156,13 @@ def test_the_pack_output_shape_is_unchanged_without_a_seam_context(tmp_path):
     d.mkdir(parents=True)
     p = pack.build(root, {}, dict(SEED_TASK), "codex", root, d)
     # the enabled pack shape this slice must leave alone, captured from the pre-slice tree
-    assert p.manifest["tokens"]["by_zone"] == {"project": 75, "memory": 50}
-    assert p.manifest["tokens"]["total"] == 136 and p.manifest["tokens"]["legacy_brief"] == 116
+    # The old snapshot pinned an unscored style entry as full L2, which is exactly the
+    # default-allow floor defect: it outranked entries the floor refused. It now goes to the
+    # L0 index path, so the zone pays for an index pointer instead of a full body.
+    assert p.manifest["tokens"]["by_zone"] == {"project": 75, "memory": 57}
+    assert p.manifest["tokens"]["total"] == 143 and p.manifest["tokens"]["legacy_brief"] == 116
+    assert "index:style" in {k["id"] for k in p.manifest["kept"]}
+    assert p.manifest["floor_decisions"]["memory"]["style"] == "unscored"
     assert p.manifest["kept"] and "dispatch" not in json.dumps(p.manifest)
     assert p.brief.startswith("=== PROJECT RULES ===") and "PROJECT MEMORY" in p.brief
     assert "dispatch_context" not in p.manifest.get("resume", {})

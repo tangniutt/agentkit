@@ -1303,6 +1303,13 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         if applies and ttype not in applies and "*" not in applies:
             continue
         r = rel.get(m["id"])
+        # An explicit applies_to hit is relevance evidence in its own right. Recall may not rank
+        # a procedure whose only signal is the task type; without this, a matching procedure is
+        # demoted to an index pointer and its body never reaches the worker (the C-22 contract).
+        type_match = bool(applies) and (ttype in applies or "*" in applies)
+        if proc_floor > 0 and r is None and type_match:
+            r = proc_floor
+            floor_decisions["procedures"][m["id"]] = "type-match"
         if proc_floor > 0 and r is None:
             proc_below_floor.append({"id": m["id"], "score": None, "reason": "unscored",
                                      "tokens": estimate(_entry_text(m))})
@@ -1316,7 +1323,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
             used_ids.add(m["id"])
             continue
         if proc_floor > 0:
-            floor_decisions["procedures"][m["id"]] = "scored"
+            floor_decisions["procedures"].setdefault(m["id"], "scored")
         src = "snapshot" if m["id"] in snapshot_ids else m["id"]
         proc_items.append(Item("procedures", m["id"], _entry_text(m), 1.0 + len(m.get("evidence") or []) * 0.1,
                                False, "L2", src, alt=[("L1", _entry_l1(m)), ("L0", _entry_l0(m))], rel=r))
@@ -1548,8 +1555,12 @@ def _trust_of(ctx, it: Item, table: Optional[dict] = None) -> Optional[str]:
         from . import provenance
 
         zone, key = it.zone, it.id
+        # Project pages are derived owner rules (constraints/rejected bind verbatim); they are
+        # not a worker's unrecorded output, so the provenance ledger must not gate them.
+        if zone == "decisions":
+            return None
         kind = None
-        if zone in ("decisions", "procedures", "memory"):
+        if zone in ("procedures", "memory"):
             kind = "memory"
         elif zone == "scratchpad":
             kind = "scratchpad"
