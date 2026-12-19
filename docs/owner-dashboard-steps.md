@@ -35,3 +35,11 @@ Manager 校正：Gemini 的文件路径全是 [ASSUMPTION]，下表换成真实�
 
 ## 交付方式（tan 定）
 那边员工当前活干完后：设计文档（dashboard-design-fusion.md）+ 本步骤表一起推上去（仓库 docs 或 HANDOVER 队列追加），员工按 S3/S4 顺序领；S1/S2 主管侧由 Muse 做或同样交员工，待 tan 定。
+
+## 修正案（2026-12-20，owner 批准）— 面板必须可移植，不绑 Muse
+
+1. 面板交付物是仓库里的 `dashboard/` 静态站（纯 HTML/CSS/JS、无构建、无后端、无数据库），读同目录 `dashboard-snapshot.json`（S4 后读 `status --json` 输出）。Muse Space 只是宿主之一；自建 VPS 用任意静态服务器（nginx/Caddy/`python -m http.server`）挂同一目录。
+2. 快照路径可配置，默认在面板同目录。JSON 与宿主无关：不许出现 Muse 路径/chat ID/goal ID。既有规则不变：schema_version、generated_at、每项 verified_by、脱敏、年龄徽章（>45m 暗黄、>2h 灰色过期）。
+3. "叫主管"是适配器，不是写死的主聊天：固定 payload（item_id+verified_by+年龄+紧凑上下文），Muse 主聊天 / webhook / 邮件 / 机器人都是适配器。S1.4 验收：本地 mock webhook 收到 payload，且 Muse 适配器真送达一次；防重复点击与失败提示不变。
+4. 自建访问控制：只绑 localhost/Tailscale，或反向代理加 Basic Auth。快照已脱敏也永不公网裸奔。
+5. S1.3 验收加可移植一条：`dashboard/`+夹具快照拷进干净目录，`python -m http.server` 挂载，手机视口渲染正确、过期徽章 10m/50m/3h 三档正确，全程零 Muse 运行时。S4.2 只换 JSON 来源，渲染与徽章不变。

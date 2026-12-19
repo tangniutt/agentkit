@@ -120,3 +120,6 @@ test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task crea
 - `docs/mira-borrow-tasks.md` — 任务来源与背景（Mira 拆解结论、借什么不借什么）。
 
 硬边界（设计文档已写，重复强调）：面板只展示+叫主管，永不授予合并/发布/验收权限；数据必须显示年龄与 verified_by，宁可显旧不可装新；接力上限已砍，不要做；role_line 主管写、工人永不自述；status --json 禁导出任何密钥/凭据/env/未脱敏 prompt。benchmark 门已过（0.3.60 框架 + 0.3.61 代码区），S3/S4 可直接按顺序做。
+
+### 修正案（2026-12-20，owner 批准）— 面板可移植
+面板不能绑死 Muse Space/主聊天：交付物为仓库 `dashboard/` 静态站 + 同目录 JSON，快照路径可配置、JSON 无 Muse 字段，"叫主管"做适配器（验收过本地 mock webhook），自建只绑 localhost/Tailscale 或 Basic Auth，S1.3 加零 Muse 运行时可移植验收。细节见 `docs/owner-dashboard-steps.md` 末尾修正案。其余设计与步骤不变。
