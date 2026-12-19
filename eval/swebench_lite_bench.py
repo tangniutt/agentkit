@@ -1,0 +1,587 @@
+# Copyright 2026 tangniutt and contributors
+# SPDX-License-Identifier: Apache-2.0
+"""SWE-bench Lite benchmark for AgentKit workers (40 instances x 3 trials).
+
+This harness is the answer to the "fake-model harness cannot feel context value" review
+finding. It runs real AgentKit tasks against public SWE-bench Lite instances and measures
+tokens from the WP0 gateway ledger, never from self-report.
+
+What it deliberately does NOT do:
+  * no gold patch, test patch, hints, FAIL_TO_PASS/PASS_TO_PASS names or repo/base commit
+    are put into the worker goal. The worker sees only ``problem_statement``.
+  * no fake model. ``--dry-run`` only prints the frozen selection and writes no quota-using
+    records; a real run requires explicit model/gateway options.
+  * no self-declared success. Worker verdict is recorded as context; resolved/unresolved
+    comes from the official SWE-bench evaluator over each trial's predictions.jsonl.
+
+Usage::
+
+  # offline selection audit (no network, no model, no quota)
+  python -m eval.swebench_lite_bench --instances SWE-bench_Lite_test.jsonl --out /tmp/sl.json
+
+  # real run (spends quota)
+  python -m eval.swebench_lite_bench --real --instances SWE-bench_Lite_test.jsonl \
+    --repos-dir /var/cache/swebench-repos --work-dir /var/tmp/ak-swelite \
+    --backend builtin --model gw --base-url http://127.0.0.1:3000/v1 \
+    --model-id MODEL_ID --key-env GW_KEY --gateway-db /var/lib/new-api/one-api.db \
+    --evaluate --run-id ak-swelite-001 --out /tmp/sl-real.json
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+PY = sys.executable
+
+DATASET = "princeton-nlp/SWE-bench_Lite"
+INSTANCE_COUNT = 40
+TRIALS = 3
+MIN_INSTANCES = 30
+MAX_INSTANCES = 50
+SELECTION_SEED = 20261220
+UNMEASURED = "unmeasured"
+
+# Never allow these fields to become part of a worker goal. Even hints_text can name the
+# fix; FAIL_TO_PASS/PASS_TO_PASS can point the worker straight at the hidden acceptance.
+FORBIDDEN_GOAL_FIELDS = (
+    "patch", "test_patch", "hints_text", "FAIL_TO_PASS", "PASS_TO_PASS",
+    "version", "environment_setup_commit", "created_at", "repo", "base_commit",
+    "instance_id",
+)
+REQUIRED_FIELDS = ("instance_id", "repo", "base_commit", "problem_statement")
+
+INFRA_MARKERS = (
+    "429", "quota", "rate limit", "ratelimit", "timeout", "timed out",
+    "network", "connection", "401", "403", "auth", "sandbox unavailable",
+)
+
+
+class BenchError(ValueError):
+    """The benchmark inputs cannot support a trustworthy run."""
+
+
+# ------------------------------------------------------------------ corpus / selection
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_instances(path) -> list:
+    """Load SWE-bench Lite rows from JSON, JSONL or a dict with a ``test`` split."""
+    p = Path(path)
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise BenchError(f"cannot read instances {p}: {e}") from None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        rows = []
+        for line in raw.splitlines():
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError as e:
+                    raise BenchError(f"bad JSONL line in {p}: {e}") from None
+        data = rows
+    if isinstance(data, dict):
+        rows = data.get("test") or data.get("instances")
+    else:
+        rows = data
+    if not isinstance(rows, list) or not rows:
+        raise BenchError("instances must be a non-empty JSON/JSONL list or a dict with test|instances")
+    out = []
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise BenchError(f"instances[{i}] must be an object")
+        missing = [k for k in REQUIRED_FIELDS if not str(row.get(k) or "").strip()]
+        if missing:
+            raise BenchError(f"instances[{i}] missing required fields: {', '.join(missing)}")
+        out.append(dict(row))
+    return out
+
+
+def instances_sha256(path) -> str:
+    return _sha256_bytes(Path(path).read_bytes())
+
+
+def select_instances(instances: list, count: int = INSTANCE_COUNT, seed: int = SELECTION_SEED) -> list:
+    """Deterministic, content-addressed selection. No hand-picking after seeing results."""
+    if not MIN_INSTANCES <= count <= MAX_INSTANCES:
+        raise BenchError(f"count must be {MIN_INSTANCES}-{MAX_INSTANCES}, got {count}")
+    ids = [str(r["instance_id"]) for r in instances]
+    if len(set(ids)) != len(ids):
+        raise BenchError("duplicate instance_id in dataset")
+    if len(instances) < count:
+        raise BenchError(f"dataset has {len(instances)} rows, need {count}")
+    keyed = sorted(instances, key=lambda r: (_sha256_bytes(f"{seed}:{r['instance_id']}".encode()),
+                                             str(r["instance_id"])))
+    return [dict(r) for r in keyed[:count]]
+
+
+def goal(instance: dict) -> str:
+    """The only text the worker sees from the benchmark row."""
+    return str(instance["problem_statement"]).strip()
+
+
+def goal_is_clean(instance: dict, text: str) -> bool:
+    """True when no forbidden dataset field leaked into the worker goal."""
+    body = text or ""
+    for field in FORBIDDEN_GOAL_FIELDS:
+        value = instance.get(field)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, (list, dict)):
+            value = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        if str(value).strip() and str(value).strip() in body:
+            return False
+    return True
+
+
+def predictions(instance: dict, trial: int, patch: str, model_label: str) -> dict:
+    """One SWE-bench prediction. No test/gold fields are copied into it."""
+    return {"instance_id": str(instance["instance_id"]),
+            "model_name_or_path": model_label,
+            "model_patch": patch}
+
+
+# ------------------------------------------------------------------ token accounting
+
+
+def usage_tokens(usage) -> Optional[int]:
+    """prompt+completion from a gateway record; None unless it was actually measured."""
+    if not isinstance(usage, dict) or usage.get("source") != "gateway":
+        return None
+    try:
+        return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def usage_prompt(usage) -> Optional[int]:
+    if not isinstance(usage, dict) or usage.get("source") != "gateway":
+        return None
+    try:
+        return int(usage.get("prompt_tokens") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def usage_completion(usage) -> Optional[int]:
+    if not isinstance(usage, dict) or usage.get("source") != "gateway":
+        return None
+    try:
+        return int(usage.get("completion_tokens") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def summarize(records: list, *, expected_instances: int, expected_trials: int = TRIALS) -> dict:
+    """Aggregate runs without ever treating unmeasured tokens as zero."""
+    per_instance = {}
+    for rec in records:
+        iid = str(rec.get("instance") or "")
+        per_instance.setdefault(iid, []).append(rec)
+    token_values = [usage_tokens(r.get("usage")) for r in records]
+    measured = [t for t in token_values if t is not None]
+    prompts = [usage_prompt(r.get("usage")) for r in records]
+    completions = [usage_completion(r.get("usage")) for r in records]
+    measured_prompts = [v for v in prompts if v is not None]
+    measured_completions = [v for v in completions if v is not None]
+    resolved_values = [r.get("resolved") for r in records if isinstance(r.get("resolved"), bool)]
+    expected_runs = expected_instances * expected_trials
+    reasons = []
+    for r in records:
+        if usage_tokens(r.get("usage")) is None:
+            reasons.append({"instance": r.get("instance"), "trial": r.get("trial"),
+                            "reason": (r.get("usage") or {}).get("reason", "unmeasured")})
+    return {
+        "runs": len(records),
+        "expected_runs": expected_runs,
+        "instances": len(per_instance),
+        "trials": expected_trials,
+        "evaluated": len(resolved_values),
+        "resolved": sum(resolved_values),
+        "resolve_rate": round(sum(resolved_values) / len(resolved_values), 4) if resolved_values else None,
+        "tokens": {
+            "measured_runs": len(measured),
+            "unmeasured_runs": len(records) - len(measured),
+            "prompt_tokens": sum(measured_prompts),
+            "completion_tokens": sum(measured_completions),
+            "total": sum(measured),
+            "mean_per_measured_run": round(sum(measured) / len(measured), 2) if measured else None,
+        },
+        "infra_excluded_runs": sum(1 for r in records if r.get("infra")),
+        "unmeasured_reasons": reasons,
+        "status": ("complete" if len(records) == expected_runs
+                   and len(resolved_values) == expected_runs
+                   and len(measured) == expected_runs else "incomplete"),
+    }
+
+
+# ------------------------------------------------------------------ real workers
+
+
+def _is_infra(reason: str) -> bool:
+    text = str(reason or "").lower()
+    return any(m in text for m in INFRA_MARKERS)
+
+
+def real_config(backend: str, model: str, *, base_url="", model_id="", key_env="",
+                worker_config="", gateway_db="", sandbox_mode="policy",
+                context=None, price_in=0.0, price_out=0.0) -> str:
+    """The per-task config. Token metering is enabled only when a gateway DB is supplied."""
+    text = (worker_config or "").rstrip()
+    if backend == "builtin":
+        if not base_url or not model_id:
+            raise BenchError("real builtin runs need --base-url and --model-id")
+        block = [f"[models.{model}]", f"base_url = {json.dumps(base_url)}",
+                 f"model = {json.dumps(model_id)}"]
+        if key_env:
+            block.append(f"key_env = {json.dumps(key_env)}")
+        if context:
+            block.append(f"context = {int(context)}")
+        block += [f"price_in = {float(price_in)}", f"price_out = {float(price_out)}"]
+        text = "\n".join(block) + ("\n\n" + text if text else "")
+    if "[sandbox]" not in text:
+        text += f'\n\n[sandbox]\nmode = {json.dumps(sandbox_mode)}\n'
+    if gateway_db:
+        text += f'\n[usage]\nenabled = true\ngateway_db = {json.dumps(gateway_db)}\n'
+    return text.strip() + "\n"
+
+
+def _git(args: list, cwd: Path, *, timeout=300) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                          timeout=timeout, check=False)
+
+
+def prepare_repo(instance: dict, *, repos_dir: Path, workdir: Path, trial: int) -> Path:
+    """Clone from a per-repo cache and check out the SWE-bench base commit."""
+    slug = re_slug(str(instance["instance_id"]))
+    cache = Path(repos_dir) / slug
+    if not cache.exists():
+        source = str(instance["repo"])
+        if not source.startswith(("http://", "https://", "/", ".")):
+            source = f"https://github.com/{source}.git"
+        Path(repos_dir).mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["git", "clone", "--mirror", "--quiet", source, str(cache)],
+                           capture_output=True, text=True, timeout=1800)
+        if r.returncode:
+            raise BenchError(f"clone failed for {source}: {r.stderr[-300:]}")
+    dest = Path(workdir) / f"{slug}-t{trial}"
+    if dest.exists():
+        shutil.rmtree(dest)
+    r = subprocess.run(["git", "clone", "--quiet", str(cache), str(dest)],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode:
+        raise BenchError(f"worktree clone failed: {r.stderr[-300:]}")
+    r = _git(["checkout", "--quiet", "--detach", str(instance["base_commit"])], dest)
+    if r.returncode:
+        raise BenchError(f"base checkout failed: {r.stderr[-300:]}")
+    return dest
+
+
+def re_slug(value: str) -> str:
+    out = []
+    for ch in value:
+        out.append(ch if ch.isalnum() or ch in "-_." else "_")
+    return "".join(out)[:120]
+
+
+class Host:
+    """Runs AgentKit exactly as a supervising AI would, parsing JSON stdout."""
+
+    def __init__(self, root: Path, env: dict):
+        self.root, self.env = root, env
+
+    def __call__(self, *args) -> dict:
+        argv = [PY, "-m", "agentkit", *map(str, args)]
+        r = subprocess.run(argv, cwd=str(self.root), capture_output=True, text=True,
+                           env=self.env, timeout=900)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            return {"ok": False, "error": {"what": (r.stdout[-300:] + "\n" + r.stderr[-300:]).strip()}}
+
+
+def _wait_done(host: Host, tid: str, timeout: float) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            host("task", "cancel", tid)
+            return {}
+        wait = host("task", "wait", tid, "--timeout", str(max(1, min(60, int(remaining)))))
+        data = wait.get("data") or {}
+        if data.get("done") or wait.get("done"):
+            return data
+        if not wait.get("ok", True):
+            return {}
+
+
+def _worker_patch(root: Path, base_commit: str) -> str:
+    r = _git(["add", "-A", "--", ".", ":(exclude).agentkit"], root)
+    if r.returncode:
+        raise BenchError(f"git add failed: {r.stderr[-300:]}")
+    r = _git(["diff", "--cached", "--binary", str(base_commit)], root, timeout=600)
+    if r.returncode:
+        raise BenchError(f"git diff failed: {r.stderr[-300:]}")
+    return r.stdout
+
+
+def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, home: Path,
+                 backend: str, model: str, base_url: str, model_id: str, key_env: str,
+                 worker_config: str, gateway_db: str, usage_prefix: str,
+                 budget_minutes: float, timeout: float, sandbox_mode: str,
+                 context=None, price_in=0.0, price_out=0.0) -> dict:
+    """One real trial. Spends quota; all failures are recorded, never silently skipped."""
+    rec = {"instance": str(instance["instance_id"]), "repo": str(instance["repo"]),
+           "trial": int(trial), "mode": "real", "backend": backend, "model": model,
+           "verdict": None, "worker_pass": False, "infra": False,
+           "usage": {"source": UNMEASURED, "reason": "run did not reach a metered report"},
+           "patch_file": None, "patch_bytes": 0, "error": None}
+    try:
+        root = prepare_repo(instance, repos_dir=repos_dir, workdir=workdir, trial=trial)
+        cfg = real_config(backend, model, base_url=base_url, model_id=model_id,
+                          key_env=key_env, worker_config=worker_config,
+                          gateway_db=gateway_db, sandbox_mode=sandbox_mode,
+                          context=context, price_in=price_in, price_out=price_out)
+        (root / ".agentkit").mkdir(exist_ok=True)
+        (root / ".agentkit" / "config.toml").write_text(cfg, encoding="utf-8")
+        trial_home = Path(home) / f"t{trial}"
+        trial_home.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["AGENTKIT_HOME"] = str(trial_home)
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT), env.get("PYTHONPATH")) if p)
+        host = Host(root, env)
+        token = f"{usage_prefix}-{re_slug(str(instance['instance_id']))}-t{trial}" if usage_prefix else ""
+        check = shlex.join([PY, "-c", "0"])
+        cmd = ["task", "create", goal(instance), "--check", check,
+               "--backend", backend, "--model", model,
+               "--budget-minutes", str(budget_minutes), "--allow-baseline-pass"]
+        if token:
+            cmd += ["--usage-token", token]
+        started = time.monotonic()
+        created = host(*cmd)
+        if not created.get("ok"):
+            why = (created.get("error") or {}).get("what") or str(created.get("error"))
+            rec["error"] = str(why)[:500]
+            rec["infra"] = _is_infra(why)
+            return rec
+        tid = str((created.get("data") or {}).get("id") or "")
+        if not tid:
+            rec["error"] = "task create returned no id"
+            return rec
+        _wait_done(host, tid, timeout)
+        report_path = root / ".agentkit" / "tasks" / tid / "report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
+        task_path = root / ".agentkit" / "tasks" / tid / "task.json"
+        task = json.loads(task_path.read_text(encoding="utf-8")) if task_path.exists() else {}
+        usage = report.get("usage")
+        rec["usage"] = usage if isinstance(usage, dict) else {
+            "source": UNMEASURED, "reason": "report.json has no usage key"}
+        rec["verdict"] = report.get("verdict")
+        rec["worker_pass"] = bool(report.get("verdict") == "pass")
+        rec["status"] = report.get("status")
+        rec["reason"] = report.get("why") or task.get("reason")
+        rec["rounds"] = task.get("rounds")
+        rec["seconds"] = round(time.monotonic() - started, 2)
+        rec["infra"] = _is_infra(rec.get("reason"))
+        patch = _worker_patch(root, str(instance["base_commit"]))
+        patch_dir = Path(workdir) / "patches"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        p = patch_dir / f"{re_slug(str(instance['instance_id']))}-t{trial}.patch"
+        p.write_text(patch, encoding="utf-8")
+        rec["patch_file"] = str(p)
+        rec["patch_bytes"] = len(patch.encode("utf-8"))
+        return rec
+    except subprocess.TimeoutExpired as e:
+        rec["error"] = f"timeout: {e}"
+        rec["infra"] = True
+        return rec
+    except Exception as e:
+        rec["error"] = str(e)[:500]
+        rec["infra"] = _is_infra(str(e))
+        return rec
+
+
+# ------------------------------------------------------------------ official evaluation
+
+
+def parse_results(path) -> dict:
+    """Read SWE-bench ``logs/evaluation/<run_id>/results.json`` into {instance_id: resolved}."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BenchError(f"cannot read evaluation results {path}: {e}") from None
+    out = {}
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        entries = list(data.values()) + [data]
+    else:
+        raise BenchError("evaluation results must be a JSON object or list")
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        iid = item.get("instance_id")
+        if isinstance(iid, str) and isinstance(item.get("resolved"), bool):
+            out[iid] = item["resolved"]
+            continue
+        for key, value in item.items():
+            if isinstance(value, dict) and isinstance(value.get("resolved"), bool):
+                out[str(key)] = value["resolved"]
+    return out
+
+
+def evaluate_trial(predictions_path: Path, *, run_id: str, eval_dir: Path, dataset: str,
+                   max_workers: int, cache_level: str, timeout: float) -> dict:
+    """Run the official SWE-bench evaluator. Requires the MIT-licensed swebench CLI + Docker."""
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    executable = shutil.which("swebench")
+    if executable:
+        cmd = [executable, "eval", dataset, "-p", str(predictions_path),
+               "--run-id", run_id, "-j", str(max_workers)]
+    else:
+        # The legacy module form still exists in SWE-bench and uses underscores.
+        cmd = [PY, "-m", "swebench.harness.run_evaluation", "--dataset_name", dataset,
+               "--predictions_path", str(predictions_path), "--run_id", run_id,
+               "--max_workers", str(max_workers)]
+        if cache_level:
+            cmd += ["--cache_level", cache_level]
+    try:
+        r = subprocess.run(cmd, cwd=str(eval_dir), capture_output=True, text=True,
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": str(e)[:500], "run_id": run_id}
+    result_path = eval_dir / "logs" / "evaluation" / run_id / "results.json"
+    if r.returncode or not result_path.exists():
+        return {"ok": False, "error": (r.stdout[-300:] + "\n" + r.stderr[-300:]).strip(),
+                "run_id": run_id, "results_path": str(result_path)}
+    try:
+        resolved = parse_results(result_path)
+    except BenchError as e:
+        return {"ok": False, "error": str(e), "run_id": run_id}
+    return {"ok": True, "run_id": run_id, "results_path": str(result_path), "resolved": resolved}
+
+
+# ------------------------------------------------------------------ report / CLI
+
+
+def write_json(path, data: dict) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                 encoding="utf-8")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--instances", required=True, help="SWE-bench Lite JSON/JSONL (test split)")
+    ap.add_argument("--out", required=True, help="report JSON path")
+    ap.add_argument("--count", type=int, default=INSTANCE_COUNT,
+                    help=f"instances, {MIN_INSTANCES}-{MAX_INSTANCES} (default {INSTANCE_COUNT})")
+    ap.add_argument("--seed", type=int, default=SELECTION_SEED)
+    ap.add_argument("--real", action="store_true", help="spend quota: run real AgentKit workers")
+    ap.add_argument("--work-dir", default=str(Path(tempfile.gettempdir()) / "ak-swelite"))
+    ap.add_argument("--repos-dir", help="cache of cloned SWE-bench repos (default WORKDIR/repos)")
+    ap.add_argument("--home", help="manager AGENTKIT_HOME (default WORKDIR/home)")
+    ap.add_argument("--backend", default="builtin")
+    ap.add_argument("--model", default="swelite")
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--model-id", default="")
+    ap.add_argument("--key-env", default="")
+    ap.add_argument("--worker-config", default="", help="extra TOML for external backends")
+    ap.add_argument("--gateway-db", default="", help="WP0 gateway SQLite, opened read-only by AgentKit")
+    ap.add_argument("--usage-prefix", default="swelite")
+    ap.add_argument("--budget-minutes", type=float, default=30)
+    ap.add_argument("--timeout", type=float, default=1800)
+    ap.add_argument("--sandbox-mode", default="policy")
+    ap.add_argument("--context", type=int)
+    ap.add_argument("--price-in", type=float, default=0.0)
+    ap.add_argument("--price-out", type=float, default=0.0)
+    ap.add_argument("--evaluate", action="store_true", help="run official SWE-bench evaluator")
+    ap.add_argument("--dataset", default=DATASET)
+    ap.add_argument("--run-id", default="ak-swelite")
+    ap.add_argument("--max-workers", type=int, default=4)
+    ap.add_argument("--cache-level", default="")
+    ap.add_argument("--eval-timeout", type=float, default=7200)
+    ap.add_argument("--model-label", default="agentkit")
+    a = ap.parse_args(argv)
+
+    instances = load_instances(a.instances)
+    selected = select_instances(instances, count=a.count, seed=a.seed)
+    work = Path(a.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    report = {
+        "dataset": a.dataset, "instances_file": str(Path(a.instances).resolve()),
+        "instances_sha256": instances_sha256(a.instances), "selection_seed": a.seed,
+        "count": len(selected), "trials": TRIALS, "mode": "real" if a.real else "dry-run",
+        "selected": [{"instance_id": r["instance_id"], "repo": r["repo"],
+                      "base_commit": r["base_commit"]} for r in selected],
+        "records": [], "evaluations": [], "summary": None,
+    }
+    if not a.real:
+        report["summary"] = summarize([], expected_instances=len(selected))
+        write_json(a.out, report)
+        print(f"dry-run: selected {len(selected)} instances x {TRIALS} trials; "
+              f"no model, no quota; report {a.out}")
+        return 0
+
+    if not a.gateway_db:
+        raise BenchError("real runs require --gateway-db; token measurement is mandatory")
+    repos_dir = Path(a.repos_dir or (work / "repos"))
+    home = Path(a.home or (work / "home"))
+    repos_dir.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
+    records = []
+    for trial in range(1, TRIALS + 1):
+        preds = []
+        for instance in selected:
+            rec = run_real_one(
+                instance, trial, workdir=work, repos_dir=repos_dir, home=home,
+                backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
+                key_env=a.key_env, worker_config=a.worker_config, gateway_db=a.gateway_db,
+                usage_prefix=a.usage_prefix, budget_minutes=a.budget_minutes,
+                timeout=a.timeout, sandbox_mode=a.sandbox_mode, context=a.context,
+                price_in=a.price_in, price_out=a.price_out)
+            records.append(rec)
+            patch = Path(rec["patch_file"]).read_text(encoding="utf-8") if rec.get("patch_file") else ""
+            preds.append(predictions(instance, trial, patch, a.model_label))
+        pred_path = work / f"predictions-t{trial}.jsonl"
+        pred_path.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in preds),
+                             encoding="utf-8")
+        report[f"predictions_t{trial}"] = str(pred_path)
+        if a.evaluate:
+            ev = evaluate_trial(pred_path, run_id=f"{a.run_id}-t{trial}", eval_dir=work,
+                                dataset=a.dataset, max_workers=a.max_workers,
+                                cache_level=a.cache_level, timeout=a.eval_timeout)
+            report["evaluations"].append(ev)
+            resolved = ev.get("resolved") or {}
+            for rec in records:
+                if rec["trial"] == trial and rec["instance"] in resolved:
+                    rec["resolved"] = resolved[rec["instance"]]
+    report["records"] = records
+    report["summary"] = summarize(records, expected_instances=len(selected))
+    write_json(a.out, report)
+    print(f"real run: {len(records)} trials recorded; "
+          f"tokens={report['summary']['tokens']['total']} "
+          f"(measured_runs={report['summary']['tokens']['measured_runs']}); "
+          f"status={report['summary']['status']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

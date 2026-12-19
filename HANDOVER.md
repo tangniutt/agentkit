@@ -5,13 +5,12 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.52**（commit `be49e5c`，tag `v0.3.52`），`main` 工作区干净，所有已完成工作都在 GitHub 上，没有未推送的本地提交。
-- 真实 GitHub CI（run `50443482832`）：Linux Python 3.10 = **1 failed / 2143 passed / 3 skipped**；Python 3.12 = **2 failed / 2142 passed / 3 skipped**。CI 从 64 个失败一路修到 1–2 个。
-- 剩余 CI 失败（见队列第 1 项）：
-  - `tests/test_m2_tasks.py::test_auto_memory_records_results` — KeyError `'verdict'`（3.10 和 3.12 都有）；
-  - `tests/test_duty_officer.py::test_dead_job_is_restarted_under_cap` — 仅 3.12，疑似 flake，未确认。
-- Windows CI job 有约 185 个平台失败（dispatch 依赖 Linux 沙箱，WinError socket 类），**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
-- release job 依赖 test job，test 红时 release 跳过，这是预期行为。
+- 最新版本 **0.3.60**（tag `v0.3.60`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
+- 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
+- Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
+- 第 4 片（0.3.60）已落地真实 benchmark harness 与测试；本机无真实网关凭据、Docker daemon 不可用，因此尚未产生真实运行报告，禁止用 fake-run 结果代替。
+- 下一片是队列第 5 项：task-ranked code zone 进 pack，并用 benchmark 验证；在真实 benchmark 报告出现前不要打开新的 default-on。
 
 ### 最近落地的关键能力（0.3.44–0.3.52）
 
@@ -31,7 +30,9 @@
 
 ## 未完成队列（按顺序做，一片一片来）
 
-### 1. `--effort` 思考强度控制 + auto_memory CI 失败（进行中，被免费渠道额度卡住，无代码落地）
+> 方括号是回写进度；正文保留原始验收要求，便于复核当时为什么这样定。
+
+### 1. [DONE 0.3.54] `--effort` 思考强度控制 + auto_memory CI 失败
 
 这是交接时正在做的一片。已尝试多次，全部死于基础设施（免费模型渠道额度/报错），**没有任何产品代码改动落地**；唯一残留是一个只有 placeholder 的 `tests/test_effort.py` 草稿，未提交，可弃可重写。
 
@@ -41,7 +42,7 @@
 - 同时修 `tests/test_m2_tasks.py::test_auto_memory_records_results` 的 KeyError `'verdict'`：先复现，修产品代码；除非测试编码的是旧的错误行为——若是，必须点名说明再改断言。**永远不要删除或 skip 失败的测试来变绿。**
 - 验收：`python -m pytest tests/test_effort.py tests/test_m2_tasks.py -q` 全绿（test_effort.py 需新建真实测试），且全量测试无新增回归；推上去后看真实 CI，Linux 应到 0–1 个失败（duty_officer flake 可能还在）。
 
-### 2. 状态机 / provenance default-deny
+### 2. [DONE 0.3.56] 状态机 / provenance default-deny
 
 外部智能模型评审 v0.3.42 的遗留项（owner 2026-12-17 转交，已验证接受）。锚点（对 0.3.48 代码核对过，行号动手前复核）：
 
@@ -57,15 +58,15 @@
 
 歧义政策：legacy 记录真实状态/信任不可知时，保留访问但打标签（迁移事件），永不静默升级信任。去掉默认值弄坏内部调用方时，修调用方传真实 actor，不要把宽松默认值加回去让测试过。
 
-### 3. HMAC 验收隔离
+### 3. [DONE 0.3.59] HMAC 验收隔离
 
 P0-B（0.3.44）只是第一道屏障。下一步用 HMAC 做验收隔离：验收凭据与 worker 环境隔离，worker 即使读到自己的任务信息也伪造不了验收。设计时先看 0.3.44 的 `AGENTKIT_WORKER_TASK`/`AK-SELF-ACCEPT` 实现，在其上加，不要推倒。
 
-### 4. 真实模型 benchmark
+### 4. [DONE 0.3.60 — harness only; real run still needs owner gateway/Docker] 真实模型 benchmark
 
 外部评审结论（已接受）：现有 eval 证据太薄（heldout 5、token 未计量、16 条 brief 含答案、fake-model harness 感受不到上下文价值）。在 benchmark 存在之前，**冻结新的测量脚本/miner/curator 功能**。benchmark 形状：SWE-bench Lite 30–50 题 ×3，计量 token。default-on 类决策等 benchmark 数据，不要引现有 corpus 当定论。
 
-### 5. 任务排序的代码区进 pack
+### 5. [NEXT] 任务排序的代码区进 pack
 
 pack 目前不带任务相关的代码上下文，被怀疑是长任务跑很多轮的主因。`evidence.rank` 已有 recall@5 0.854（BM25 0.750），但还没接进 pack。在 benchmark 之后把 task-ranked code zone 接入，并用 benchmark 验证。
 

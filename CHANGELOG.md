@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.60 — 2026-12-20
+Real-model benchmark substrate (fourth slice): `eval/swebench_lite_bench.py` pre-registers a deterministic 40-instance SWE-bench Lite selection and 3 independent trials per instance. The worker goal is only `problem_statement`; gold patch, test patch, hints, fail-to-pass names and repo/base metadata are never sent to the worker. Real runs require a WP0 gateway DB, record `unmeasured` honestly, export per-trial `predictions.jsonl` and take resolved/unresolved only from the official SWE-bench evaluator. Added `tests/test_swebench_lite_bench.py` and `eval/README-swebench-lite.md`. No real benchmark result is claimed by this change (no gateway credentials or Docker daemon were available); no CLI surface or manual budget change.
+
 ## 0.3.59 — 2026-12-20
 CI fix for 0.3.58: the HMAC MACs now live in `task["acceptance_mac"]`, not `task["acceptance"]`. The latter is the frozen checks/allow criteria created with every task, so the previous field collision made real tasks look already enrolled with a foreign MAC and fail closed with `AK-ACCEPT-SECRET`. Added regression coverage that acceptance criteria stay intact while MACs are bound separately. No CLI surface or manual budget change.
 
