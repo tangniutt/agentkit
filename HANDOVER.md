@@ -108,3 +108,15 @@ test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task crea
 ---
 
 交接人：Muse（2026-12-19）。owner 满意当前自修复状态（「继续推进吧」），无固定终点：measure → fix → measure 持续打磨。
+
+---
+
+## 新增队列（2026-12-20，owner 批准）— 老板视图 + Mira 借鉴吸收
+
+先做完手头收尾（当前小项清完、CI 绿、STATUS 更新），再按本节开工。设计与步骤已定稿，不要重新设计：
+
+- `docs/owner-dashboard-design.md` — 融合设计文档（Mira 借鉴取舍、needs-you 语义、数据新鲜度纪律、status --json 字段、情绪价值边界）。其中拍板清单第 1 项 owner 已定：外部员工先干完收尾再做新任务；S1/S2 主管侧步骤同样交给你做（见步骤表交付方式，owner 2026-12-20 决定全部推上来由你继续）。
+- `docs/owner-dashboard-steps.md` — 10 步执行表（S1.1–S1.4 面板二期、S2.1–S2.2 巡逻提醒、S3.1–S3.2 role_line、S4.1–S4.2 status --json），每步有验收标准与独立验证方式。顺序执行，一步一片、带版本号落地（S1/S2 若纯主管侧脚本无产品代码，可不发版但要提交+测试）。
+- `docs/mira-borrow-tasks.md` — 任务来源与背景（Mira 拆解结论、借什么不借什么）。
+
+硬边界（设计文档已写，重复强调）：面板只展示+叫主管，永不授予合并/发布/验收权限；数据必须显示年龄与 verified_by，宁可显旧不可装新；接力上限已砍，不要做；role_line 主管写、工人永不自述；status --json 禁导出任何密钥/凭据/env/未脱敏 prompt。benchmark 门已过（0.3.60 框架 + 0.3.61 代码区），S3/S4 可直接按顺序做。
