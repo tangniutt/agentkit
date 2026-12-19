@@ -130,6 +130,18 @@ READONLY_BLOCK_TEXT = ("Read-only loop: that command was blocked. It targets a p
                        "repeats a Bash read. Work inside the repo; use the `read` tool (path:start-end) for "
                        "file slices instead of sed/grep/cat through run.")
 CORE_EDIT_CODE = "AK-WORKER-NO-CORE-EDIT"
+TURN_LIMIT_CODE = "AK-TURN-LIMIT"
+
+
+def _parse_round_cap(value) -> Optional[int]:
+    """Return a positive integer per-task round cap, or None when unset."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
 
 READONLY_CMDS = frozenset({"sed", "grep", "rg", "cat", "head", "tail", "find", "ls", "wc", "nl", "awk",
                            "cut", "diff", "stat", "file"})
@@ -552,6 +564,7 @@ class Worker:
         self.rounds = int(prior.get("rounds") or 0)
         self.round_details = list(prior.get("round_details") or [])
         self.start_round = self.rounds
+        self.round_cap = _parse_round_cap(task.get("max_rounds"))
         self.session_id = f"builtin:{task.get('id', 'task')}"
         self.turn_id = ""
         self.item_id = ""
@@ -1045,6 +1058,12 @@ class Worker:
             stop = self.check_stop()
             if stop:
                 return Outcome("stopped", stop, stopped=stop)
+            if self.round_cap and (self.rounds - self.start_round) >= self.round_cap:
+                seg_rounds = self.rounds - self.start_round
+                self._ev("turn_limit", "worker", error_code=TURN_LIMIT_CODE,
+                         rounds=seg_rounds, max_rounds=self.round_cap)
+                return Outcome("stopped", f"reached max_rounds={self.round_cap} in this segment",
+                               stopped="turn_limit", code=TURN_LIMIT_CODE)
             # Fix 1: explore_limit watchdog — fires only before the first edit
             if not changed_once:
                 if explore_rounds >= self.explore_limit + 3:

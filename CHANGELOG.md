@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.51 — 2026-12-19
+Per-task round cap as checkpoint (owner removed the no-cap rule; pi-style maxTurns, agy direct repair, manager-verified): `task create/resume --max-rounds N` (unset = no cap); the round reaching the cap finishes its tools, then the run stops resumable with AK-TURN-LIMIT; resume grants a fresh per-segment budget and may override the cap. Enforced in builtin worker, claude_code backend, and external brake observer; status/report show max_rounds + segment_rounds. No-edit brake 15/25 unchanged. New tests.
+
 ## 0.3.50 — 2026-12-19
 CI tail part 3 (agy direct repair, manager-verified): explore nudge/watchdog no longer disabled by evidence-pack resume flag (changed_once requires a real diff fingerprint); context compaction second pass drops folded-stub head previews to meet the token ceiling; fake model marker tie-break by earliest occurrence (auto_memory). 4 stale m2 assertions updated to current contracts (lean-create key subset, watchdog terminal shape, retry events carry no round cap). 8 new tests.
 

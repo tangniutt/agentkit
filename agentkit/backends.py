@@ -521,8 +521,10 @@ def _stream_events(proc, transcript, consume, check_stop, *, completed=None, dea
         while not done:
             stop = check_stop()
             if stop:
-                return Outcome("stopped", f"stopped: {stop}", stopped=stop,
-                               code="AK-TASK-CANCELLED" if stop == "cancelled" else "AK-BUDGET"), False
+                code = ("AK-TASK-CANCELLED" if stop == "cancelled" else
+                        "AK-WORKER-NO-CORE-EDIT" if stop == "no_core_edit" else
+                        "AK-TURN-LIMIT" if stop == "turn_limit" else "AK-BUDGET")
+                return Outcome("stopped", f"stopped: {stop}", stopped=stop, code=code), False
             if deadline is not None and time.monotonic() >= deadline:
                 return Outcome("stopped", "budget exceeded", stopped="budget", code="AK-BUDGET"), False
             if drain_until is None and proc.poll() is not None:
@@ -791,6 +793,11 @@ class CodexBackend:
         self.prior_usd = self.usd
         self.cost_known = bool(self.price_in or self.price_out) and bool(task.get("cost_known", True))
         self.rounds = int(prior.get("rounds") or 0)
+        self.prior_rounds = self.rounds
+        raw_cap = task.get("max_rounds")
+        self.round_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1 else None
+        self._pending_tools: set = set()
+        self._turn_limit_pending = False
         self.compactions = 0
         self.repairs = 0
         self.denied: list = []
@@ -1018,6 +1025,11 @@ class OpenCodeBackend:
             raise ValueError("workers.opencode.allow_account_login must be true or false")
         self.allow_account_login = self.allow_account_login and saved_credentials_allowed(cfg)
         self.rounds = int(prior.get("rounds") or 0)
+        self.prior_rounds = self.rounds
+        raw_cap = task.get("max_rounds")
+        self.round_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1 else None
+        self._pending_tools: set = set()
+        self._turn_limit_pending = False
         self.compactions = 0
         self.repairs = 0
         self.denied: list = []
@@ -1604,6 +1616,11 @@ class ClaudeCodeBackend:
         self.cost_known = (bool(self.price_in or self.price_out) or bool(self.declared_cost_known)) and \
             bool(task.get("cost_known", True))
         self.rounds = int(prior.get("rounds") or 0)
+        self.prior_rounds = self.rounds
+        raw_cap = task.get("max_rounds")
+        self.round_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1 else None
+        self._pending_tools: set = set()
+        self._turn_limit_pending = False
         self.compactions = 0
         self.repairs = 0
         self.denied: list = []
@@ -1696,6 +1713,11 @@ class ClaudeCodeBackend:
                      permission_mode=str(event.get("permissionMode") or ""),
                      mcp_servers=enabled)
         elif kind == "assistant":
+            if self._turn_limit_pending:
+                seg_rounds = self.rounds - self.prior_rounds
+                self._ev("turn_limit", error_code="AK-TURN-LIMIT", rounds=seg_rounds, max_rounds=self.round_cap)
+                return Outcome("stopped", f"reached max_rounds={self.round_cap} in this segment",
+                               stopped="turn_limit", code="AK-TURN-LIMIT")
             self.rounds += 1
             message = event.get("message") or {}
             self.turn_id = str(message.get("id") or event.get("uuid") or
@@ -1703,6 +1725,7 @@ class ClaudeCodeBackend:
             self.item_id = ""
             self._ev("model_call")
             self.on_progress(self.stats())
+            turn_tools: set = set()
             for part in message.get("content") or []:
                 if not isinstance(part, dict):
                     continue
@@ -1711,8 +1734,34 @@ class ClaudeCodeBackend:
                     self.claim = str(part.get("text") or "")[:500]
                 elif part.get("type") == "tool_use":
                     self.item_id = str(part.get("id") or self.item_id)
+                    if part.get("id"):
+                        turn_tools.add(str(part["id"]))
                     self._ev("tool", tool=str(part.get("name") or "unknown"), status="requested")
+            if self.round_cap and (self.rounds - self.prior_rounds) >= self.round_cap:
+                if turn_tools:
+                    self._pending_tools = turn_tools
+                    self._turn_limit_pending = True
+                else:
+                    seg_rounds = self.rounds - self.prior_rounds
+                    self._ev("turn_limit", error_code="AK-TURN-LIMIT", rounds=seg_rounds, max_rounds=self.round_cap)
+                    return Outcome("stopped", f"reached max_rounds={self.round_cap} in this segment",
+                                   stopped="turn_limit", code="AK-TURN-LIMIT")
+        elif kind == "user" and self._turn_limit_pending:
+            message = event.get("message") or {}
+            for part in message.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "tool_result":
+                    self._pending_tools.discard(str(part.get("tool_use_id") or ""))
+            if not self._pending_tools:
+                seg_rounds = self.rounds - self.prior_rounds
+                self._ev("turn_limit", error_code="AK-TURN-LIMIT", rounds=seg_rounds, max_rounds=self.round_cap)
+                return Outcome("stopped", f"reached max_rounds={self.round_cap} in this segment",
+                               stopped="turn_limit", code="AK-TURN-LIMIT")
         elif kind == "result":
+            if self._turn_limit_pending:
+                seg_rounds = self.rounds - self.prior_rounds
+                self._ev("turn_limit", error_code="AK-TURN-LIMIT", rounds=seg_rounds, max_rounds=self.round_cap)
+                return Outcome("stopped", f"reached max_rounds={self.round_cap} in this segment",
+                               stopped="turn_limit", code="AK-TURN-LIMIT")
             self.completed = True
             usage = event.get("usage") or {}
             current_in = int(self._number(usage.get("input_tokens")) + self._number(usage.get("cache_read_input_tokens")) +

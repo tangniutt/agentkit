@@ -160,6 +160,8 @@ ERRORS: dict = {
                               "accept the task that wrote it, then re-dispatch / run it"),
     "AK-SCRIPT-UNTRUSTED": ("a stored script has no trusted verification hash outside the worker-writable script directory",
                             "agentkit script verify NAME to record one"),
+    "AK-TURN-LIMIT": ("task reached its per-segment --max-rounds checkpoint",
+                      "agentkit task resume ID (fresh round budget) or --max-rounds M"),
 }
 
 _RULES = [

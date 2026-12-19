@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1642 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4967 tokens).
+JSON form: `agentkit manual` (overview, ~1642 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4971 tokens).
 
 ## Quick start (supervisor)
 
@@ -580,6 +580,7 @@ dispatch
 | `--budget-tokens` | int |  | stop after N tokens |
 | `--budget-usd` | float |  | stop after N USD |
 | `--budget-minutes` | float |  | stop after N minutes |
+| `--max-rounds` | int |  | per-segment round cap (>=1, resumable) |
 | `--usage-token` | str |  | gateway token name (never a key) |
 | `--tier` | str |  | model tier |
 | `--model` | str |  | model id |
@@ -656,12 +657,13 @@ resume; batch paused
 | `--budget-tokens` | int |  | new total token budget for the task |
 | `--budget-usd` | float |  |  |
 | `--budget-minutes` | float |  | time budget for this resumed run |
+| `--max-rounds` | int |  | override per-segment round cap (>=1) |
 | `--model` | str |  | target model |
 | `--backend` | str |  | target backend |
 | `--all-paused` | bool |  | resume every paused task; opt-in batch recovery |
 
 - **Output `data`:** `id,status,resumes,handoff?,models?`
-- **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
+- **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded), `AK-TURN-LIMIT` (task reached its per-segment --max-rounds checkpoint)
 - **Side effects:** tokens, exec, state
 - **Example:** `agentkit task resume t1`
 

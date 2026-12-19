@@ -1666,6 +1666,10 @@ def create(ctx: Ctx, a, **extra) -> dict:
         v = V.permissions.check(c, cfg)
         if not v.allowed:
             raise AKError(f"check refused by permission rule '{v.rule}'", v.why or "", "use a check command that is allowed")
+    max_rounds = getattr(a, "max_rounds", None)
+    if max_rounds is not None and (isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1):
+        raise AKError("max_rounds must be an integer >= 1", "omit --max-rounds for no cap",
+                      "agentkit task create --help", code="AK-USAGE")
     budget = {"tokens": a.budget_tokens or (cfg.get("worker") or {}).get("budget_tokens") or 0,
               "usd": a.budget_usd or (cfg.get("worker") or {}).get("budget_usd") or 0,
               "minutes": a.budget_minutes or (cfg.get("worker") or {}).get("budget_minutes") or 30}
@@ -1761,6 +1765,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
             "worktree": str(wt.relative_to(root)), "status": "queued", "created": time.time(),
             "type": task_type(a.goal), "rounds": 0, "tokens": 0, "usd": 0.0,
         }
+        if max_rounds is not None:
+            t["max_rounds"] = max_rounds
         if skills_meta:
             t["skills"] = skills_meta
         if docs_meta:
@@ -2066,8 +2072,9 @@ def run_task(root: Path, tid: str) -> None:
         # existing request_stop path (kill_active + SIGUSR1), which is what a budget stop uses.
         brake_obs = external_brake_observer(root, tid, wt, cfg, backend=backend, events=events,
                                             rounds=lambda: worker.rounds,
-                                            stop=lambda reason: request_stop("no_core_edit"),
-                                            goal=str(t.get("goal") or ""))
+                                            stop=lambda reason: request_stop(reason or "no_core_edit"),
+                                            goal=str(t.get("goal") or ""),
+                                            max_rounds=t.get("max_rounds"))
         if brake_obs is not None:
             events.emit("brake_observer_started", step=worker.rounds, component="supervisor",
                         core_edit_steer=brake_obs.steer_at, core_edit_stop=brake_obs.stop_at,
@@ -2143,7 +2150,8 @@ def run_task(root: Path, tid: str) -> None:
     except StopWorker as e:
         status, reason, stopped, claim = "stopped", f"stopped: {e.reason}", e.reason, ""
         code = ("AK-TASK-CANCELLED" if e.reason == "cancelled" else
-                CORE_EDIT_CODE if e.reason == "no_core_edit" else "AK-BUDGET")
+                CORE_EDIT_CODE if e.reason == "no_core_edit" else
+                TURN_LIMIT_CODE if e.reason == "turn_limit" else "AK-BUDGET")
     except Exception as e:  # never die silently; traceback to a log file, not to the AI
         import traceback
 
@@ -2885,6 +2893,10 @@ def verify_task(root: Path, tid: str) -> dict:
         report["hint"] = "a check command is missing or broken; fix the check command or install the missing tool — this is not a code failure"
     if t.get("stopped"):
         report["stopped"] = t["stopped"]
+    if t.get("max_rounds"):
+        prior_rounds = int((t.get("prior") or {}).get("rounds") or 0)
+        report["max_rounds"] = int(t["max_rounds"])
+        report["segment_rounds"] = max(0, int(t.get("rounds") or 0) - prior_rounds)
     # A check that ran out of time is recorded as `timeout` (its own state), not a plain failure.
     if any(c.get("timed_out") or str(c.get("why") or "").startswith("timeout ")
            for c in checks if isinstance(c, dict)):
@@ -3148,6 +3160,10 @@ def compact_status(root: Path, t: dict) -> dict:
     if t.get("stopped"):
         s["stopped"] = t["stopped"]
     s["rounds"] = t.get("rounds", 0)
+    if t.get("max_rounds"):
+        prior_rounds = int((t.get("prior") or {}).get("rounds") or 0)
+        s["max_rounds"] = int(t["max_rounds"])
+        s["segment_rounds"] = max(0, int(t.get("rounds") or 0) - prior_rounds)
     s["tok"] = t.get("tokens", 0)
     if t.get("usd"):
         s["usd"] = round(t["usd"], 4)
@@ -3218,7 +3234,7 @@ def compact_report(rep: dict) -> tuple:
     base = {k: rep[k] for k in ("verdict", "changed", "suspicious", "cost", "baseline") if k in rep}
     base["checks"] = checks
     base = {k: base[k] for k in ("verdict", "checks", "baseline", "changed", "suspicious", "cost") if k in base}
-    head = {k: rep[k] for k in ("task", "status", "stopped", "sandbox", "sandbox_network", "receipt") if rep.get(k)}
+    head = {k: rep[k] for k in ("task", "status", "stopped", "max_rounds", "segment_rounds", "sandbox", "sandbox_network", "receipt") if rep.get(k) is not None and rep.get(k) != ""}
     tail = {k: str(rep[k])[:80] for k in ("why",) if rep.get(k)}
     if rep.get("claim_untrusted") and rep.get("verdict") != "pass":
         tail["claim_untrusted"] = str(rep["claim_untrusted"])[:80]
@@ -3271,8 +3287,10 @@ def report_view(ctx: Ctx, tid: str) -> tuple:
     # S5: rendering a report is a read; it never learns. Learning happens on accept only.
     rep["status"] = t["status"]
     out, trunc = compact_report(rep)
-    nxt = ctx.next_cmd("read", ctx.rel(rp)) if trunc else (
-        ctx.next_cmd("task", "resume", tid) if t["status"] in RESUMABLE and not t.get("cleaned") else None)
+    nxt = (ctx.next_cmd("task", "resume", tid)
+           if t["status"] in RESUMABLE and not t.get("cleaned") and t.get("stopped") == "turn_limit"
+           else ctx.next_cmd("read", ctx.rel(rp)) if trunc
+           else ctx.next_cmd("task", "resume", tid) if t["status"] in RESUMABLE and not t.get("cleaned") else None)
     if not nxt and t.get("error_code") == "AK-SANDBOX-UNAVAILABLE":
         nxt = SANDBOX_RECOVERY
     if not nxt:
@@ -3360,6 +3378,7 @@ def _take_midrun_steering(root: Path, tid: str) -> list:
 
 
 CORE_EDIT_CODE = "AK-WORKER-NO-CORE-EDIT"  # same code the builtin core-edit brake stops with
+TURN_LIMIT_CODE = "AK-TURN-LIMIT"
 
 
 class ExternalBrakeObserver:
@@ -3379,7 +3398,8 @@ class ExternalBrakeObserver:
     """
 
     def __init__(self, root: Path, tid: str, wt: Path, cfg: dict, events: EventLog, *,
-                 rounds, stop=None, goal: str = "", interval: float = 1.0):
+                 rounds, stop=None, goal: str = "", interval: float = 1.0,
+                 max_rounds: Optional[int] = None):
         from .worker import CORE_EDIT_STEER, CORE_EDIT_STOP, TEST_EDIT_GRACE
 
         w = dict((cfg or {}).get("worker") or {})
@@ -3387,6 +3407,7 @@ class ExternalBrakeObserver:
         self.rounds = rounds
         self.stop = stop
         self.goal = goal
+        self.max_rounds = int(max_rounds) if isinstance(max_rounds, int) and not isinstance(max_rounds, bool) and max_rounds >= 1 else None
         # Absent keys mean "the builtin loop's default", not "off" (see external_brake_observer).
         self.steer_at = int(w.get("core_edit_steer", CORE_EDIT_STEER) or 0)
         self.stop_at = int(w.get("core_edit_stop", CORE_EDIT_STOP) or 0)
@@ -3435,6 +3456,16 @@ class ExternalBrakeObserver:
         if r == self._last_rounds and now - self._last_poll < self.interval:
             return
         self._last_rounds, self._last_poll = r, now
+        n = max(r - self.base, 0)
+        if self.max_rounds and n >= self.max_rounds and not self._stopped:
+            self._stopped = True
+            skipped = self.stop is None
+            self.events.emit("turn_limit", step=r, component="supervisor",
+                             error_code=TURN_LIMIT_CODE, rounds=n, max_rounds=self.max_rounds,
+                             stop_skipped=skipped)
+            if not skipped:
+                self.stop("turn_limit")
+            return
         from .worker import is_core_target, is_test_path
 
         files = self._changed_files()
@@ -3469,7 +3500,8 @@ class ExternalBrakeObserver:
 
 
 def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backend: str,
-                            events: EventLog, rounds, stop=None, goal: str = ""):
+                            events: EventLog, rounds, stop=None, goal: str = "",
+                            max_rounds: Optional[int] = None):
     """The observer for an external backend, or None (builtin loop brakes itself; 0 = off).
 
     A config that never mentions ``[worker] core_edit_steer/core_edit_stop`` means "use the
@@ -3483,9 +3515,11 @@ def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backen
 
     w = dict((cfg or {}).get("worker") or {})
     if not int(w.get("core_edit_steer", CORE_EDIT_STEER) or 0) \
-            and not int(w.get("core_edit_stop", CORE_EDIT_STOP) or 0):
+            and not int(w.get("core_edit_stop", CORE_EDIT_STOP) or 0) \
+            and not max_rounds:
         return None
-    return ExternalBrakeObserver(root, tid, wt, cfg, events, rounds=rounds, stop=stop, goal=goal)
+    return ExternalBrakeObserver(root, tid, wt, cfg, events, rounds=rounds, stop=stop, goal=goal,
+                                 max_rounds=max_rounds)
 
 
 def _approve_mcp_request(t: dict, question: dict, text: str, cfg: dict) -> dict:
@@ -4165,6 +4199,12 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
             if int(t.get("handoffs") or 0) >= handoff_limit:
                 raise AKError(f"task {tid} reached max_handoffs={handoff_limit}", "resume with the current worker or create a new task",
                               f"agentkit task resume {tid}")
+        requested_max_rounds = getattr(a, "max_rounds", None)
+        if requested_max_rounds is not None and (isinstance(requested_max_rounds, bool)
+                                                 or not isinstance(requested_max_rounds, int)
+                                                 or requested_max_rounds < 1):
+            raise AKError("max_rounds must be an integer >= 1", "omit --max-rounds to keep the current cap",
+                          "agentkit task resume --help", code="AK-USAGE")
         budget = dict(t.get("budget") or {})
         for k, v in (("tokens", a.budget_tokens), ("usd", a.budget_usd), ("minutes", a.budget_minutes)):
             if v:
@@ -4224,6 +4264,8 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
             t.pop(k, None)
         t.update(status="queued", budget=budget, prior=prior, resumes=int(t.get("resumes") or 0) + 1,
                  resumed_from=prev, reason=None)
+        if requested_max_rounds is not None:
+            t["max_rounds"] = requested_max_rounds
         # Stall slice (4): a resume is never unchanged. A task that stopped on its budget gets
         # an explicit steer on the record (goal + steering), so the next segment starts from a
         # changed state instead of replaying the plan that exhausted the budget.

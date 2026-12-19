@@ -232,6 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--budget-tokens", type=int, help="stop after N tokens")
     tc.add_argument("--budget-usd", type=float, help="stop after N USD")
     tc.add_argument("--budget-minutes", type=float, help="stop after N minutes")
+    tc.add_argument("--max-rounds", type=int, help="per-segment round cap (>=1, resumable)")
     tc.add_argument("--usage-token", metavar="NAME",
                     help="gateway token name (never a key)")
     tc.add_argument("--tier", help="model tier")
@@ -253,6 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
     trs.add_argument("--budget-tokens", type=int, help="new total token budget for the task")
     trs.add_argument("--budget-usd", type=float)
     trs.add_argument("--budget-minutes", type=float, help="time budget for this resumed run")
+    trs.add_argument("--max-rounds", type=int, help="override per-segment round cap (>=1)")
     trs.add_argument("--model", help="target model")
     trs.add_argument("--backend", choices=("builtin", "codex", "opencode", "qoder", "cursor", "claude_code"), help="target backend")
     trs.add_argument("--all-paused", action="store_true", help="resume every paused task; opt-in batch recovery")

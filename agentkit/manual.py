@@ -124,7 +124,7 @@ SPEC: dict = {
                     "ex": "agentkit task report t1"},
     "task resume": {"do": "resume; batch paused",
                     "out": "id,status,resumes,handoff?,models?",
-                    "err": ["AK-TASK-STATE", "AK-BUDGET"], "fx": ["tokens", "exec", "state"], "ex": "agentkit task resume t1"},
+                    "err": ["AK-TASK-STATE", "AK-BUDGET", "AK-TURN-LIMIT"], "fx": ["tokens", "exec", "state"], "ex": "agentkit task resume t1"},
     "task handoff": {"do": "handoff; keep budgets",
                      "out": "id,status,resumes,from_model,to_model",
                      "err": ["AK-TASK-STATE", "AK-BUDGET"],
