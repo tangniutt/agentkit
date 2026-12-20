@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.66 — 2026-12-20
+Owner dashboard S1.2: `needs_you()` orders items `awaiting_owner → awaiting_manager → stale → done`, excludes `running` and undispatchable chat records from the top list, and adds operational stale sub-marks distinct from the display badge (active >3h, owner >24h). `build_snapshot()` now carries the ordered `needs_you` list. Added `tests/test_owner_dashboard_needs_you.py`; no worker, pack or manual budget change.
+
 ## 0.3.65 — 2026-12-20
 Owner dashboard S1.1: a host-neutral, atomically written snapshot substrate. `agentkit.owner_dashboard` builds `dashboard-snapshot/v1` from generic patrol items with an allowlist of fields, explicit `verified_by` (`gate`/`receipt`/`proxy`) and baked age/staleness tiers (fresh, aging >45m, stale >2h). Secrets, host paths, chat IDs, goal IDs and unknown fields are dropped before serialization; `agentkit.dashboard_cli` writes the file atomically so a static host never sees a partial JSON. Added `tests/test_owner_dashboard.py` and registered `AK-DASHBOARD`. No worker/pack/CLI-task surface change and no manual budget change.
 

@@ -105,6 +105,35 @@ def staleness(age_sec: int) -> str:
     return "fresh"
 
 
+def stale_mark(state: str, age_sec: int) -> str | None:
+    """Sub-mark for needs-you: active slices >3h, owner items >24h."""
+    if state == "stale":
+        return "stale_state"
+    if state == "awaiting_owner" and age_sec > OWNER_STALE_SEC:
+        return "owner_wait_over_24h"
+    if state in ("awaiting_manager", "stale", "running") and age_sec > ACTIVE_STALE_SEC:
+        return "active_over_3h"
+    return None
+
+
+def needs_you(items: Iterable[dict], *, now: datetime | None = None) -> list[dict]:
+    """Owner-first ordering; running and undispatchable chat records are excluded.
+
+    The badge tier (>45m / >2h) is a display age.  The stale sub-mark uses the
+    slower operational thresholds (>3h active, >24h owner) and never turns a
+    proxy record into a gate-verified one.
+    """
+    clock = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    rank = {"awaiting_owner": 0, "awaiting_manager": 1, "stale": 2, "done": 3}
+    visible = []
+    for raw in items:
+        item = normalize_item(raw, now=clock)
+        if item["state"] == "running" or not item["dispatchable"]:
+            continue
+        visible.append(item)
+    return sorted(visible, key=lambda i: (rank.get(i["state"], 4), -i["age_sec"], i["item_id"]))
+
+
 def normalize_item(raw: dict, *, now: datetime) -> dict:
     """Convert one patrol record into an allowlisted, verified snapshot item."""
     if not isinstance(raw, dict):
@@ -129,21 +158,23 @@ def normalize_item(raw: dict, *, now: datetime) -> dict:
         "observed_at": observed.isoformat().replace("+00:00", "Z"),
         "age_sec": age_sec,
         "staleness": staleness(age_sec),
+        "stale_reason": stale_mark(state, age_sec),
         "dispatchable": bool(raw.get("dispatchable", True)),
     })
     return {k: clean[k] for k in _ITEM_FIELDS if k in clean}
 
 
 def build_snapshot(items: Iterable[dict], *, now: datetime | None = None, source: str = "patrol") -> dict:
-    """Build a host-neutral snapshot.  Ordering is added by the needs-you step."""
+    """Build a host-neutral snapshot with owner-first needs-you ordering."""
     clock = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    out = {
+    normalized = [normalize_item(i, now=clock) for i in items]
+    return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": clock.isoformat().replace("+00:00", "Z"),
         "source": _clean_text(source),
-        "items": [normalize_item(i, now=clock) for i in items],
+        "items": normalized,
+        "needs_you": needs_you(normalized, now=clock),
     }
-    return out
 
 
 def snapshot_bytes(snapshot: dict) -> bytes:

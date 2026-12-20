@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.66）**：新增队列 S1.2 needs-you 排序落地：`needs_you()` 按 `awaiting_owner → awaiting_manager → stale → done` 分组，同组按年龄从旧到新；`running` 与 `dispatchable=false` 的聊天记录不进置顶。stale 子标记用运营阈值（活跃片 >3h、老板事项 >24h），与展示徽章（>45m/>2h）分开；快照信封新增 `needs_you`。夹具先失败后通过，真实 Linux CI 待验。0.3.65 真实 GitHub CI run `50557540158`：Linux 3.10/3.12 均 **2212 passed / 0 failed / 3 skipped**，release success，整体 success；Windows direct 仍非阻塞 red，不在范围内。
+
 **2026-12-20（0.3.65）**：新增队列 S1.1 快照写入器落地：`agentkit.owner_dashboard` 以白名单字段生成 `dashboard-snapshot/v1`，每项强制 `verified_by=gate|receipt|proxy` 并写入 `observed_at`/`age_sec`/`staleness`（>45m 暗黄、>2h 灰色）；密钥、宿主路径、chat ID、goal ID 与未知字段在序列化前删除，`agentkit.dashboard_cli` 原子替换目标文件。新增 `tests/test_owner_dashboard.py`（夹具先失败后通过）、`AK-DASHBOARD` 登记与发布白名单；主管独立用 CLI 生成真快照确认假密钥零泄漏。真实 Linux CI 待验。
 
 **2026-12-20（0.3.64）**：第六片第二项 short plan step：builtin `plan` 工具要求短计划（≤3 行、≤600 字符、编号步骤），超长或未编号直接返回可操作 usage 错误，不再静默截断；短计划原文仍进 resume 摘要。工具 schema 与 SYSTEM 规则同步写明上限，新增 `tests/test_short_plan.py`。CLI 面未变，手册预算未抬高。真实 GitHub CI run `50535896401`：Linux Python 3.10/3.12 均 **2201 passed / 0 failed / 3 skipped**，release success，整体 success；Windows direct 仍非阻塞 red（185 failed），不在范围内。owner 的 `1d0222b` 已作为该 tag 的父提交保留，新增设计/步骤文档已并入。
