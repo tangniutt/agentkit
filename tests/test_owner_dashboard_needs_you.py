@@ -43,13 +43,12 @@ def test_needs_you_rejects_running_and_undispatchable_chat():
     assert "chat-record" not in ids
 
 
-def test_needs_you_group_order_is_owner_manager_stale_done():
+def test_needs_you_group_order_is_owner_manager_stale():
     ids = [i["item_id"] for i in OD.needs_you(fixture(), now=NOW)]
     groups = [
         {"owner-fresh", "owner-old"},
         {"manager-fresh", "manager-old"},
         {"stale-state"},
-        {"done"},
     ]
     cursor = 0
     for group in groups:
@@ -66,7 +65,7 @@ def test_stale_sub_marks_use_distinct_thresholds():
     assert marked["stale-state"] == "stale_state"
     assert marked["owner-fresh"] is None
     assert marked["manager-fresh"] is None
-    assert marked["done"] is None
+    assert "done" not in marked  # done excluded from needs_you
 
 
 def test_snapshot_envelope_carries_needs_you_in_the_same_order():

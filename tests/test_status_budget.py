@@ -34,3 +34,9 @@ def test_finalize_keeps_all_needs_you(tmp_path, monkeypatch):
 def test_accepted_task_is_done_not_awaiting_owner():
     assert _state({"status": "done", "verdict": "needs_review", "accepted": True}) == "done"
     assert _state({"status": "done", "verdict": "needs_review"}) == "awaiting_owner"
+
+
+def test_terminal_failed_cancelled_not_awaiting():
+    assert _state({"status": "failed"}) == "failed"
+    assert _state({"status": "cancelled"}) == "failed"
+    assert _state({"status": "paused"}) == "awaiting_manager"  # resumable stays actionable

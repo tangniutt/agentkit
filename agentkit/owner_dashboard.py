@@ -20,7 +20,7 @@ from .core import AKError, atomic_write
 
 SCHEMA_VERSION = "dashboard-snapshot/v1"
 VERIFIED_BY = ("gate", "receipt", "proxy")
-STATES = ("awaiting_owner", "awaiting_manager", "stale", "done", "running")
+STATES = ("awaiting_owner", "awaiting_manager", "stale", "done", "running", "failed")
 
 FRESH_SEC = 45 * 60
 AGING_SEC = 2 * 60 * 60
@@ -117,7 +117,7 @@ def stale_mark(state: str, age_sec: int) -> str | None:
 
 
 def needs_you(items: Iterable[dict], *, now: datetime | None = None) -> list[dict]:
-    """Owner-first ordering; running and undispatchable chat records are excluded.
+    """Owner-first ordering; running, undispatchable, done and failed records are excluded.
 
     The badge tier (>45m / >2h) is a display age.  The stale sub-mark uses the
     slower operational thresholds (>3h active, >24h owner) and never turns a
@@ -128,7 +128,7 @@ def needs_you(items: Iterable[dict], *, now: datetime | None = None) -> list[dic
     visible = []
     for raw in items:
         item = normalize_item(raw, now=clock)
-        if item["state"] == "running" or not item["dispatchable"]:
+        if item["state"] in ("running", "done", "failed") or not item["dispatchable"]:
             continue
         visible.append(item)
     return sorted(visible, key=lambda i: (rank.get(i["state"], 4), -i["age_sec"], i["item_id"]))

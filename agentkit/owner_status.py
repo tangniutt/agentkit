@@ -33,6 +33,8 @@ def _state(task: dict) -> str:
         return "awaiting_owner"
     if status in ("queued", "starting", "running"):
         return "running"
+    if status in ("failed", "cancelled"):
+        return "failed"  # terminal: not owner-actionable and not resumable
     return "awaiting_manager"
 
 
@@ -68,7 +70,10 @@ def build(ctx: Ctx, *, now: datetime | None = None) -> dict:
                      "role_line": r["role_line"], "role_ok": r["role_ok"]} for r in records],
         "queue": [{"item_id": r["item_id"], "state": r["state"], "verified_by": r["verified_by"]}
                   for r in records if r["state"] == "running"],
-        "landed": [r for r in OD.needs_you(records, now=clock) if r["state"] == "done"],
+        "landed": sorted(
+            (OD.normalize_item(r, now=clock) for r in records if r["state"] == "done"),
+            key=lambda i: -i["age_sec"],
+        ),
         "infra": {"version": __version__, "python": "3.10+"},
     }
     clean = OD.sanitize(envelope)

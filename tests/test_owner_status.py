@@ -57,4 +57,5 @@ def test_cli_status_json_matches_builder(repo, ak):
     data = r["data"]
     assert data["schema_version"] == "status/v1"
     assert "sk-dont-export-me-123456" not in json.dumps(data)
-    assert data["needs_you"][0]["item_id"] == "t1"
+    assert data["needs_you"] == []  # done tasks live in landed only
+    assert data["landed"][0]["item_id"] == "t1"
