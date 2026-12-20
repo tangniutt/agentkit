@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1647 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4982 tokens).
+JSON form: `agentkit manual` (overview, ~1647 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4979 tokens).
 
 ## Quick start (supervisor)
 
@@ -566,15 +566,16 @@ dispatch
 | `--goal-summary-en` | str |  | EN summary |
 | `--check` | str |  | repeatable; cmd |
 | `--fast-check` | str |  | repeatable; quick |
+| `--role-line` | str |  | manager role |
 | `--allow-baseline-pass` | bool |  | base may pass |
 | `--allow` | str |  | repeatable; paths |
 | `--attach` | str |  | repeatable; image |
 | `--skill` | str |  | repeatable; skill |
 | `--doc` | str |  | repeatable; doc |
-| `--mcp` | str |  | repeatable; grant NAME[:TOOL] |
-| `--mcp-auto` | bool |  | packer picks tools |
-| `--mcp-allow` | str |  | repeatable; narrow mcp-auto |
-| `--script` | str |  | repeatable; grant verified script |
+| `--mcp` | str |  | repeatable; grant |
+| `--mcp-auto` | bool |  | auto grants |
+| `--mcp-allow` | str |  | repeatable; narrow |
+| `--script` | str |  | repeatable; script |
 | `--memory` | str |  | repeatable; mem id |
 | `--memory-category` | str |  | repeatable; mem cat |
 | `--reviewer` | str |  | reviewer |
@@ -583,7 +584,7 @@ dispatch
 | `--budget-minutes` | float |  | N min |
 | `--max-rounds` | int |  | round cap |
 | `--effort` | str |  | effort |
-| `--usage-token` | str |  | token name |
+| `--usage-token` | str |  | token |
 | `--tier` | str |  | tier |
 | `--model` | str |  | model |
 | `--backend` | str | `builtin` | backend |

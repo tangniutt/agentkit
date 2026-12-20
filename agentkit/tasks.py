@@ -1732,6 +1732,11 @@ def create(ctx: Ctx, a, **extra) -> dict:
                      backend, attachment_specs, effort or "")
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
     acceptance_sha256 = _acceptance_sha(acceptance)
+    role_text = str(getattr(a, "role_line", "") or "").strip()
+    frozen_role = None
+    if role_text:
+        from . import role_line as RL
+        frozen_role = RL.freeze(role_text, acceptance)
     warnings = []
     dirty = [ln for ln in _git(root, "status", "--porcelain").splitlines() if ln[3:].split("/")[0] != ".agentkit"]
     if dirty:
@@ -1801,6 +1806,9 @@ def create(ctx: Ctx, a, **extra) -> dict:
             t["fast_checks"] = fast_checks
         if effort:
             t["effort"] = effort
+        if frozen_role:
+            # Manager-written identity only; workers never self-report a role_line.
+            t.update(frozen_role)
         if skills_meta:
             t["skills"] = skills_meta
         if docs_meta:

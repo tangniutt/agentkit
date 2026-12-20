@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.71 — 2026-12-20
+Owner dashboard S3.1: manager-written `role_line` is now frozen into every task record. `agentkit.role_line` lints a short verb + scope line (<=120 chars), rejects empty/self-describing text and binds `role_hash` + `contract_sha256` to the frozen acceptance contract; changing either side invalidates the identity. `task create --role-line` is manager-only and workers cannot self-report a role. Added `tests/test_role_line.py`; manual help was trimmed so the hard per-command token budget stays unchanged. No worker loop or acceptance change.
+
 ## 0.3.70 — 2026-12-20
 Owner dashboard S2.2 acceptance: the dangerous-command scanner now has a full patrol replay fixture and a JSON CLI report (`python -m agentkit.dashboard_patrol --input ... --output ...`). The fixture replays 22 historical commands and two active slices, producing exactly one `duplicate_work`, one force-push and one recursive-delete reminder; the normal git/pytest/npm/go/cargo lines stay silent. Rules carry IDs, redacted snippets and log-only degradation after three hits without an incident. Added `tests/fixtures/dashboard-patrol.json` and the CLI replay assertion. No worker, pack or manual budget change.
 

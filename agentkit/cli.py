@@ -215,18 +215,19 @@ def build_parser() -> argparse.ArgumentParser:
                     help="EN summary")
     tc.add_argument("--check", action="append", default=[], help="cmd")
     tc.add_argument("--fast-check", action="append", default=[], help="quick")
+    tc.add_argument("--role-line", help="manager role")
     tc.add_argument("--allow-baseline-pass", action="store_true", help="base may pass")
     tc.add_argument("--allow", action="append", default=[], help="paths")
     tc.add_argument("--attach", action="append", default=[], help="image")
     tc.add_argument("--skill", action="append", default=[], help="skill")
     tc.add_argument("--doc", action="append", default=[], help="doc")
     tc.add_argument("--mcp", action="append", default=[], metavar="NAME[:TOOL]",
-                    help="grant NAME[:TOOL]")
-    tc.add_argument("--mcp-auto", action="store_true", help="packer picks tools")
+                    help="grant")
+    tc.add_argument("--mcp-auto", action="store_true", help="auto grants")
     tc.add_argument("--mcp-allow", action="append", default=[], metavar="NAME",
-                    help="narrow mcp-auto")
+                    help="narrow")
     tc.add_argument("--script", action="append", default=[], metavar="NAME",
-                    help="grant verified script")
+                    help="script")
     tc.add_argument("--memory", action="append", default=[], help="mem id")
     tc.add_argument("--memory-category", action="append", default=[], help="mem cat")
     tc.add_argument("--reviewer", help="reviewer")
@@ -236,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--max-rounds", type=int, help="round cap")
     tc.add_argument("--effort", choices=("low", "medium", "high"), help="effort")
     tc.add_argument("--usage-token", metavar="NAME",
-                    help="token name")
+                    help="token")
     tc.add_argument("--tier", help="tier")
     tc.add_argument("--model", help="model")
     tc.add_argument("--backend", choices=("builtin", "codex", "opencode", "qoder", "cursor", "claude_code"), default="builtin", help="backend")

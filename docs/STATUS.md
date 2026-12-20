@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.71）**：新增队列 S3.1 role_line 冻结字段落地：主管用 `task create --role-line "修复：..."` 写入 ≤120 字动词+范围，`agentkit.role_line` 拒绝空/超长/自述，并把 `role_hash`/`contract_sha256` 绑定到冻结验收契约；改文本或改契约都使哈希失效，工人无法自述身份。夹具先失败后通过，真实 Linux CI 待验；手册预算未抬高（压缩措辞）。
+
 **2026-12-20（0.3.70）**：新增队列 S2.2 危险命令扫描验收收口：静态正则规则带 ID 与脱敏片段（强推、递归删除、凭据转储、宽 chmod），近 24h 历史回放 22 条命令中正常 git/pytest/npm/go/cargo 零触发；同一规则 3 次且无真事故自动降为 log_only。`python -m agentkit.dashboard_patrol` 输出 JSON 报告，夹具先失败后通过，真实 Linux CI 待验。
 
 **2026-12-20（0.3.69）**：新增队列 S2.1 重复文件检测落地：`agentkit.dashboard_patrol.detect_duplicate_work()` 对近 24h 活跃片的改动路径两两比对，每对重叠只出一条 `duplicate_work` 提醒，带 `verified_by=proxy` 进巡逻报告与快照；夹具覆盖重叠/无重叠/过期片，真实 Linux CI 待验。提醒不改任务状态、验收或发布。

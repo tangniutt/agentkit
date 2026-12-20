@@ -447,7 +447,7 @@ def compact_detail(path: str, entry) -> dict:
     return d
 
 
-META_ARGS = ("--script", "--mcp", "--mcp-auto", "--mcp-allow")  # high-arity grants: detail views list them
+META_ARGS = ("--script", "--mcp", "--mcp-auto", "--mcp-allow", "--role-line")  # high-arity grants / manager-only fields
 
 
 def detail_json(path: str, entry) -> dict:
