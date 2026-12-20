@@ -412,9 +412,13 @@ def cmd_intake(ctx: Ctx, a) -> Result:
     if act != "show":
         require_enabled(ctx.config)
     rest = list(getattr(a, "rest", None) or [])
-    need = {"answer": 3, "restate": 1, "confirm": 1, "show": 1}.get(act, 0)
+    need = {"answer": 3, "restate": 1, "confirm": 1, "show": 1, "spec": 1, "tickets": 1}.get(act, 0)
     if len(rest) < need:
         raise AKError(f"intake {act} needs {need} argument(s)", "", "agentkit manual intake", code="AK-USAGE")
+    if act in ("spec", "tickets"):  # queue item 4: to-spec / to-tickets (agentkit/tickets.py)
+        from . import tickets as TK
+
+        return TK.cmd(ctx, a, act, rest)
     if act == "start":
         rec = start(ctx, " ".join(rest), from_id=getattr(a, "from_id", None) or "")
         nxt = (f"agentkit intake answer {rec['id']} {rec['questions'][0]['id']} '...'"

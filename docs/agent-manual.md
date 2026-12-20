@@ -6,7 +6,7 @@ AgentKit: frugal coding tools + verified cheap worker; one JSON line {ok,data,er
 
 Global options: --budget N=2000, --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1646 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4956 tokens).
+JSON form: `agentkit manual` (overview, ~1650 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4962 tokens).
 
 ## Quick start (supervisor)
 
@@ -1170,16 +1170,17 @@ terminal tasks -> corpus
 
 ### `agentkit intake`
 
-owner intent gate
+intent gate; spec/tickets->group
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `action` | str |  |  |
-| `rest` | str |  | zero or more; brief \| ID [QID TEXT \| VERSION] |
+| `rest` | str |  | zero or more; brief \| ID [QID TEXT\|VERSION\|FILE] |
 | `--from` | str |  | new version of a confirmed intent |
+| `--force` | bool |  | spec even below spec_tiers |
 
 - **Output `data`:** `id,version,status,questions?`
-- **Errors:** `AK-INTENT-UNKNOWN` (no intent record with that id/version), `AK-INTENT-UNCONFIRMED` (intent not confirmed by the owner (or not ready: open questions / no restatement)), `AK-INTENT-IMMUTABLE` (a confirmed intent version is immutable (edit refused or sha256 mismatch)), `AK-SELF-ACCEPT` (a worker process tried to accept or reject a task (AGENTKIT_WORKER_TASK is set))
+- **Errors:** `AK-INTENT-UNKNOWN` (no intent record with that id/version), `AK-INTENT-UNCONFIRMED` (intent not confirmed by the owner (or not ready: open questions / no restatement)), `AK-INTENT-IMMUTABLE` (a confirmed intent version is immutable (edit refused or sha256 mismatch)), `AK-SELF-ACCEPT` (a worker process tried to accept or reject a task (AGENTKIT_WORKER_TASK is set)), `AK-TICKETS-CYCLE` (the tickets graph has a dependency cycle), `AK-TICKETS-CONFLICT` (tickets that may run concurrently write overlapping paths (or declare none)), `AK-TICKETS-NOCHECK` (a ticket has no acceptance checks, or a multi-ticket graph has no integration_checks)
 - **Side effects:** state
 - **Example:** `agentkit intake start 'add x'`
 

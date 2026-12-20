@@ -306,8 +306,14 @@ def validate(spec: dict, settings: Optional[dict] = None) -> tuple[dict, list]:
                     "at most one review per branch (same parent chain) in 0.3.0; merge the two reviews into one")
     order = _topo(subtasks)
     budget = _check_budget(spec.get("budget"), len(subtasks), settings)
-    return {"title": title.strip(), "budget": budget,
-            "subtasks": {sid: subtasks[sid] for sid in order}}, warnings
+    out = {"title": title.strip(), "budget": budget, "subtasks": {sid: subtasks[sid] for sid in order}}
+    if "integration_checks" in spec:
+        # Queue item 4: optional group-level integration acceptance. Absent = unchanged behaviour.
+        ichecks = _sub_list({"id": "(group)", "integration_checks": spec["integration_checks"]},
+                            "integration_checks", "AK-GROUP-SCHEMA")
+        if ichecks:
+            out["integration_checks"] = ichecks
+    return out, warnings
 
 
 def _parents(subtasks: dict) -> dict:
@@ -1622,6 +1628,7 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
                                      envelope_for(ctx.config), settings,
                                      alias_state=alias_state if alias_state.get("aliases") else None)
         final = _settled(state, final_settled, records)
+        final = _integration_gate(ctx, state, gdir, final, executor)
         state["status"] = final["status"]
         # Item 4: 80% crossing records an ALARM event ONCE (label changed) -- an alarm, never a
         # stop. Measured underspend of accepted subtasks returns to the reserve at this boundary.
@@ -1650,6 +1657,104 @@ def step(ctx: Ctx, gid: str, *, base: Optional[Path] = None, executor: bool = Tr
             _event(gdir, "terminal", status=final["status"])
         return {"id": gid, "status": final["status"], "terminal": final["terminal"], "actions": applied,
                 "decision": final}
+
+
+INTEGRATION_TIMEOUT = 900
+INTEGRATION_TAIL = 600
+
+
+def _integration_gate(ctx: Ctx, state: dict, gdir: Path, final: dict, executor: bool) -> dict:
+    """Queue item 4: a group with ``integration_checks`` is ``done`` only after they pass together.
+
+    Every subtask accepted -> the checks run ONCE on an integration tree (base + every accepted write
+    subtask's stored diff, applied in topological order). Pass -> ``done``; any failure (a diff that
+    does not apply, a check that fails or times out) -> ``failed`` with the result on the state.
+    Before they run (``executor=False``) the group reads ``integrating``, never ``done``. A group
+    without integration checks is untouched."""
+    if final.get("status") != "done" or not state.get("integration_checks"):
+        return final
+    res = state.get("integration")
+    if res is None and executor:
+        res = run_integration(ctx.root, state, gdir)
+        state["integration"] = res
+        _event(gdir, "integration", ok=res["ok"], failed=res.get("failed"))
+    if res is None:
+        return {**final, "status": "integrating", "terminal": False}
+    return final if res["ok"] else {**final, "status": "failed"}
+
+
+def run_integration(root: Path, state: dict, gdir: Path) -> dict:
+    """Apply accepted diffs onto a throwaway worktree of the base and run the integration checks."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    from . import tasks
+    from .acceptance import check_references_main_repo
+
+    checks = list(state.get("integration_checks") or [])
+    out = {"ok": False, "at": _now(), "checks": [], "applied": [], "failed": None}
+    bad = check_references_main_repo(checks, str(root))
+    if bad:
+        out["failed"] = f"AK-CHECK-MAIN-REPO: {bad}"[:200]
+        return out
+    order = [sid for sid in (state.get("order") or []) if sid in state["subtasks"]]
+    base = ""
+    for sid in order:
+        sub = state["subtasks"][sid]
+        if sub.get("kind") == "write" and sub.get("task_id"):
+            try:
+                base = str(tasks.load(root, sub["task_id"]).get("base") or "")
+            except AKError:
+                base = ""
+            if base:
+                break
+
+    from .executor import EXECUTOR, SpawnPolicy, policy_temp_home
+
+    def git(cwd, *args):  # host git through the Executor gate, command-running config off
+        argv, genv = tasks.git_invocation(Path(cwd), *args)
+        return EXECUTOR.capture(SpawnPolicy(kind="trusted", argv=tuple(argv), timeout=120,
+                                            **({"env_mode": "explicit", "env": tuple(genv.items())}
+                                               if genv is not None else {})))
+
+    tmp = Path(tempfile.mkdtemp(prefix="ak-integ-"))
+    tree = tmp / "tree"
+    try:
+        r = git(root, "worktree", "add", "--detach", str(tree), base or "HEAD")
+        if r.returncode != 0:
+            out["failed"] = f"worktree: {(r.stderr or '').strip()[-160:]}"
+            return out
+        for sid in order:
+            sub = state["subtasks"][sid]
+            if sub.get("kind") != "write" or not sub.get("diff_file"):
+                continue
+            r = git(tree, "apply", "--whitespace=nowarn", str(gdir / sub["diff_file"]))
+            if r.returncode != 0:
+                out["failed"] = f"apply {sid}: {(r.stderr or '').strip()[-160:]}"
+                return out
+            out["applied"].append(sid)
+        for chk in checks:
+            env, home = policy_temp_home()
+            try:
+                # The manager's own checks under the policy isolation decision (temp HOME); the
+                # bubblewrap jail the verifier uses is not applied here yet (docs/intake.md).
+                p = EXECUTOR.capture(SpawnPolicy(kind="check", shell_command=chk, cwd=tree,
+                                                 env_mode="policy-temp-home", env=tuple(env.items()),
+                                                 isolation_decision="policy", timeout=INTEGRATION_TIMEOUT))
+                code, tail = p.returncode, ((p.stdout or "") + (p.stderr or ""))[-INTEGRATION_TAIL:]
+            except subprocess.TimeoutExpired:
+                code, tail = None, f"timed out after {INTEGRATION_TIMEOUT}s"
+            finally:
+                shutil.rmtree(home, ignore_errors=True)
+            out["checks"].append({"check": chk, "exit": code, "tail": redact(tail)})
+            if code != 0 and out["failed"] is None:
+                out["failed"] = f"check: {chk}"[:200]
+        out["ok"] = out["failed"] is None
+        return out
+    finally:
+        git(root, "worktree", "remove", "--force", str(tree))
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _schedule(spec: dict, settings: dict, allow_overlap: bool) -> tuple:
@@ -1915,6 +2020,8 @@ def create(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, base: Optional[
     state = new_state(gid, {"title": definition["title"], "budget": definition["budget"]},
                       {sid: subtasks[sid] for sid in _topo(subtasks)}, edges, warnings)
     state["inserted_explores"] = inserted
+    if definition.get("integration_checks"):
+        state["integration_checks"] = list(definition["integration_checks"])
     if decisions:
         # C-26 WP6: the advisory seat's opinion, confined to where the owner rule skipped. Every
         # record is labelled preliminary and names the action taken (record / applied / escalated).
@@ -2030,6 +2137,8 @@ def check(ctx: Ctx, spec: dict, *, allow_overlap: bool = False, decision_transpo
            "explore_inserted": inserted,
            "explore_auto": bool(settings.get("explore_auto")),
            "budget": budget}
+    if definition.get("integration_checks"):
+        out["integration_checks"] = list(definition["integration_checks"])
     if decisions:
         # One short row per advisory answer: the decision output stays inside the <=1500-token
         # `group check` budget (the full records live on the state `create` writes).
@@ -2154,6 +2263,10 @@ def _status_view(state: dict, gid: str) -> dict:
             for d in state["decision_seats"][:8]]
     if state.get("auto_serialized"):
         out["serialized"] = [f"{e['after']}->{e['before']}" for e in state["auto_serialized"]]
+    if state.get("integration_checks"):
+        integ = state.get("integration")
+        out["integration"] = ({"ok": integ["ok"], "failed": integ.get("failed")} if integ
+                              else {"pending": len(state["integration_checks"])})
     nxt = [f"agentkit task status {r['task']}" for r in rows
            if r.get("task") and r["status"] in ("failed", "awaiting_accept", "blocked", "paused", "interrupted",
                                                 "stopped")]

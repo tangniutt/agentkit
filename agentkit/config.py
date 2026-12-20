@@ -382,7 +382,10 @@ _RULES = {
     "routing": {"enabled": ("bool", "a boolean")},
     # Upgrade queue item 3: intake chain + immutable intent records, off by default.
     "intake": {"enabled": ("bool", "a boolean"), "strong_model": ("string", "a string (a model alias)"),
-               "skip_tiers": ("tier_list", "a list of direct|investigate|clarify|plan|design")},
+               "skip_tiers": ("tier_list", "a list of direct|investigate|clarify|plan|design"),
+               # Queue item 4: to-spec / to-tickets, off by default; spec_tiers = complexity trigger.
+               "spec": ("bool", "a boolean"),
+               "spec_tiers": ("tier_list", "a list of direct|investigate|clarify|plan|design")},
     # Upgrade queue item 2: SKILL.md seat metadata, off by default. worker_tokens is the effective
     # skills-zone budget of a worker pack (200-400); [pack] skills_tokens stays the hard ceiling.
     "skills": {"enforce_seats": ("bool", "a boolean"),

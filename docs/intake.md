@@ -57,8 +57,50 @@ restatement, confirmed, sha256`. `sha256` = SHA-256 of the canonical JSON withou
 (`AK-INTENT-UNCONFIRMED`), stores `intent = {id, version, sha256}` on the task, and never rewrites
 the intent. Without `--intent` task records are byte-identical to 0.3.80.
 
-Not yet: to-spec / to-tickets (queue item 4), rejecting a single sharpen addition (today: start a
-new version), dispatch reading the restatement into the pack.
+## to-spec → to-tickets (queue item 4, 0.3.82; `agentkit/tickets.py`)
+
+```toml
+[intake]
+spec = true                      # default false: spec/tickets refuse (AK-CONFIG), nothing written
+spec_tiers = ["plan", "design"]  # default; the complexity trigger (tiers from agentkit/tiers.py)
+```
+
+Input is a **confirmed** intent only (`intake.verified`: unconfirmed → `AK-INTENT-UNCONFIRMED`).
+Spec and tickets live in `.agentkit/specs/<id>/` and reference the intent as `{id, version,
+sha256}`; the intent file is never written.
+
+- `agentkit intake spec ID [--force]` — runs only when the intent's tier is in `spec_tiers` or
+  `--force`; otherwise `{spec: null, skipped: why}` and nothing is written. Record
+  `spec-v<N>.json` (versioned, sha256): requirements (goal, owner answers, sharpen additions) and
+  acceptance commands (backticked commands / test files the owner named). Strong-model step
+  (`strong_model`) with a deterministic fallback; tokens as in the intake steps (`null`, never 0).
+- `agentkit intake tickets ID [FILE] [--force]` — the contract graph: tickets
+  `{id, goal, paths (write set), checks, depends_on}` + group `integration_checks`. Source: FILE
+  (manager-authored), else the strong model, else one deterministic ticket over the files the repo
+  step located. A triggered intent needs its spec first (`AK-USAGE`). Writes `tickets-v<N>.json`
+  and `group-v<N>.json` (a valid group definition) only after the precheck passes.
+
+Precheck (deterministic, fail closed; a rejected model graph falls back to the deterministic
+planner with `model_graph_rejected` recorded, a rejected FILE is refused):
+
+| Rule | Code |
+|---|---|
+| every ticket has checks; 2+ tickets need `integration_checks` | `AK-TICKETS-NOCHECK` |
+| `depends_on` names known tickets | `AK-GROUP-PARENT` |
+| dependencies are acyclic | `AK-TICKETS-CYCLE` |
+| tickets that could run concurrently (neither an ancestor of the other) have disjoint write sets (`groups.paths_overlap`); an empty write set is refused | `AK-TICKETS-CONFLICT` |
+| the export passes `groups.validate` (single parent, ≤8, schema) with no serialisation edge | `AK-GROUP-*` |
+
+**Group integration acceptance.** A group.json may carry `integration_checks` (absent = unchanged
+behaviour). When every subtask is accepted the scheduler runs them once on a throwaway worktree of
+the base with every accepted write subtask's stored diff applied in topological order: all pass →
+`done`; a diff that does not apply or a failing check → `failed` (`state.integration` holds the
+result, `group status` shows `integration`). A status-only step reads `integrating`, never `done`.
+`group check` lists them.
+
+Not yet: rejecting a single sharpen addition (today: start a new version), dispatch reading the
+restatement into the pack, integration checks inside the bubblewrap sandbox (they run as the
+manager, like the manager's own checks).
 
 Sources: the chain shape follows pstack (Lauren Tan) and mattpocock/skills (both MIT); ideas only,
 no code copied.

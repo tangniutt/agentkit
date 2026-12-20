@@ -440,9 +440,10 @@ def build_parser() -> argparse.ArgumentParser:
     evl.add_argument("--corpus", metavar="FILE", help="corpus file to merge into (default: eval/corpus_real.json)")
 
     ik = sub.add_parser("intake", help="owner intent chain")
-    ik.add_argument("action", choices=("start", "answer", "restate", "confirm", "show"))
-    ik.add_argument("rest", nargs="*", help="brief | ID [QID TEXT | VERSION]")
+    ik.add_argument("action", choices=("start", "answer", "restate", "confirm", "show", "spec", "tickets"))
+    ik.add_argument("rest", nargs="*", help="brief | ID [QID TEXT|VERSION|FILE]")
     ik.add_argument("--from", dest="from_id", metavar="ID", help="new version of a confirmed intent")
+    ik.add_argument("--force", action="store_true", help="spec even below spec_tiers")
 
     rt = sub.add_parser("route", help="5-tier brief route")
     rt.add_argument("brief", nargs="+", help="task brief text")

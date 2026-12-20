@@ -163,7 +163,7 @@ sharpen 在确认之前：其新增需求会在复述时摊给 owner 批准；
    工人最多挂一个程序 skill，skills zone 实际 200-400 tok（1200 是天花板）。
 3. [DONE 0.3.81 — 默认关；to-spec/驳回单条 sharpen 待后续] intake 链落地：查仓库→盘问→sharpen→术语→复述→owner 确认门
    →不可变意图记录；sharpen/spec 步走强模型，每步 token 成本入账。
-4. to-spec（按复杂度条件触发）→ to-tickets 契约图规划器
+4. [DONE 0.3.82 — 默认关；集成检查未进沙箱] to-spec（按复杂度条件触发）→ to-tickets 契约图规划器
    +确定性预检（依赖无环、写冲突、每票验收）+组级集成验收。
 5. 实施短板：create-verification-skill（项目验证脚本，补 pytest 单腿）、
    tdd 证据机制（旧代码红且原因对、新代码绿、记录证据）、handoff 标准化。
