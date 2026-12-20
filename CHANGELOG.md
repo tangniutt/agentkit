@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.74 — 2026-12-20
+Owner dashboard S4.2: the static panel can switch its data source to the `status --json` envelope via `?source=status` (or `defaultSource`), with `?status=` / `statusUrl` overriding the path. Rendering, age badges and the landed-chain band are unchanged, and `needs_you` ordering/staleness from the CLI and the panel fixture match with zero differences. Added `dashboard/status.json` and `tests/test_dashboard_status_source.py`. No worker, pack or manual budget change.
+
 ## 0.3.73 — 2026-12-20
 Owner dashboard S4.1: `agentkit status` emits a versioned `status/v1` envelope with `generated_at`, `gate_verdict`, `staleness_sec`, `needs_you[]`, `workers[]`, `queue[]`, `landed[]` and `infra{}`. Every row carries `verified_by` and baked age; ordering reuses the S1.2 rules. The builder exports only allowlisted fields, so goals/prompts, env, credentials, private paths and host IDs cannot leak. Added `tests/test_owner_status.py`; manual wording was trimmed so both hard token budgets stay below their caps.
 

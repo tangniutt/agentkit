@@ -18,7 +18,7 @@ from agentkit import owner_dashboard as OD
 
 ROOT = Path(__file__).resolve().parents[1]
 DASH = ROOT / "dashboard"
-FILES = ("index.html", "style.css", "app.js", "config.js", "dashboard-snapshot.json", "README.md")
+FILES = ("index.html", "style.css", "app.js", "config.js", "dashboard-snapshot.json", "status.json", "README.md")
 
 
 def test_dashboard_is_a_build_free_static_site():

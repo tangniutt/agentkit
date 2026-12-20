@@ -4,7 +4,13 @@
   var search = scope.location && scope.location.search ? scope.location.search : "";
   var params = new URLSearchParams(search);
 
+  function source() { return params.get("source") || CFG.defaultSource || "snapshot"; }
   function snapshotUrl() { return params.get("snapshot") || CFG.snapshotUrl; }
+  function dataUrl() {
+    return source() === "status"
+      ? (params.get("status") || CFG.statusUrl || "./status.json")
+      : snapshotUrl();
+  }
   function adapterName() { return params.get("adapter") || CFG.defaultAdapter || "muse"; }
   function adapterUrl() {
     var adapter = CFG.adapters && CFG.adapters[adapterName()];
@@ -92,7 +98,7 @@
   async function load() {
     var status = document.getElementById("status");
     try {
-      var response = await fetch(snapshotUrl(), { cache: "no-store" });
+      var response = await fetch(dataUrl(), { cache: "no-store" });
       if (!response.ok) throw new Error("HTTP " + response.status);
       var snapshot = await response.json();
       render(snapshot);
@@ -103,7 +109,7 @@
   }
 
   var Dashboard = { payloadFor: payloadFor, badgeClass: badgeClass, render: render, load: load,
-                    callManager: callManager, snapshotUrl: snapshotUrl, adapterName: adapterName,
+                    callManager: callManager, source: source, snapshotUrl: snapshotUrl, dataUrl: dataUrl, adapterName: adapterName,
                     adapterUrl: adapterUrl, humanAge: humanAge };
   scope.Dashboard = Dashboard;
   if (typeof module !== "undefined" && module.exports) module.exports = Dashboard;
