@@ -43,30 +43,6 @@
       "state": "awaiting_manager",
       "title": "t-aging",
       "verified_by": "proxy"
-    },
-    {
-      "age_sec": 10800,
-      "context": "checks=1",
-      "dispatchable": true,
-      "item_id": "t-stale",
-      "observed_at": "2026-12-20T09:00:00Z",
-      "stale_reason": null,
-      "staleness": "stale",
-      "state": "done",
-      "title": "t-stale",
-      "verified_by": "gate"
-    },
-    {
-      "age_sec": 600,
-      "context": "checks=1",
-      "dispatchable": true,
-      "item_id": "t-fresh",
-      "observed_at": "2026-12-20T11:50:00Z",
-      "stale_reason": null,
-      "staleness": "fresh",
-      "state": "done",
-      "title": "t-fresh",
-      "verified_by": "gate"
     }
   ],
   "queue": [
