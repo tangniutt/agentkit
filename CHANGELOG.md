@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.69 — 2026-12-20
+Owner dashboard S2.1: advisory duplicate-work detection. `agentkit.dashboard_patrol` compares changed paths across active slices seen in the last 24 hours and emits one `duplicate_work` alert per overlapping pair into the patrol report and snapshot. Alerts are `verified_by=proxy` reminders only; they never alter task state, acceptance or releases. Added `tests/test_dashboard_patrol.py` with overlap/disjoint fixtures and a 24h replay. No worker, pack or manual budget change.
+
 ## 0.3.68 — 2026-12-20
 Owner dashboard S1.4: call-manager is now an adapter boundary with a fixed payload (`item_id`, `verified_by`, `age_sec`, `context`). `agentkit.dashboard_adapter` validates that allowlist and dispatches to a webhook, an outbox or a Muse bridge (outbox + optional webhook fan-out); the loopback bridge refuses public binds. The static site blocks duplicate clicks, reports failures, and accepts a per-host adapter URL via `?webhook=`. Added `tests/test_dashboard_adapter.py` and `tests/test_dashboard_adapter_js.py`; a real browser click delivered exactly one payload to a local mock webhook and one Muse outbox line. No worker, pack or manual budget change.
 

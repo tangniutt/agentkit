@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.69）**：新增队列 S2.1 重复文件检测落地：`agentkit.dashboard_patrol.detect_duplicate_work()` 对近 24h 活跃片的改动路径两两比对，每对重叠只出一条 `duplicate_work` 提醒，带 `verified_by=proxy` 进巡逻报告与快照；夹具覆盖重叠/无重叠/过期片，真实 Linux CI 待验。提醒不改任务状态、验收或发布。
+
 **2026-12-20（0.3.68）**：新增队列 S1.4 真叫主管落地：固定 payload 只有 `item_id`/`verified_by`/`age_sec`/`context`，`agentkit.dashboard_adapter` 校验后分发到 webhook、outbox 或 Muse 桥（outbox + 可选 webhook），桥只绑 loopback；静态站防重复点击、失败提示、`?webhook=` 可配宿主地址。夹具先失败后通过；真实浏览器点击一次向本地 mock webhook 送达恰好一条固定 payload，Muse 桥写出 1 行 outbox 并转发 1 次。真实 Linux CI 待验。
 
 **2026-12-20（0.3.67）**：新增队列 S1.3 可移植静态面板落地：`dashboard/` 纯 HTML/CSS/JS，无构建、无后端；默认读同目录 `dashboard-snapshot.json`，`?snapshot=` 可换源。年龄与 `verified_by` 全部取自快照，徽章 fresh/aging(>45m)/stale(>2h)，已落地链条带显示 `done` 项；叫主管按钮走固定 payload 适配器。夹具先失败后通过，含干净目录 `python -m http.server` 与手机视口 390×844 截图核对（三档颜色正确、无横向溢出），真实 Linux CI 待验。
