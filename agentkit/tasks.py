@@ -2118,7 +2118,8 @@ def run_task(root: Path, tid: str) -> None:
                                             rounds=lambda: worker.rounds,
                                             stop=lambda reason: request_stop(reason or "no_core_edit"),
                                             goal=str(t.get("goal") or ""),
-                                            max_rounds=t.get("max_rounds"))
+                                            max_rounds=t.get("max_rounds"),
+                                            brake_steer_delivered=bool(t.get("brake_steer_delivered")))
         if brake_obs is not None:
             events.emit("brake_observer_started", step=worker.rounds, component="supervisor",
                         core_edit_steer=brake_obs.steer_at, core_edit_stop=brake_obs.stop_at,
@@ -2169,6 +2170,9 @@ def run_task(root: Path, tid: str) -> None:
         transcript. There is no round cap to rescale any more (the stop is the stall guard / budget)."""
         nonlocal worker
         events.emit("auto_retry", step=worker.rounds, retry=auto_retries, stopped=stopped)
+        # The auto-retry segment continues the same brake episode: do not re-emit a steer the
+        # previous segment already delivered. A later core edit clears it in the new worker.
+        t["brake_steer_delivered"] = bool(getattr(prev, "_core_steered", False))
         if backend in ("codex", "opencode", "qoder", "cursor", "claude_code"):
             worker = cls(cfg, t, wt, d, **backend_options, on_progress=progress,
                          check_stop=lambda: state["stop"], events=events)
@@ -2249,6 +2253,11 @@ def run_task(root: Path, tid: str) -> None:
                   error_code=code, component=worker.last_component if code else None, last_step=worker.last_step,
                   cost_known=st.get("cost_known", True),
                   question=outcome.question if outcome else None, waiting=bool(outcome and outcome.question))
+    # Carry the brake episode's steer-delivery state across a resume. Without this a resumed
+    # segment re-emits the same core_edit_brake reminder (HANDOVER item 6, citail2/citail3).
+    fields["brake_steer_delivered"] = bool(
+        getattr(worker, "_core_steered", False)
+        or (brake_obs is not None and bool(getattr(brake_obs, "_steered", False))))
     for key in ("credits", "credits_known"):
         if key in st:
             fields[key] = st[key]
@@ -3449,7 +3458,7 @@ class ExternalBrakeObserver:
 
     def __init__(self, root: Path, tid: str, wt: Path, cfg: dict, events: EventLog, *,
                  rounds, stop=None, goal: str = "", interval: float = 1.0,
-                 max_rounds: Optional[int] = None):
+                 max_rounds: Optional[int] = None, brake_steer_delivered: bool = False):
         from .worker import CORE_EDIT_STEER, CORE_EDIT_STOP, TEST_EDIT_GRACE
 
         w = dict((cfg or {}).get("worker") or {})
@@ -3467,7 +3476,7 @@ class ExternalBrakeObserver:
         self._last_rounds = None
         self._last_poll = 0.0
         self._core_seen = False
-        self._steered = False
+        self._steered = bool(brake_steer_delivered)
         self._stopped = False
         self._grace = 0
         self._grace_applied = False
@@ -3522,6 +3531,7 @@ class ExternalBrakeObserver:
         core = [p for p in files if is_core_target(p, self.goal)]
         if core and not self._core_seen:
             self._core_seen = True
+            self._steered = False  # a new brake episode after real progress can steer again
             self.events.emit("core_edit_observed", step=r, component="supervisor",
                              path=core[0], files=len(files), why="first non-test change")
             return
@@ -3551,7 +3561,7 @@ class ExternalBrakeObserver:
 
 def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backend: str,
                             events: EventLog, rounds, stop=None, goal: str = "",
-                            max_rounds: Optional[int] = None):
+                            max_rounds: Optional[int] = None, brake_steer_delivered: bool = False):
     """The observer for an external backend, or None (builtin loop brakes itself; 0 = off).
 
     A config that never mentions ``[worker] core_edit_steer/core_edit_stop`` means "use the
@@ -3569,7 +3579,7 @@ def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backen
             and not max_rounds:
         return None
     return ExternalBrakeObserver(root, tid, wt, cfg, events, rounds=rounds, stop=stop, goal=goal,
-                                 max_rounds=max_rounds)
+                                 max_rounds=max_rounds, brake_steer_delivered=brake_steer_delivered)
 
 
 def _approve_mcp_request(t: dict, question: dict, text: str, cfg: dict) -> dict:
@@ -4359,11 +4369,12 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
         retry_from = SM.derive_state(t)
         # Stall slice (4): a resume is never unchanged. Capture the stop kind before the pop
         # below clears it; a budget stop must carry an explicit steer on the record.
-        from .worker import budget_resume_steer
+        from .worker import brake_resume_steer, budget_resume_steer, resume_steer
 
-        resume_steer = budget_resume_steer({"stopped": t.get("stopped"), "rounds": t.get("rounds", 0),
-                                            "tokens_in": t.get("tokens_in", 0),
-                                            "tokens_out": t.get("tokens_out", 0)})
+        stop_record = {"stopped": t.get("stopped"), "rounds": t.get("rounds", 0),
+                       "tokens_in": t.get("tokens_in", 0), "tokens_out": t.get("tokens_out", 0),
+                       "error_code": t.get("error_code"), "reason": t.get("reason")}
+        resume_steer = resume_steer(stop_record)
         # The retry edge for every resumable state goes through the machine; `timed_out` and
         # `failed` are ordinary retries here (a timeout is retried, never learned as a lesson).
         SM.transition(t, SM.QUEUED, "human", reason=f"resume from {retry_from}: {prev}"[:300])
@@ -4382,7 +4393,10 @@ def resume(ctx: Ctx, a, handoff: bool = False) -> dict:
         if resume_steer:
             t["goal"] = str(t.get("goal") or "") + "\nSTEER: " + resume_steer
             t.setdefault("steering", []).append(resume_steer)
-            t["budget_resumed"] = int(t.get("budget_resumed") or 0) + 1
+            if budget_resume_steer(stop_record):
+                t["budget_resumed"] = int(t.get("budget_resumed") or 0) + 1
+            elif brake_resume_steer(stop_record):
+                t["brake_resumed"] = int(t.get("brake_resumed") or 0) + 1
         if switched:
             history = list(t.get("model_history") or [])
             history.append({"from": old_model, "to": model_name, "reason": prev, "at": time.time()})

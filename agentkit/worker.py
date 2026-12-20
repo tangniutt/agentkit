@@ -270,6 +270,34 @@ def budget_resume_steer(task: dict) -> Optional[str]:
             "(edit non-test source, then run the check). Do not resume unchanged.")
 
 
+def brake_resume_steer(task: dict) -> Optional[str]:
+    """The steer a resume after a no-core-edit brake must carry.
+
+    Without it the resumed segment replays the same survey and the same brake fires again
+    (HANDOVER item 6, citail2/citail3). This is the same "resumes are never unchanged"
+    rule as the budget stop, applied to the other stop that a human can resume. A worker
+    crash or an arbitrary `stuck` stop is not this evidence shape and stays untouched.
+    """
+    t = task or {}
+    code = str(t.get("error_code") or "")
+    stopped = str(t.get("stopped") or "")
+    reason = str(t.get("reason") or "")
+    if code != CORE_EDIT_CODE and stopped not in ("stuck", "no_core_edit"):
+        return None
+    if code != CORE_EDIT_CODE and "no-core-edit" not in reason and "no_core_edit" not in reason:
+        return None
+    rounds = t.get("rounds", 0)
+    return (f"The previous attempt stopped at round {rounds} after making no edit to the non-test "
+            "source this task is about. Resume with a changed plan: stop surveying, make the "
+            "smallest core edit first (edit non-test source, then run the check), or ask for the "
+            "blocker. Do not resume unchanged.")
+
+
+def resume_steer(task: dict) -> Optional[str]:
+    """The one changed-state steer for any resumable stop (budget first, then brake)."""
+    return budget_resume_steer(task) or brake_resume_steer(task)
+
+
 FAST_CHECK_HEADER = "FAST CHECKS (advisory only; run these first, then ALL acceptance checks):"
 
 
@@ -576,7 +604,9 @@ class Worker:
         self.core_edits = 0         # non-test edits this segment (recorded; not a permanent exemption)
         self._grace_used = False    # a test write buys TEST_EDIT_GRACE rounds exactly once
         self._grace_extra = 0       # the stop threshold bump the used grace bought
-        self._core_steered = False
+        # A brake steer already delivered in this episode is carried across a resume so the
+        # next segment does not deliver the same reminder twice. A later core edit clears it.
+        self._core_steered = bool(task.get("brake_steer_delivered"))
         self.readonly_streak = 0.0  # consecutive read-only calls; a read of a DISTINCT file counts 0.5
         self._readonly_steered = False
         self.bash_reads: dict = {}  # file -> read-only Bash reads of it (to block the 3rd)
@@ -1087,10 +1117,13 @@ class Worker:
             self._add({"role": "user", "content": resume})
             # Stall slice: a resume is never unchanged. A budget-stopped task especially must
             # carry an explicit delta steer, else it resumes into the same failing plan.
-            steer = budget_resume_steer(t)
+            steer = resume_steer(t)
             if steer and self.role in BRAKE_ROLES:
                 self.steer(steer)
-                self._ev("budget_resume_steer", "worker", what="resume after a budget stop")
+                kind = "budget" if budget_resume_steer(t) else "brake"
+                self._ev("resume_steer", "worker", what=f"resume after a {kind} stop", kind=kind)
+                if kind == "budget":  # keep the historic event for existing dashboards
+                    self._ev("budget_resume_steer", "worker", what="resume after a budget stop")
         else:
             self._add({"role": "user", "content": task_text})
         format_errors = 0
@@ -1335,6 +1368,7 @@ class Worker:
                     if any(is_core_target(p, str(t.get("goal") or "")) for p in paths):
                         self.core_edits += 1
                         self.rounds_no_core = 0
+                        self._core_steered = False  # a new brake episode starts after real progress
                     elif paths and not self._grace_used:
                         self._grace_used = True
                         self._grace_extra = self.test_edit_grace

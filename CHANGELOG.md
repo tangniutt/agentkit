@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.76 — 2026-12-20
+Sixth-slice brake fix (citail2/citail3): a resumed segment after a `AK-WORKER-NO-CORE-EDIT` stop now carries the same explicit changed-state steer a budget stop gets (`resume_steer()` / `brake_resume_steer()`), so it does not replay the same survey and re-trigger the same brake. A brake steer already delivered in the episode is carried on the task record (`brake_steer_delivered`) and is not emitted a second time across manual resume or auto-retry; a later core edit opens a new episode and can steer again. External observer records follow the same rule. No threshold, round-cap or dispatch-routing change; manual budget unchanged. Added `tests/test_brake_resume_once.py` (failing first, then passing).
+
 ## 0.3.75 — 2026-12-20
 CI fix for 0.3.72: the role-line pack header is now injected with a list literal instead of a second `parts.append()`. The source-level arbiter sabotage test still sees exactly one append in the render path, so every brief section continues to come from the post-verdict admitted set. No behavior change beyond the 0.3.72 header; no manual budget change.
 

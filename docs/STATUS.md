@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.76）**：交接队列第 6 项刹车 resume 修复：刹车停止（`AK-WORKER-NO-CORE-EDIT`）后 `task resume` 现在和预算停止一样注入显式变更指令（`resume_steer()`/`brake_resume_steer()`），不再用同一计划重跑、同一刹车重复触发；同一 episode 已发过的刹车提醒记录在 `brake_steer_delivered`，人工 resume 与 auto-retry 都不重复发，之后真出现 core edit 才开启新 episode。外部 observer 同规则。未动刹车阈值、轮次上限、派发路由；手册预算未抬高。新增 `tests/test_brake_resume_once.py`，夹具先失败后通过；真实 Linux CI 待验。
+
 **2026-12-20（0.3.75）**：0.3.72 真实 CI 修红（Linux 3.10/3.12 各 1 failed）：`test_a_dummy_context_source_bypassing_the_arbiter_is_detected` Require render 段只能有一个 `parts.append`；role_line 头部改用列表字面量注入，注释也不再出现该字面串。仲裁器仍是唯一 brief 来源，行为不变，真实 Linux CI 待验。
 
 **2026-12-20（0.3.74）**：新增队列 S4.2 面板换源落地：`dashboard/` 通过 `?source=status` 读 `status --json` 输出（默认 `./status.json`，`?status=` 可配），徽章与链条带不变；CLI 与面板夹具的 `needs_you` 顺序/staleness 零差异。真实 Linux CI 待验。
