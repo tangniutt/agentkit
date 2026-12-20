@@ -84,6 +84,7 @@ test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task crea
 - **永不删除/skip 失败测试变绿**；改断言必须点名说明旧断言为什么错。
 - 手册 token 预算硬基线：full <5000、overview <1900、per-command <450——改措辞，永不抬预算。
 - 错误码进 `events.py` + `docs/errors.md`；只用 MIT/Apache/BSD 依赖；无遥测、无密钥进仓。
+- 验收 check 脚本按 cwd/worktree 解析路径，绝不硬编码主仓库绝对路径（派发时会被 `AK-CHECK-MAIN-REPO` 拦截）。
 - scope 冻结在 baseline M-01..M-22，除非 owner 直接下令。
 - 发版包**不含** memory 条目（owner 2026-12-17 确认是故意的）；memory 在各项目自己的 store 里，靠 export/import 搬。
 - 思考强度按阶段（owner 2026-12-19）：设计/规划/流程类用最强模型 + 思考拉满，一次要最佳方案；编码类用适合长任务的编码模型 + 中等思考（想太多 = 干活慢）。

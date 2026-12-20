@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Optional
@@ -104,6 +105,28 @@ def enroll(root: Path, task: dict) -> bool:
         bind_task(root, task)
         return True
     return False
+
+
+def check_references_main_repo(checks: list[str], root: str) -> Optional[str]:
+    """Return the first acceptance check that names the main repo root path, else None.
+
+    A check must run against the task worktree; the main repo root is only reachable
+    by an absolute path, so flag any check containing root itself or root + '/'.
+    Relative paths and system paths (/usr/bin/...) are fine.
+    """
+    if not checks:
+        return None
+    norm = str(root or "").replace("\\", "/").rstrip("/")
+    if not norm:
+        return None
+    # root as a path component: not a prefix/suffix of a longer path segment,
+    # followed by "/" or the end of the check.
+    pat = re.compile(r"(?<![\w.-])" + re.escape(norm) + r"(?![\w.-])")
+    for check in checks:
+        text = str(check or "").replace("\\", "/")
+        if pat.search(text):
+            return check
+    return None
 
 
 def verify(root: Path, task: dict, actor: str, accept: bool) -> bool:

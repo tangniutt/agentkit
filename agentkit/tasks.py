@@ -1731,6 +1731,13 @@ def create(ctx: Ctx, a, **extra) -> dict:
     h = content_hash(hash_goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs, effort or "")
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
+    from . import acceptance as ACC
+
+    bad_check = ACC.check_references_main_repo(list(a.check or []), str(root))
+    if bad_check:
+        raise AKError(f"acceptance check references the main repo root path: {bad_check}",
+                      "checks must run against the task worktree; use relative paths instead of the main repo absolute path",
+                      "edit the brief: drop the absolute repo path from --check", code="AK-CHECK-MAIN-REPO")
     acceptance_sha256 = _acceptance_sha(acceptance)
     role_text = str(getattr(a, "role_line", "") or "").strip()
     frozen_role = None

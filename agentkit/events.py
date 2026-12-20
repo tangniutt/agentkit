@@ -24,6 +24,8 @@ from .redact import redact
 # code -> (one-line cause, fix hint)
 ERRORS: dict = {
     "AK-USAGE": ("bad command line arguments", "agentkit <command> --help"),
+    "AK-CHECK-MAIN-REPO": ("acceptance check references the main repo root path",
+                           "checks run against the task worktree: use relative paths, not the main repo absolute path"),
     "AK-CONFIG": ("unreadable .agentkit/config.toml or bad config value", "fix the TOML; agentkit doctor"),
     "AK-PATH": ("path missing, outside the repo, a directory, or protected", "check the path with agentkit ls / glob"),
     "AK-READ-BINARY": ("file is binary", "binary files are not read; pick a text file"),
