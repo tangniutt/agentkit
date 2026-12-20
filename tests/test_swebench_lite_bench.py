@@ -116,6 +116,51 @@ def test_dry_run_writes_selection_report_without_quota(tmp_path):
     out = tmp_path / "report.json"
     rc = B.main(["--instances", str(p), "--out", str(out), "--count", "30"])
     assert rc == 0
+
+
+def test_pilot_dry_run_allows_five_instances_one_trial_and_marks_mode(tmp_path):
+    rows = _instances(30)
+    p = _write_instances(tmp_path, rows)
+    out = tmp_path / "report.json"
+    rc = B.main(["--instances", str(p), "--out", str(out), "--count", "5",
+                 "--trials", "1", "--pilot"])
+    assert rc == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["count"] == 5 and report["trials"] == 1
+    assert report["mode"] == "pilot-dry-run"
+    assert report["pilot"] is True
+    assert report["summary"]["status"] == "incomplete"
+    assert report["summary"]["reason"] == "pilot"
+
+
+def test_pilot_summary_is_never_complete_even_when_all_runs_land():
+    usage = {"source": "gateway", "prompt_tokens": 1, "completion_tokens": 1}
+    records = [{"instance": "i0", "trial": 1, "usage": usage, "resolved": True}]
+    s = B.summarize(records, expected_instances=1, expected_trials=1, pilot=True)
+    assert s["status"] == "incomplete" and s["reason"] == "pilot"
+    assert s.get("pilot") is True
+
+
+def test_non_pilot_five_instances_still_raises(tmp_path):
+    rows = _instances(30)
+    p = _write_instances(tmp_path, rows)
+    out = tmp_path / "report.json"
+    with pytest.raises(B.BenchError):
+        B.main(["--instances", str(p), "--out", str(out), "--count", "5"])
+    with pytest.raises(B.BenchError):
+        B.select_instances(B.load_instances(p), count=5)
+
+
+def test_non_pilot_non_default_trials_raises(tmp_path):
+    rows = _instances(30)
+    p = _write_instances(tmp_path, rows)
+    out = tmp_path / "report.json"
+    with pytest.raises(B.BenchError):
+        B.main(["--instances", str(p), "--out", str(out), "--trials", "1"])
+    with pytest.raises(B.BenchError):
+        B.main(["--instances", str(p), "--out", str(out), "--count", "30", "--trials", "2"])
+    rc = B.main(["--instances", str(p), "--out", str(out), "--count", "30"])
+    assert rc == 0
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["mode"] == "dry-run" and report["trials"] == 3
     assert len(report["selected"]) == 30

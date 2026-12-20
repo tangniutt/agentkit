@@ -49,6 +49,8 @@ INSTANCE_COUNT = 40
 TRIALS = 3
 MIN_INSTANCES = 30
 MAX_INSTANCES = 50
+PILOT_MIN_INSTANCES = 1
+PILOT_MAX_TRIALS = 3
 SELECTION_SEED = 20261220
 UNMEASURED = "unmeasured"
 
@@ -117,10 +119,12 @@ def instances_sha256(path) -> str:
     return _sha256_bytes(Path(path).read_bytes())
 
 
-def select_instances(instances: list, count: int = INSTANCE_COUNT, seed: int = SELECTION_SEED) -> list:
+def select_instances(instances: list, count: int = INSTANCE_COUNT, seed: int = SELECTION_SEED,
+                     *, pilot: bool = False) -> list:
     """Deterministic, content-addressed selection. No hand-picking after seeing results."""
-    if not MIN_INSTANCES <= count <= MAX_INSTANCES:
-        raise BenchError(f"count must be {MIN_INSTANCES}-{MAX_INSTANCES}, got {count}")
+    lo = PILOT_MIN_INSTANCES if pilot else MIN_INSTANCES
+    if not lo <= count <= MAX_INSTANCES:
+        raise BenchError(f"count must be {lo}-{MAX_INSTANCES}, got {count}")
     ids = [str(r["instance_id"]) for r in instances]
     if len(set(ids)) != len(ids):
         raise BenchError("duplicate instance_id in dataset")
@@ -188,7 +192,8 @@ def usage_completion(usage) -> Optional[int]:
         return None
 
 
-def summarize(records: list, *, expected_instances: int, expected_trials: int = TRIALS) -> dict:
+def summarize(records: list, *, expected_instances: int, expected_trials: int = TRIALS,
+              pilot: bool = False) -> dict:
     """Aggregate runs without ever treating unmeasured tokens as zero."""
     per_instance = {}
     for rec in records:
@@ -225,9 +230,11 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
         },
         "infra_excluded_runs": sum(1 for r in records if r.get("infra")),
         "unmeasured_reasons": reasons,
-        "status": ("complete" if len(records) == expected_runs
-                   and len(resolved_values) == expected_runs
-                   and len(measured) == expected_runs else "incomplete"),
+        "status": ("incomplete" if pilot else
+                   ("complete" if len(records) == expected_runs
+                    and len(resolved_values) == expected_runs
+                    and len(measured) == expected_runs else "incomplete")),
+        **({"pilot": True, "reason": "pilot"} if pilot else {}),
     }
 
 
@@ -494,6 +501,11 @@ def main(argv=None) -> int:
     ap.add_argument("--count", type=int, default=INSTANCE_COUNT,
                     help=f"instances, {MIN_INSTANCES}-{MAX_INSTANCES} (default {INSTANCE_COUNT})")
     ap.add_argument("--seed", type=int, default=SELECTION_SEED)
+    ap.add_argument("--pilot", action="store_true",
+                    help="pipeline validation only: allow count 1-50 and trials 1-3; "
+                         "never reported as the real benchmark")
+    ap.add_argument("--trials", type=int, default=TRIALS,
+                    help=f"trials per instance (default {TRIALS}; with --pilot 1-{PILOT_MAX_TRIALS})")
     ap.add_argument("--real", action="store_true", help="spend quota: run real AgentKit workers")
     ap.add_argument("--work-dir", default=str(Path(tempfile.gettempdir()) / "ak-swelite"))
     ap.add_argument("--repos-dir", help="cache of cloned SWE-bench repos (default WORKDIR/repos)")
@@ -522,21 +534,34 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     instances = load_instances(a.instances)
-    selected = select_instances(instances, count=a.count, seed=a.seed)
+    if a.pilot:
+        if not PILOT_MIN_INSTANCES <= a.count <= MAX_INSTANCES:
+            raise BenchError(f"pilot count must be {PILOT_MIN_INSTANCES}-{MAX_INSTANCES}, got {a.count}")
+        if not 1 <= a.trials <= PILOT_MAX_TRIALS:
+            raise BenchError(f"pilot trials must be 1-{PILOT_MAX_TRIALS}, got {a.trials}")
+    else:
+        if a.trials != TRIALS:
+            raise BenchError(f"trials are fixed at {TRIALS} without --pilot, got {a.trials}")
+    trials = a.trials
+    selected = select_instances(instances, count=a.count, seed=a.seed, pilot=a.pilot)
     work = Path(a.work_dir)
     work.mkdir(parents=True, exist_ok=True)
+    mode = ("pilot-" if a.pilot else "") + ("real" if a.real else "dry-run")
     report = {
         "dataset": a.dataset, "instances_file": str(Path(a.instances).resolve()),
         "instances_sha256": instances_sha256(a.instances), "selection_seed": a.seed,
-        "count": len(selected), "trials": TRIALS, "mode": "real" if a.real else "dry-run",
+        "count": len(selected), "trials": trials, "mode": mode,
         "selected": [{"instance_id": r["instance_id"], "repo": r["repo"],
                       "base_commit": r["base_commit"]} for r in selected],
         "records": [], "evaluations": [], "summary": None,
     }
+    if a.pilot:
+        report["pilot"] = True
     if not a.real:
-        report["summary"] = summarize([], expected_instances=len(selected))
+        report["summary"] = summarize([], expected_instances=len(selected),
+                                      expected_trials=trials, pilot=a.pilot)
         write_json(a.out, report)
-        print(f"dry-run: selected {len(selected)} instances x {TRIALS} trials; "
+        print(f"dry-run: selected {len(selected)} instances x {trials} trials; "
               f"no model, no quota; report {a.out}")
         return 0
 
@@ -547,7 +572,7 @@ def main(argv=None) -> int:
     repos_dir.mkdir(parents=True, exist_ok=True)
     home.mkdir(parents=True, exist_ok=True)
     records = []
-    for trial in range(1, TRIALS + 1):
+    for trial in range(1, trials + 1):
         preds = []
         for instance in selected:
             rec = run_real_one(
@@ -574,7 +599,8 @@ def main(argv=None) -> int:
                 if rec["trial"] == trial and rec["instance"] in resolved:
                     rec["resolved"] = resolved[rec["instance"]]
     report["records"] = records
-    report["summary"] = summarize(records, expected_instances=len(selected))
+    report["summary"] = summarize(records, expected_instances=len(selected),
+                                  expected_trials=trials, pilot=a.pilot)
     write_json(a.out, report)
     print(f"real run: {len(records)} trials recorded; "
           f"tokens={report['summary']['tokens']['total']} "
