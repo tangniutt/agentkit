@@ -6,7 +6,7 @@ AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,d
 
 Global options: --budget N (default 2000), --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1647 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4979 tokens).
+JSON form: `agentkit manual` (overview, ~1655 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4984 tokens).
 
 ## Quick start (supervisor)
 
@@ -102,7 +102,7 @@ regex/keyword search
 | `--no-ignore` | bool |  | do not respect .gitignore |
 | `--offset` | int | `0` |  |
 
-- **Output `data`:** `pattern,engine,total,offset,matches['path:line:text']`
+- **Output `data`:** `pattern,engine,total,offset,matches`
 - **Errors:** `AK-PATH` (path missing, outside the repo, a directory, or protected), `AK-SEARCH-REGEX` (invalid regular expression)
 - **Side effects:** ro
 - **Example:** `agentkit search 'def add'`
@@ -436,7 +436,7 @@ merge snapshot in; local wins conflicts
 | `path` | str |  |  |
 | `--theirs` | bool |  | on a same-id conflict, overwrite the local entry with the snapshot copy |
 
-- **Output `data`:** `path,added,replaced,conflicts,skipped,counts`
+- **Output `data`:** `path,added,replaced,conflicts,counts`
 - **Errors:** only the common ones
 - **Side effects:** state
 - **Example:** `agentkit memory import snap.json --theirs`
@@ -544,13 +544,13 @@ remove model
 
 ### `agentkit model-ledger`
 
-record-only rates/costs; --human table
+rates/costs; --human table
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `--days` | int | `30` | window: whole days back from now (default 30) |
 
-- **Output `data`:** `days,models[{model,pass_rate,per_pass}],totals,gateway,notes,table`
+- **Output `data`:** `days,models,totals,gateway,notes,table`
 - **Errors:** `AK-USAGE` (bad command line arguments)
 - **Side effects:** ro
 - **Example:** `agentkit model-ledger --days 30`
@@ -603,7 +603,7 @@ dispatch
 |---|---|---|---|
 | `ids` | str |  | zero or more |
 
-- **Output `data`:** `id,status,budget,verdict?,tok,s,code?,at?,log?`
+- **Output `data`:** `id,status,budget,verdict?,tok,code?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
 - **Example:** `agentkit task status t1`
@@ -623,14 +623,14 @@ stop queued/running task
 
 ### `agentkit task report`
 
-verdict; details=rounds; lazy verify is jailed
+verdict; details=rounds
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `ids` | str |  | zero or more |
 | `--details` | bool |  | include full per-round token and action details |
 
-- **Output `data`:** `status,verdict,checks,changed,cost,handover{7},error?`
+- **Output `data`:** `status,verdict,checks,changed,cost,handover,error?`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id), `AK-SANDBOX-UNAVAILABLE` (bubblewrap could not start the isolated worker)
 - **Side effects:** ro
 - **Example:** `agentkit task report t1`
@@ -734,14 +734,14 @@ answer worker, resume
 
 ### `agentkit task accept`
 
-accept pass (no merge); --force: needs_review; learns memory
+accept pass; no merge; learns memory
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `id` | str |  |  |
 | `--force` | bool |  | accept a checks-passed needs_review task; records the override |
 
-- **Output `data`:** `id,accepted,verdict,merged(false),next`
+- **Output `data`:** `id,accepted,verdict,next`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** state
 - **Example:** `agentkit task accept t1 --force`
@@ -1042,7 +1042,7 @@ run/task events; --raw shows output
 | `--tail` | int |  | last N events |
 | `--raw` | bool |  | raw (redacted) stdout/stderr of a run log id (run-...) |
 
-- **Output `data`:** `id,events,lines | --raw: stdout,stderr`
+- **Output `data`:** `id,events,lines`
 - **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id)
 - **Side effects:** ro
 - **Example:** `agentkit logs t1 --errors`
@@ -1056,14 +1056,14 @@ redacted bug-report archive
 | `id` | str |  |  |
 | `--with-transcript` | bool |  | include the worker transcript (may contain code) |
 
-- **Output `data`:** `bundle,bytes,files,error_codes,note`
+- **Output `data`:** `bundle,bytes,files,note`
 - **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id)
 - **Side effects:** state
 - **Example:** `agentkit debug-bundle t1`
 
 ### `agentkit feedback`
 
-draft only; --improve adds evidence
+draft; --improve adds evidence
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -1081,7 +1081,7 @@ draft only; --improve adds evidence
 | `--title` | str |  |  |
 | `--input` | str |  | JSON with the same keys (verify, from[]) |
 
-- **Output `data`:** `posted(false),title,url,search_first`
+- **Output `data`:** `posted,title,url,search_first`
 - **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id), `AK-USAGE` (bad command line arguments)
 - **Side effects:** ro
 - **Example:** `agentkit feedback --improve x`
@@ -1118,7 +1118,7 @@ remove all; dry run default
 | `--keep-package` | bool |  | do not pip uninstall the package |
 | `--delete-branches` | bool |  | also delete agentkit/<task> branches |
 
-- **Output `data`:** `plan{repos,user_paths,package}|uninstalled`
+- **Output `data`:** `plan,uninstalled`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state)
 - **Side effects:** destructive
 - **Example:** `agentkit uninstall --this-repo`
@@ -1155,17 +1155,30 @@ carry facts; stale refused
 
 ### `agentkit eval`
 
-backfill: terminal tasks -> corpus
+terminal tasks -> corpus
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `sub` | str | `backfill` | optional; backfill (default): harvest every terminal verified task into the corpus |
 | `--corpus` | str |  | corpus file to merge into (default: eval/corpus_real.json) |
 
-- **Output `data`:** `backfilled,total,read,skipped,skip_reasons,corpus`
+- **Output `data`:** `backfilled,total,read,skipped,corpus`
 - **Errors:** `AK-USAGE` (bad command line arguments)
 - **Side effects:** repo
 - **Example:** `agentkit eval`
+
+### `agentkit status`
+
+owner
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `--json` | bool |  | JSON |
+
+- **Output `data`:** `v1`
+- **Errors:** only the common ones
+- **Side effects:** ro
+- **Example:** `agentkit status`
 
 ### `agentkit manual`
 
@@ -1174,7 +1187,7 @@ this manual
 | arg | type | default | notes |
 |---|---|---|---|
 | `words` | str |  | zero or more; a command or group, e.g. task create |
-| `--all` | bool |  | every command in full (≈5k tokens; may need --budget) |
+| `--all` | bool |  | all commands |
 | `--format` | str | `json` | md prints Markdown text (docs/agent-manual.md) |
 
 - **Output `data`:** `overview | commands{path:detail}`
@@ -1221,13 +1234,13 @@ groups + counts
 
 ### `agentkit group status`
 
-summary from disk; <=1500 tok
+disk summary <=1500 tok
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `id` | str |  |  |
 
-- **Output `data`:** `id,status,budget{reserve},aliases,counts,subtasks[{id,kind,status,...}]`
+- **Output `data`:** `id,status,budget,aliases,counts,subtasks[]`
 - **Errors:** `AK-GROUP` (unknown or malformed group id / definition), `AK-GROUP-STATE` (group state.json is missing, partial or corrupt; scheduling cannot resume)
 - **Side effects:** ro
 - **Example:** `agentkit group status g1a2b3c`
@@ -1329,7 +1342,7 @@ gated slices; retry 2x
 
 ### `agentkit pack`
 
-task context | code evidence | direct session | audit
+context | evidence | direct | audit
 
 | arg | type | default | notes |
 |---|---|---|---|
@@ -1346,7 +1359,7 @@ task context | code evidence | direct session | audit
 | `--manifest` | bool |  | print the pack.json manifest |
 | `audit` | str |  | zero or more; `audit TASK-ID\|pack.json`: one-screen verdict; exits 1 if a must item was dropped |
 
-- **Output `data`:** `task,enabled,tokens,goal,brief,resume? | direct,goal,text,tokens,estimate,explore | manifest | audit,text`
+- **Output `data`:** `task,tokens,brief,resume? | direct,text,tokens,estimate | manifest | audit,text`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id), `AK-USAGE` (bad command line arguments)
 - **Side effects:** ro, state
 - **Example:** `agentkit pack audit t1a2b3c`

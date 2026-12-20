@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.73）**：新增队列 S4.1 `status --json` v1 落地：`agentkit status` 输出 `status/v1` 信封，含 `generated_at`/`gate_verdict`/`staleness_sec`/`needs_you[]`/`workers[]`/`queue[]`/`landed[]`/`infra{}`，每项带 `verified_by` 与年龄，排序复用 S1.2；只导出白名单字段，goal/prompt/env/密钥/私有路径/chat ID/goal ID 零泄漏。夹具先失败后通过，手册两档硬预算未抬高，真实 Linux CI 待验。
+
 **2026-12-20（0.3.72）**：新增队列 S3.2 pack 头部注入落地：主管冻结的 `role_line` 在 pack 里以 `=== ROLE (manager-set) ===` 头部输出，不进任何 zone、不占记忆/技能区预算；零区预算夹具断言原文在头部且 `by_zone` 与无 role 基线一致，无 role 时 pack 保持不变。真实 Linux CI 待验。
 
 **2026-12-20（0.3.71）**：新增队列 S3.1 role_line 冻结字段落地：主管用 `task create --role-line "修复：..."` 写入 ≤120 字动词+范围，`agentkit.role_line` 拒绝空/超长/自述，并把 `role_hash`/`contract_sha256` 绑定到冻结验收契约；改文本或改契约都使哈希失效，工人无法自述身份。夹具先失败后通过，真实 Linux CI 待验；手册预算未抬高（压缩措辞）。

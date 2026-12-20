@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.73 — 2026-12-20
+Owner dashboard S4.1: `agentkit status` emits a versioned `status/v1` envelope with `generated_at`, `gate_verdict`, `staleness_sec`, `needs_you[]`, `workers[]`, `queue[]`, `landed[]` and `infra{}`. Every row carries `verified_by` and baked age; ordering reuses the S1.2 rules. The builder exports only allowlisted fields, so goals/prompts, env, credentials, private paths and host IDs cannot leak. Added `tests/test_owner_status.py`; manual wording was trimmed so both hard token budgets stay below their caps.
+
 ## 0.3.72 — 2026-12-20
 Owner dashboard S3.2: the manager-frozen `role_line` renders as a pack header (`=== ROLE (manager-set) ===`) before budgeted zones. It is not a zone item, consumes no memory/skills/doc tokens and leaves the no-role pack byte-identical; the manifest records `role_line.verified_by=manager`. Added `tests/test_role_line_pack.py` with a zero-zone-budget fixture. No worker loop or acceptance change.
 

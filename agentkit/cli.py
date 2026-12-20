@@ -438,9 +438,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="backfill (default): harvest every terminal verified task into the corpus")
     evl.add_argument("--corpus", metavar="FILE", help="corpus file to merge into (default: eval/corpus_real.json)")
 
+    stt = sub.add_parser("status", help="owner status")
+    stt.add_argument("--json", action="store_true", help="JSON")
+
     mn = sub.add_parser("manual", help="manual for the supervising AI: overview | <command> | --all")
     mn.add_argument("words", nargs="*", help="a command or group, e.g. task create")
-    mn.add_argument("--all", action="store_true", help="every command in full (≈5k tokens; may need --budget)")
+    mn.add_argument("--all", action="store_true", help="all commands")
     mn.add_argument("--format", choices=["json", "md"], default="json", help="md prints Markdown text (docs/agent-manual.md)")
 
     gp = sub.add_parser("group", help="task groups: create|check|status|wait|list (dependency-gated parallel dispatch)")
@@ -571,6 +574,7 @@ def _handlers():
         "model-ledger": _model_ledger,
         "logs": _diag("cmd_logs"), "uninstall": _uninstall, "debug-bundle": _diag("cmd_debug_bundle"), "feedback": _diag("cmd_feedback"),
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
+        "status": _status_cmd,
         "script": _script,
         "pack": _pack_cmd,
         "plan": _plan_cmd,
@@ -579,6 +583,12 @@ def _handlers():
         "eval": _eval_cmd,
         "tools": _tools_cmd,
     }
+
+
+def _status_cmd(ctx, a):
+    from . import owner_status
+
+    return owner_status.cmd_status(ctx, a)
 
 
 def _manual(ctx, a):
@@ -815,6 +825,8 @@ _READ_ONLY_COMMANDS = {
 def _config_command_is_read_only(args) -> bool:
     # Fail closed: unclassified commands stay blocked until reviewed as read-only.
     if args.cmd in _READ_ONLY_COMMANDS:
+        return True
+    if args.cmd == "status":
         return True
     if args.cmd == "doctor":
         return not args.online
