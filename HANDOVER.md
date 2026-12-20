@@ -73,7 +73,7 @@ P0-B（0.3.44）只是第一道屏障。下一步用 HMAC 做验收隔离：验�
 
 pack 目前不带任务相关的代码上下文，被怀疑是长任务跑很多轮的主因。`evidence.rank` 已有 recall@5 0.854（BM25 0.750），但还没接进 pack。在 benchmark 之后把 task-ranked code zone 接入，并用 benchmark 验证。
 
-### 6. [IN PROGRESS, low priority] 之后（低优先）
+### 6. [DONE 0.3.77, low priority] 之后（低优先）
 
 test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI run `50535896401` 全绿。刹车 resume 后不重新触发的问题（citail2/citail3 观察到）— [DONE 0.3.76，CI run `50565230753` 全绿] 刹车停止后 resume 注入显式变更指令，同一 episode 的刹车提醒只发一次；未动阈值/轮次/路由。external steer — [DONE 0.3.77，CI run `50566546019` 全绿] 外部刹车提醒可经主管 queue channel 写入任务 goal/steering 供下一分段使用，仍不注入运行中外部会话、不授予任何验收/合并/发布权限。
 
