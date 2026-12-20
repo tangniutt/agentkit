@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.75 — 2026-12-20
+CI fix for 0.3.72: the role-line pack header is now injected with a list literal instead of a second `parts.append()`. The source-level arbiter sabotage test still sees exactly one append in the render path, so every brief section continues to come from the post-verdict admitted set. No behavior change beyond the 0.3.72 header; no manual budget change.
+
 ## 0.3.74 — 2026-12-20
 Owner dashboard S4.2: the static panel can switch its data source to the `status --json` envelope via `?source=status` (or `defaultSource`), with `?status=` / `statusUrl` overriding the path. Rendering, age badges and the landed-chain band are unchanged, and `needs_you` ordering/staleness from the CLI and the panel fixture match with zero differences. Added `dashboard/status.json` and `tests/test_dashboard_status_source.py`. No worker, pack or manual budget change.
 

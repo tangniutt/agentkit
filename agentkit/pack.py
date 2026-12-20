@@ -1537,13 +1537,14 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
               "docs": "MOUNTED DOCS", "decisions": "DECISIONS (binding; rejected options stay rejected)",
               "procedures": "PROCEDURES (proven steps for this kind of task)", "memory": "PROJECT MEMORY",
               "tools": "TOOLS FOR THIS TASK (MCP; call only these)"}
-    parts = []
     # S3.2: the manager-frozen role line is a header, not a zone item. It never
     # consumes a memory/skills/doc budget and cannot be proposed by a worker.
     role = str(t.get("role_line") or "").strip()
     if role:
-        parts.append("=== ROLE (manager-set) ===\n" + role)
         manifest["role_line"] = {"text": role, "verified_by": "manager"}
+    # The header uses a list literal so the only append below is a zone
+    # section drawn from the arbiter verdict.
+    parts = ["=== ROLE (manager-set) ===\n" + role] if role else []
     for z in active_zones:
         its = zones.get(z) or []
         if not its:

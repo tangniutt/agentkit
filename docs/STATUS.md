@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.75）**：0.3.72 真实 CI 修红（Linux 3.10/3.12 各 1 failed）：`test_a_dummy_context_source_bypassing_the_arbiter_is_detected` Require render 段只能有一个 `parts.append`；role_line 头部改用列表字面量注入，注释也不再出现该字面串。仲裁器仍是唯一 brief 来源，行为不变，真实 Linux CI 待验。
+
 **2026-12-20（0.3.74）**：新增队列 S4.2 面板换源落地：`dashboard/` 通过 `?source=status` 读 `status --json` 输出（默认 `./status.json`，`?status=` 可配），徽章与链条带不变；CLI 与面板夹具的 `needs_you` 顺序/staleness 零差异。真实 Linux CI 待验。
 
 **2026-12-20（0.3.73）**：新增队列 S4.1 `status --json` v1 落地：`agentkit status` 输出 `status/v1` 信封，含 `generated_at`/`gate_verdict`/`staleness_sec`/`needs_you[]`/`workers[]`/`queue[]`/`landed[]`/`infra{}`，每项带 `verified_by` 与年龄，排序复用 S1.2；只导出白名单字段，goal/prompt/env/密钥/私有路径/chat ID/goal ID 零泄漏。夹具先失败后通过，手册两档硬预算未抬高，真实 Linux CI 待验。
