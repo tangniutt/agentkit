@@ -32,6 +32,12 @@ Usage::
   python -m eval.swebench_lite_bench --real ... --arm routed --arm-token-budget 400000 \
     --arm-config $'[routing]\nenabled = true' --out b.json
   python -m eval.swebench_lite_bench compare a.json b.json --out arms.json
+
+  # no-prose blind ablation (queue item 6c): prose zones at 0, arm label hashed in the records;
+  # the name lives only in the key file and compare reveals it
+  python -m eval.swebench_lite_bench --real ... --arm noprose --arm-preset no-prose \
+    --arm-token-budget 400000 --blind --blind-key keys/noprose.json --out c.json
+  python -m eval.swebench_lite_bench compare a.json c.json --keys keys/noprose.json --out arms.json
 """
 from __future__ import annotations
 
@@ -710,10 +716,58 @@ def arm_block(name: str, *, token_budget: Optional[int], minutes: float, timeout
             "config_sha256": _sha256_bytes((arm_config or "").strip().encode("utf-8"))}
 
 
-def compare_arms(reports: list) -> dict:
+# Upgrade queue item 6c: arm presets. "no-prose" strips the prose-only pack zones (free-text
+# docs / decisions / procedures) to zero budget. Code, must items (kept whole at any budget),
+# memory, resume state and tools are untouched, so the arm isolates the value of prose context.
+ARM_PRESETS = {
+    "no-prose": "[pack]\ndocs_tokens = 0\ndecisions_tokens = 0\nprocedures_tokens = 0",
+}
+BLIND_KEY_SCHEMA = "arm-blind-key/v1"
+
+
+def preset_config(preset: str, arm_config: str = "") -> str:
+    """The arm's TOML: a named preset or the free --arm-config text, never both (two [pack]
+    tables would not merge)."""
+    if not preset:
+        return arm_config
+    if preset not in ARM_PRESETS:
+        raise BenchError(f"--arm-preset must be one of {sorted(ARM_PRESETS)}, got {preset!r}")
+    if (arm_config or "").strip():
+        raise BenchError("--arm-preset and --arm-config are exclusive")
+    return ARM_PRESETS[preset]
+
+
+def blind_id(name: str, salt: str) -> str:
+    return "b" + hashlib.sha256(f"{salt}:{name}".encode("utf-8")).hexdigest()[:12]
+
+
+def blind_arm(arm: dict, *, preset: str = "", salt: Optional[str] = None) -> tuple:
+    """(blinded arm block, key). Per-run records only ever see the blinded id; the key (name,
+    salt, config hash, preset) is written to a separate file and only compare reveals it."""
+    salt = salt or os.urandom(16).hex()
+    bid = blind_id(arm["name"], salt)
+    blinded = {"name": bid, "compute": dict(arm["compute"]), "oracle": arm["oracle"], "blinded": True}
+    key = {"schema": BLIND_KEY_SCHEMA, "blind_id": bid, "name": arm["name"], "salt": salt,
+           "config_sha256": arm.get("config_sha256"), "preset": preset or None}
+    return blinded, key
+
+
+def _reveal_map(keys: list) -> dict:
+    out = {}
+    for k in keys or []:
+        if not isinstance(k, dict) or k.get("schema") != BLIND_KEY_SCHEMA:
+            raise BenchError("not an arm blind key file")
+        if blind_id(str(k.get("name")), str(k.get("salt"))) != k.get("blind_id"):
+            raise BenchError(f"blind key for {k.get('blind_id')!r} does not hash to its id")
+        out[k["blind_id"]] = k
+    return out
+
+
+def compare_arms(reports: list, keys: Optional[list] = None) -> dict:
     """Compare arm reports. Refuses (BenchError) anything that is not a like-for-like run:
     different selection, trials or compute. Resolution is read only through official_resolved,
-    so a worker verdict or a self-acceptance pass can never count for an arm."""
+    so a worker verdict or a self-acceptance pass can never count for an arm. Blinded arms stay
+    blinded unless their key files are given; the reveal happens after the rows are computed."""
     if len(reports) < 2:
         raise BenchError("compare needs at least two arm reports")
     arms = []
@@ -751,8 +805,22 @@ def compare_arms(reports: list) -> dict:
             reasons.append(f"{arm['name']}: status {summary['status']}")
         if not summary["compute"]["matched"]:
             reasons.append(f"{arm['name']}: compute not verified within the shared budget")
-    return {"arms": rows, "compute": arms[0]["compute"], "oracle": RESOLVED_BY,
-            "status": "comparable" if not reasons else "incomplete", "reasons": reasons}
+    out = {"arms": rows, "compute": arms[0]["compute"], "oracle": RESOLVED_BY,
+           "status": "comparable" if not reasons else "incomplete", "reasons": reasons}
+    blinded = [a["name"] for a in arms if a.get("blinded")]
+    if blinded:
+        reveal = _reveal_map(keys)
+        unknown = sorted(set(reveal) - set(blinded))
+        if unknown:
+            raise BenchError(f"blind keys match no arm in these reports: {unknown}")
+        out["arms"] = {(reveal[n]["name"] if n in reveal else n): ({**r, "blind_id": n} if n in reveal else r)
+                       for n, r in rows.items()}
+        if len(out["arms"]) != len(rows):
+            raise BenchError("revealed arm names collide")
+        out["revealed"] = {n: {"name": reveal[n]["name"], "preset": reveal[n].get("preset"),
+                               "config_sha256": reveal[n].get("config_sha256")} for n in blinded if n in reveal}
+        out["still_blinded"] = [n for n in blinded if n not in reveal]
+    return out
 
 
 def compare_main(argv) -> int:
@@ -760,6 +828,7 @@ def compare_main(argv) -> int:
                                  description="compare compute-matched arm reports")
     ap.add_argument("reports", nargs="+")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--keys", nargs="*", default=[], help="blind key files to reveal arm names")
     a = ap.parse_args(argv)
     reports = []
     for path in a.reports:
@@ -767,7 +836,13 @@ def compare_main(argv) -> int:
             reports.append(json.loads(Path(path).read_text(encoding="utf-8")))
         except (OSError, ValueError) as e:
             raise BenchError(f"cannot read arm report {path}: {e}") from None
-    out = compare_arms(reports)
+    keys = []
+    for path in a.keys:
+        try:
+            keys.append(json.loads(Path(path).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            raise BenchError(f"cannot read blind key {path}: {e}") from None
+    out = compare_arms(reports, keys)
     write_json(a.out, out)
     print(f"arms {', '.join(out['arms'])}: status={out['status']}; report {a.out}")
     return 0
@@ -830,14 +905,26 @@ def main(argv=None) -> int:
     ap.add_argument("--arm-token-budget", type=int, default=None,
                     help="per-run token cap shared by every arm (compute matching)")
     ap.add_argument("--arm-config", default="", help="extra TOML that defines this arm")
+    ap.add_argument("--arm-preset", default="", help=f"named arm config: {', '.join(sorted(ARM_PRESETS))}")
+    ap.add_argument("--blind", action="store_true",
+                    help="records carry a hashed arm id; the name goes only to --blind-key")
+    ap.add_argument("--blind-key", default="", help="where --blind writes the arm's reveal key")
     a = ap.parse_args(args)
 
     arm = None
     if a.arm:
+        a.arm_config = preset_config(a.arm_preset, a.arm_config)
         arm = arm_block(a.arm, token_budget=a.arm_token_budget, minutes=a.budget_minutes,
                         timeout=a.timeout, arm_config=a.arm_config)
-    elif a.arm_token_budget is not None or a.arm_config:
-        raise BenchError("--arm-token-budget/--arm-config need --arm")
+        if a.blind:
+            if not a.blind_key or Path(a.blind_key).resolve() == Path(a.out).resolve():
+                raise BenchError("--blind needs --blind-key PATH, separate from --out")
+            arm, key = blind_arm(arm, preset=a.arm_preset)
+            write_json(a.blind_key, key)
+        elif a.blind_key:
+            raise BenchError("--blind-key needs --blind")
+    elif a.arm_token_budget is not None or a.arm_config or a.arm_preset or a.blind or a.blind_key:
+        raise BenchError("--arm-token-budget/--arm-config/--arm-preset/--blind need --arm")
     instances = load_instances(a.instances)
     if a.pilot:
         if not PILOT_MIN_INSTANCES <= a.count <= MAX_INSTANCES:

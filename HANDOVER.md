@@ -5,7 +5,7 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.77**（tag `v0.3.77`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 最新版本 **0.3.84**（本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。「升级队列（2026-12-21 owner 定稿）」第 0 片 + 后续 1–6 项已全部代码落地（0.3.78–0.3.84，新行为一律默认关、关闭时输出逐字节不变）；尚待：0.3.78 之后各版的真实 GitHub CI 回写，以及 owner 侧 benchmark 基础设施（网关凭据 + Docker 评测主机），真实分臂数据出来前不开任何 default-on。
 - 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
 - 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
@@ -167,8 +167,15 @@ sharpen 在确认之前：其新增需求会在复述时摊给 owner 批准；
    +确定性预检（依赖无环、写冲突、每票验收）+组级集成验收。
 5. [DONE 0.3.83 — 默认关；脚本 30s 超时、handoff/v2 消费者未切换] 实施短板：create-verification-skill（项目验证脚本，补 pytest 单腿）、
    tdd 证据机制（旧代码红且原因对、新代码绿、记录证据）、handoff 标准化。
-6. 复盘闭环：correct 机制化（错误类出现两次→结构性守卫任务，文档最后）、
+6. [DONE 0.3.84 — 默认关；架构扫描按原文推迟到真实 benchmark 数据之后，未实现] 复盘闭环：correct 机制化（错误类出现两次→结构性守卫任务，文档最后）、
    retro 产出假设不产出记忆、no-prose 盲测消融；架构扫描等 benchmark 后。
+   落地：`agentkit/retro.py`；`[retro] correct=true` 时同一错误类（错误码@组件 / 反作弊 flag / 刹车）
+   出现在 ≥2 个不同任务 → `.agentkit/corrections/cp_<hash>.json` 一份草稿（守卫/测试→修复→文档最后，
+   从不派发、从不验收、同类只提一次）；`[retro] hypotheses=true` 时 `agentkit feedback --retro ID`
+   把任务/组变成可证伪假设 {claim, evidence, how_to_test, status: untested}，只读，不写记忆/provenance/
+   scratchpad；`eval/swebench_lite_bench.py --arm-preset no-prose --blind --blind-key K` 盲标签分臂，
+   `compare --keys K` 才揭盲。**架构扫描（architecture scan）明确推迟**：等真实 benchmark 分臂数据再设计，
+   不要先做。
 
 ### 纪律（不变）
 - 范围冻结 M-01..M-22，owner 直接命令除外；pytest 绿才合并；

@@ -73,6 +73,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-RUN-INTERRUPTED` | run/verify interrupted; child process group killed | retry; raise --timeout if needed |
 | `AK-SCRIPT-DETECT` | no verification legs detected in the repo (script store --detect) | write the verification script yourself: agentkit script store NAME --file F --purpose P |
 | `AK-SCRIPT-NAME` | invalid script name | lowercase letters, digits, _ or -, up to 48 chars, starting with a letter |
+| `AK-RETRO` | retro is off ([retro] correct/hypotheses) or the id has no finished task records | set [retro] correct/hypotheses = true; agentkit task status |
 | `AK-LINT` | dispatch lint refused the brief ([tasks] lint = "refuse") | add the missing parts named in why |
 | `AK-CHECK-MAIN-REPO` | acceptance check references the main repo root path | checks run against the task worktree: use relative paths |
 | `AK-PLAN` | plan or slice missing, malformed, or in the wrong state | agentkit plan show ID |

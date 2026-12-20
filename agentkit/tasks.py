@@ -3106,6 +3106,9 @@ def verify_task(root: Path, tid: str) -> dict:
             report["usage_estimate"] = dispatch_seam.reconcile(t["dispatch_estimate"], report["usage"])
     report, _retrospective = _write_evidence(root, t, wt, changes, checks, verdict, flags, report, artifacts)
     atomic_write(tpath(root, tid) / "report.json", json.dumps(redact(report), ensure_ascii=False, indent=1).encode("utf-8"))
+    from . import retro
+
+    retro.after_task(root, cfg)  # queue item 6a: guard-task drafts for repeat classes (off = no-op)
     return report
 
 

@@ -256,6 +256,8 @@ def cmd_feedback(ctx: Ctx, a) -> Result:
     env_line = f"agentkit {v['agentkit']}, python {v['python']}, {v['git']}, {v['platform']}"
     if getattr(a, "improve", None) is not None:
         return _improve(ctx, a, v)
+    if getattr(a, "correct", False) or getattr(a, "retro", None):
+        return _retro(ctx, a)
     if a.bug:
         evs = _events(ctx, a.bug)
         errs = [e for e in evs if e.get("error_code")]
@@ -288,6 +290,29 @@ def cmd_feedback(ctx: Ctx, a) -> Result:
         template = "feature_request.yml"
     fields["filed_via"] = FILED_VIA
     return _draft(ctx, template, title, fields, [fields.get("error_code") or "", title[7:]], by_code=template == "bug_report.yml")
+
+
+def _retro(ctx: Ctx, a) -> Result:
+    """Upgrade queue item 6: --correct drafts guard tasks, --retro lists hypotheses. Both off by default."""
+    from . import retro
+
+    st = retro.settings(ctx.config)
+    which = "correct" if a.correct else "hypotheses"
+    if not st[which]:
+        raise AKError(f"retro {which} is off", "default off; nothing was read or written",
+                      f"set [retro] {which} = true in .agentkit/config.toml", code="AK-RETRO")
+    if a.correct:
+        out = retro.correct_scan(ctx.root, ctx.config)
+        return Result({**out, "dir": ctx.rel(retro.corrections_dir(ctx.root)), "dispatched": False}, False, None)
+    data = retro.hypotheses(ctx.root, a.retro)
+    hs, data["hypotheses"] = data["hypotheses"], []
+    n = len(hs)
+    room = room_for(ctx, data, reserve=120)
+    while hs and len(dumps(hs)) > room:
+        hs = hs[:-1]
+    data["hypotheses"] = hs
+    trunc = len(hs) < n
+    return Result(data, trunc, ctx.with_args({"--budget": ctx.budget * 2}) if trunc else None)
 
 
 def _draft(ctx: Ctx, template: str, title: str, fields: dict, kw_src: list, extra: Optional[dict] = None,

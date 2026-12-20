@@ -394,6 +394,8 @@ def build_parser() -> argparse.ArgumentParser:
     fbg.add_argument("--bug", help="run or task id of the failure")
     fbg.add_argument("--improve", nargs="?", const="", help="design proposal after real use (C-12)")
     fbg.add_argument("--idea", help="feature request text (humans)")
+    fbg.add_argument("--correct", action="store_true", help="draft guard tasks for repeat error classes ([retro] correct)")
+    fbg.add_argument("--retro", metavar="ID", help="task/group -> untested hypotheses ([retro] hypotheses)")
     fb.add_argument("--from", dest="from_", action="append", metavar="ID", help="evidence run/task id (repeat)")
     fb.add_argument("--observed", help="what you saw")
     fb.add_argument("--proposal", help="default: the --improve text")

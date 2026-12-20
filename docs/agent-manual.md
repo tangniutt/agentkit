@@ -6,7 +6,7 @@ AgentKit: frugal coding tools + verified cheap worker; one JSON line {ok,data,er
 
 Global options: --budget N=2000, --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1649 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4963 tokens).
+JSON form: `agentkit manual` (overview, ~1650 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4969 tokens).
 
 ## Quick start (supervisor)
 
@@ -1069,9 +1069,11 @@ draft; --improve adds evidence
 
 | arg | type | default | notes |
 |---|---|---|---|
-| `--bug` | str |  | one of --bug / --improve / --idea; run or task id of the failure |
-| `--improve` | str |  | one of --bug / --improve / --idea; design proposal after real use (C-12) |
-| `--idea` | str |  | one of --bug / --improve / --idea; feature request text (humans) |
+| `--bug` | str |  | one of --bug / --improve / --idea / --correct / --retro; run or task id of the failure |
+| `--improve` | str |  | one of --bug / --improve / --idea / --correct / --retro; design proposal after real use (C-12) |
+| `--idea` | str |  | one of --bug / --improve / --idea / --correct / --retro; feature request text (humans) |
+| `--correct` | bool |  | one of --bug / --improve / --idea / --correct / --retro; draft guard tasks for repeat error classes ([retro] correct) |
+| `--retro` | str |  | one of --bug / --improve / --idea / --correct / --retro; task/group -> untested hypotheses ([retro] hypotheses) |
 | `--from` | str |  | repeatable; evidence run/task id (repeat) |
 | `--observed` | str |  | what you saw |
 | `--proposal` | str |  | default: the --improve text |
@@ -1084,8 +1086,8 @@ draft; --improve adds evidence
 | `--input` | str |  | JSON with the same keys (verify, from[]) |
 
 - **Output `data`:** `posted,title,url,search_first`
-- **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id), `AK-USAGE` (bad command line arguments)
-- **Side effects:** ro
+- **Errors:** `AK-LOGS-UNKNOWN` (no events for that run / task id), `AK-RETRO` (retro is off ([retro] correct/hypotheses) or the id has no finished task records)
+- **Side effects:** ro, state
 - **Example:** `agentkit feedback --improve x`
 
 ### `agentkit release`

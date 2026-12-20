@@ -107,6 +107,17 @@ nonzero `code_tokens`, the pack output stays byte-identical and no repository sc
 Run the whole 40×3 matrix with the same config; do not turn the zone on by default from
 retrieval recall alone.
 
+### No-prose blind ablation arm (offline-ready, not yet run)
+
+`--arm-preset no-prose` sets `[pack] docs_tokens/decisions_tokens/procedures_tokens = 0`: the
+prose-only zones lose their filler while must items (kept whole at any budget), code, memory,
+resume state and tools are untouched. It is exclusive with `--arm-config`. Add `--blind
+--blind-key keys/ARM.json` to hash the arm label: the report and every per-run record carry
+only `b<sha256(salt:name)[:12]>`, and the name, salt, preset and config hash live only in the
+key file. `compare A.json B.json --keys keys/ARM.json` reveals the names after the rows are
+computed (a key that does not hash to its id is refused); without `--keys` the arm stays
+blinded in the comparison.
+
 ## Official evaluation (requires MIT-licensed `swebench` + Docker)
 
 Add `--evaluate` to call the official evaluator after all three worker trials:

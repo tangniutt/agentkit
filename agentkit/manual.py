@@ -219,7 +219,7 @@ SPEC: dict = {
     "debug-bundle": {"do": "redacted bug-report archive", "out": "bundle,bytes,files,note", "err": ["AK-LOGS-UNKNOWN"], "fx": ["state"],
                      "ex": "agentkit debug-bundle t1"},
     "feedback": {"do": "draft; --improve adds evidence",
-                 "out": "posted,title,url,search_first", "err": ["AK-LOGS-UNKNOWN", "AK-USAGE"], "fx": ["ro"],
+                 "out": "posted,title,url,search_first", "err": ["AK-LOGS-UNKNOWN", "AK-RETRO"], "fx": ["ro", "state"],
                  "ex": "agentkit feedback --improve x"},
     "uninstall": {"do": "remove all; dry run default", "out": "plan,uninstalled",
                   "err": ["AK-TASK-STATE"], "fx": ["destructive"], "ex": "agentkit uninstall --this-repo"},

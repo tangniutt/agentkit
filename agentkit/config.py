@@ -384,6 +384,8 @@ _RULES = {
     # Upgrade queue item 1: five-tier brief routing, record-only, off by default. Only the switch is
     # validated here; [routing] profiles (model routing for goals) keeps its own checks.
     "routing": {"enabled": ("bool", "a boolean")},
+    # Upgrade queue item 6, both off: guard-task drafts for repeat error classes; retro hypotheses.
+    "retro": {"correct": ("bool", "a boolean"), "hypotheses": ("bool", "a boolean")},
     # Upgrade queue item 3: intake chain + immutable intent records, off by default.
     "intake": {"enabled": ("bool", "a boolean"), "strong_model": ("string", "a string (a model alias)"),
                "skip_tiers": ("tier_list", "a list of direct|investigate|clarify|plan|design"),
