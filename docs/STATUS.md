@@ -1,6 +1,6 @@
 # 进度
 
-**2026-12-20（0.3.77）**：交接队列第 6 项最后一项 external steer 升级：外部刹车 observer 的 `core_edit_brake` 不再只在日志里记录——主管侧提供 queue channel 时，通过 `agentkit task steer` 把具体指令写进任务的 goal + `steering[]`，下一分段真实收到；事件标 `queued_for_next_segment=true`、`record_only=false`，但仍明确 `injected=false`、`midrun_steer_supported=false`（外部 CLI 不能接收运行中消息）。无 queue channel 时保持旧 record-only 行为；已发过的刹车提醒不重复入队。未授予验收/合并/发布权限，未动阈值/轮次/路由，手册预算未抬高。新增 `tests/test_external_steer_queue.py`，夹具先失败后通过；真实 Linux CI 待验。
+**2026-12-20（0.3.77）**：交接队列第 6 项最后一项 external steer 升级：外部刹车 observer 的 `core_edit_brake` 不再只在日志里记录——主管侧提供 queue channel 时，通过 `agentkit task steer` 把具体指令写进任务的 goal + `steering[]`，下一分段真实收到；事件标 `queued_for_next_segment=true`、`record_only=false`，但仍明确 `injected=false`、`midrun_steer_supported=false`（外部 CLI 不能接收运行中消息）。无 queue channel 时保持旧 record-only 行为；已发过的刹车提醒不重复入队。未授予验收/合并/发布权限，未动阈值/轮次/路由，手册预算未抬高。新增 `tests/test_external_steer_queue.py`，夹具先失败后通过。真实 GitHub CI run `50566546019`：Linux 3.10/3.12 均 **2263 passed / 0 failed / 3 skipped**，release success，整体 success；Windows direct 仍非阻塞 red，不在范围内。
 
 **2026-12-20（0.3.76）**：交接队列第 6 项刹车 resume 修复：刹车停止（`AK-WORKER-NO-CORE-EDIT`）后 `task resume` 现在和预算停止一样注入显式变更指令（`resume_steer()`/`brake_resume_steer()`），不再用同一计划重跑、同一刹车重复触发；同一 episode 已发过的刹车提醒记录在 `brake_steer_delivered`，人工 resume 与 auto-retry 都不重复发，之后真出现 core edit 才开启新 episode。外部 observer 同规则。未动刹车阈值、轮次上限、派发路由；手册预算未抬高。新增 `tests/test_brake_resume_once.py`，夹具先失败后通过。真实 GitHub CI run `50565230753`：Linux 3.10/3.12 均 **2258 passed / 0 failed / 3 skipped**，release success，整体 success；Windows direct 仍非阻塞 red，不在范围内。
 

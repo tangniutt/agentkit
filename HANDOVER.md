@@ -11,7 +11,7 @@
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
 - 第 4 片（0.3.60）已落地真实 benchmark harness 与测试；本机无真实网关凭据、Docker daemon 不可用，因此尚未产生真实运行报告，禁止用 fake-run 结果代替。
 - 第 5 片（0.3.61）已把 task-ranked code zone 接入 pack，但默认预算 0 保持关闭；真实 benchmark 报告出现前不要打开新的 default-on。
-- 队列第 6 项（低优先）已开始：advisory fast checks 已发到 0.3.63（CI run `50529611152` 全绿），short plan step 已发到 0.3.64（CI run `50535896401` Linux 3.10/3.12 均 2201 passed / 0 failed / 3 skipped，release success）；刹车 resume 后不重新触发已发到 0.3.76（CI run `50565230753` Linux 3.10/3.12 均 2258 passed / 0 failed / 3 skipped，全绿）；external steer 已发到 0.3.77（真实 Linux CI 待验）；原有队列 6 项全部完成，「新增队列」S1.1→S4.2 已全部完成。
+- 队列第 6 项（低优先）已开始：advisory fast checks 已发到 0.3.63（CI run `50529611152` 全绿），short plan step 已发到 0.3.64（CI run `50535896401` Linux 3.10/3.12 均 2201 passed / 0 failed / 3 skipped，release success）；刹车 resume 后不重新触发已发到 0.3.76（CI run `50565230753` Linux 3.10/3.12 均 2258 passed / 0 failed / 3 skipped，全绿）；external steer 已发到 0.3.77（CI run `50566546019` Linux 3.10/3.12 均 2263 passed / 0 failed / 3 skipped，全绿）；原有队列 6 项全部完成，「新增队列」S1.1→S4.2 已全部完成。
 - 新增队列 S1.1 已发到 0.3.65：宿主无关快照写入器 + 白名单脱敏 + 原子写，真实 Linux CI run `50557540158` 全绿（2212 passed / 3 skipped）。S1.2 已发到 0.3.66：needs-you 排序与双阈值 stale 标记，真实 Linux CI run `50559101315` 全绿。owner 的修正案 `b4a3e98` 已并入，面板交付物固定为仓库 `dashboard/` 静态站。
 - 新增队列 S1.3–S4.1 的真实 Linux CI 依次全绿：0.3.67 `50560241277`、0.3.68 `50560410734`、0.3.69 `50560496253`、0.3.70 `50560627524`、0.3.71 `50560758548`。0.3.72 曾红（arbiter 源断言），0.3.75 `50562226343` Linux 3.10/3.12 与 release 全绿；0.3.73/0.3.74 的红是同一断言加已有竞态，0.3.75 已覆盖。
 
@@ -75,7 +75,7 @@ pack 目前不带任务相关的代码上下文，被怀疑是长任务跑很多
 
 ### 6. [IN PROGRESS, low priority] 之后（低优先）
 
-test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI run `50535896401` 全绿。刹车 resume 后不重新触发的问题（citail2/citail3 观察到）— [DONE 0.3.76] 刹车停止后 resume 注入显式变更指令，同一 episode 的刹车提醒只发一次；未动阈值/轮次/路由。external steer — [DONE 0.3.77] 外部刹车提醒可经主管 queue channel 写入任务 goal/steering 供下一分段使用，仍不注入运行中外部会话、不授予任何验收/合并/发布权限。
+test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI run `50535896401` 全绿。刹车 resume 后不重新触发的问题（citail2/citail3 观察到）— [DONE 0.3.76，CI run `50565230753` 全绿] 刹车停止后 resume 注入显式变更指令，同一 episode 的刹车提醒只发一次；未动阈值/轮次/路由。external steer — [DONE 0.3.77，CI run `50566546019` 全绿] 外部刹车提醒可经主管 queue channel 写入任务 goal/steering 供下一分段使用，仍不注入运行中外部会话、不授予任何验收/合并/发布权限。
 
 ## 工作规矩（owner 定，不要违反）
 
