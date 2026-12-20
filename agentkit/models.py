@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .config import load_config, load_user_config, set_table, set_user_table
@@ -117,6 +117,8 @@ class ModelSpec:
     max_tokens: int = 0       # >0: sent as max_tokens (reasoning models need room to think AND call a tool)
     rate_wait: float = 0.0    # >0: a 429 WITHOUT Retry-After is sat out this long once (per-minute limits that
                               # don't say when they reset, e.g. Agnes free tier); 0 = pause at once (old behaviour)
+    effort_map: dict = field(default_factory=dict)  # per-model reasoning_effort mapping, e.g. {"medium": "high"};
+                                                    # mapped "" omits the field entirely (upstream rejects that level)
 
     @property
     def context(self) -> int:
@@ -161,8 +163,16 @@ def all_models(cfg: dict) -> dict:
             tier=str(m.get("tier", "low")), timeout=float(m.get("timeout", 120)),
             rpm=float(m.get("rpm", 0) or 0), max_wait=float(m.get("max_wait", RETRY_AFTER_CAP_S)),
             max_tokens=int(m.get("max_tokens", 0) or 0), rate_wait=float(m.get("rate_wait", 0) or 0),
+            effort_map=_effort_map(m.get("effort_map")),
         )
     return out
+
+
+def _effort_map(raw) -> dict:
+    """Config `effort_map = { medium = "high" }`: keep only string values; default empty."""
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, str)}
 
 
 def pick(cfg: dict, name: Optional[str] = None, tier: Optional[str] = None) -> ModelSpec:
@@ -349,6 +359,9 @@ class ChatClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if reasoning_effort:
+            # per-model mapping: upstreams may reject a level (e.g. "medium"); mapped "" = omit the field
+            reasoning_effort = self.spec.effort_map.get(reasoning_effort, reasoning_effort)
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
         max_tokens = max_tokens or self.spec.max_tokens
