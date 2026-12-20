@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.70 — 2026-12-20
+Owner dashboard S2.2 acceptance: the dangerous-command scanner now has a full patrol replay fixture and a JSON CLI report (`python -m agentkit.dashboard_patrol --input ... --output ...`). The fixture replays 22 historical commands and two active slices, producing exactly one `duplicate_work`, one force-push and one recursive-delete reminder; the normal git/pytest/npm/go/cargo lines stay silent. Rules carry IDs, redacted snippets and log-only degradation after three hits without an incident. Added `tests/fixtures/dashboard-patrol.json` and the CLI replay assertion. No worker, pack or manual budget change.
+
 ## 0.3.69 — 2026-12-20
 Owner dashboard S2.1: advisory duplicate-work detection. `agentkit.dashboard_patrol` compares changed paths across active slices seen in the last 24 hours and emits one `duplicate_work` alert per overlapping pair into the patrol report and snapshot. Alerts are `verified_by=proxy` reminders only; they never alter task state, acceptance or releases. Added `tests/test_dashboard_patrol.py` with overlap/disjoint fixtures and a 24h replay. No worker, pack or manual budget change.
 

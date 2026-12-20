@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.70）**：新增队列 S2.2 危险命令扫描验收收口：静态正则规则带 ID 与脱敏片段（强推、递归删除、凭据转储、宽 chmod），近 24h 历史回放 22 条命令中正常 git/pytest/npm/go/cargo 零触发；同一规则 3 次且无真事故自动降为 log_only。`python -m agentkit.dashboard_patrol` 输出 JSON 报告，夹具先失败后通过，真实 Linux CI 待验。
+
 **2026-12-20（0.3.69）**：新增队列 S2.1 重复文件检测落地：`agentkit.dashboard_patrol.detect_duplicate_work()` 对近 24h 活跃片的改动路径两两比对，每对重叠只出一条 `duplicate_work` 提醒，带 `verified_by=proxy` 进巡逻报告与快照；夹具覆盖重叠/无重叠/过期片，真实 Linux CI 待验。提醒不改任务状态、验收或发布。
 
 **2026-12-20（0.3.68）**：新增队列 S1.4 真叫主管落地：固定 payload 只有 `item_id`/`verified_by`/`age_sec`/`context`，`agentkit.dashboard_adapter` 校验后分发到 webhook、outbox 或 Muse 桥（outbox + 可选 webhook），桥只绑 loopback；静态站防重复点击、失败提示、`?webhook=` 可配宿主地址。夹具先失败后通过；真实浏览器点击一次向本地 mock webhook 送达恰好一条固定 payload，Muse 桥写出 1 行 outbox 并转发 1 次。真实 Linux CI 待验。

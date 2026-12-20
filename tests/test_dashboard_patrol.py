@@ -5,9 +5,16 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import json
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from agentkit import dashboard_patrol as DP
+
+ROOT = Path(__file__).resolve().parents[1]
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 
@@ -74,6 +81,20 @@ def test_three_alerts_without_incident_are_log_only():
     assert summary[0]["notify"] is False
     kept = DP.summarize(alerts, incidents=["CMD-FORCE-PUSH"])
     assert kept[0]["notify"] is True
+
+
+def test_cli_replays_a_full_patrol_fixture(tmp_path):
+    src = ROOT / "tests" / "fixtures" / "dashboard-patrol.json"
+    out = tmp_path / "patrol-report.json"
+    proc = subprocess.run([sys.executable, "-m", "agentkit.dashboard_patrol", "--input", str(src),
+                           "--output", str(out)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(out.read_text(encoding="utf-8"))
+    rules = [a["rule_id"] for a in report["alerts"]]
+    assert rules.count("duplicate_work") == 1
+    assert rules.count("CMD-FORCE-PUSH") == 1
+    assert rules.count("CMD-RECURSIVE-DELETE") == 1
+    assert all(a["verified_by"] == "proxy" for a in report["alerts"])
 
 
 def test_alert_report_is_text_and_has_no_host_paths():
