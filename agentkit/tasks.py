@@ -2119,7 +2119,8 @@ def run_task(root: Path, tid: str) -> None:
                                             stop=lambda reason: request_stop(reason or "no_core_edit"),
                                             goal=str(t.get("goal") or ""),
                                             max_rounds=t.get("max_rounds"),
-                                            brake_steer_delivered=bool(t.get("brake_steer_delivered")))
+                                            brake_steer_delivered=bool(t.get("brake_steer_delivered")),
+                                            queue_steer=lambda text: steer(root, tid, text))
         if brake_obs is not None:
             events.emit("brake_observer_started", step=worker.rounds, component="supervisor",
                         core_edit_steer=brake_obs.steer_at, core_edit_stop=brake_obs.stop_at,
@@ -3458,13 +3459,15 @@ class ExternalBrakeObserver:
 
     def __init__(self, root: Path, tid: str, wt: Path, cfg: dict, events: EventLog, *,
                  rounds, stop=None, goal: str = "", interval: float = 1.0,
-                 max_rounds: Optional[int] = None, brake_steer_delivered: bool = False):
+                 max_rounds: Optional[int] = None, brake_steer_delivered: bool = False,
+                 queue_steer=None):
         from .worker import CORE_EDIT_STEER, CORE_EDIT_STOP, TEST_EDIT_GRACE
 
         w = dict((cfg or {}).get("worker") or {})
         self.root, self.tid, self.wt, self.events = Path(root), tid, Path(wt), events
         self.rounds = rounds
         self.stop = stop
+        self.queue_steer = queue_steer
         self.goal = goal
         self.max_rounds = int(max_rounds) if isinstance(max_rounds, int) and not isinstance(max_rounds, bool) and max_rounds >= 1 else None
         # Absent keys mean "the builtin loop's default", not "off" (see external_brake_observer).
@@ -3554,14 +3557,29 @@ class ExternalBrakeObserver:
             return
         if self.steer_at and not self._steered and n >= self.steer_at:
             self._steered = True
+            # An external CLI cannot take a mid-run message, but a steer that lives only in
+            # the event log changes nothing. When the manager supplies a queue channel the
+            # steer is persisted on the task and reaches the next segment. No capability is
+            # granted: this is the same goal/steering append a manager `task steer` makes.
+            queued = False
+            if self.queue_steer is not None:
+                try:
+                    from .worker import CORE_EDIT_BRAKE_TEXT
+
+                    self.queue_steer(CORE_EDIT_BRAKE_TEXT.format(n=n))
+                    queued = True
+                except Exception:  # noqa: BLE001 -- a steer channel must never break the observer
+                    queued = False
             self.events.emit("core_edit_brake", step=r, component="supervisor", rounds=n,
                              limit=self.steer_at, injected=False,
-                             midrun_steer_supported=False, record_only=True)
+                             midrun_steer_supported=False, record_only=not queued,
+                             queued_for_next_segment=queued)
 
 
 def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backend: str,
                             events: EventLog, rounds, stop=None, goal: str = "",
-                            max_rounds: Optional[int] = None, brake_steer_delivered: bool = False):
+                            max_rounds: Optional[int] = None, brake_steer_delivered: bool = False,
+                            queue_steer=None):
     """The observer for an external backend, or None (builtin loop brakes itself; 0 = off).
 
     A config that never mentions ``[worker] core_edit_steer/core_edit_stop`` means "use the
@@ -3579,7 +3597,8 @@ def external_brake_observer(root: Path, tid: str, wt: Path, cfg: dict, *, backen
             and not max_rounds:
         return None
     return ExternalBrakeObserver(root, tid, wt, cfg, events, rounds=rounds, stop=stop, goal=goal,
-                                 max_rounds=max_rounds, brake_steer_delivered=brake_steer_delivered)
+                                 max_rounds=max_rounds, brake_steer_delivered=brake_steer_delivered,
+                                 queue_steer=queue_steer)
 
 
 def _approve_mcp_request(t: dict, question: dict, text: str, cfg: dict) -> dict:

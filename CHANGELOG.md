@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.77 — 2026-12-20
+Sixth-slice external steer upgrade: the external-brake observer's `core_edit_brake` is no longer record-only when the manager supplies a queue channel. The steer is persisted through `agentkit task steer` (goal + `steering[]`) so the next segment really receives it; the event reports `queued_for_next_segment=true` and `record_only=false` while keeping `injected=false` / `midrun_steer_supported=false` -- external CLIs still cannot take mid-run messages. With no queue channel the old honest record-only event is unchanged, and a brake steer already delivered in the episode is not queued twice. No acceptance, merge or release capability is granted. Added `tests/test_external_steer_queue.py` (failing first, then passing).
+
 ## 0.3.76 — 2026-12-20
 Sixth-slice brake fix (citail2/citail3): a resumed segment after a `AK-WORKER-NO-CORE-EDIT` stop now carries the same explicit changed-state steer a budget stop gets (`resume_steer()` / `brake_resume_steer()`), so it does not replay the same survey and re-trigger the same brake. A brake steer already delivered in the episode is carried on the task record (`brake_steer_delivered`) and is not emitted a second time across manual resume or auto-retry; a later core edit opens a new episode and can steer again. External observer records follow the same rule. No threshold, round-cap or dispatch-routing change; manual budget unchanged. Added `tests/test_brake_resume_once.py` (failing first, then passing).
 

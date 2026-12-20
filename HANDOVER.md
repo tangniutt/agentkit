@@ -5,14 +5,15 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.76**（tag `v0.3.76`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 最新版本 **0.3.77**（tag `v0.3.77`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
 - 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
 - 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
 - 第 4 片（0.3.60）已落地真实 benchmark harness 与测试；本机无真实网关凭据、Docker daemon 不可用，因此尚未产生真实运行报告，禁止用 fake-run 结果代替。
 - 第 5 片（0.3.61）已把 task-ranked code zone 接入 pack，但默认预算 0 保持关闭；真实 benchmark 报告出现前不要打开新的 default-on。
-- 队列第 6 项（低优先）已开始：advisory fast checks 已发到 0.3.63（CI run `50529611152` 全绿），short plan step 已发到 0.3.64（CI run `50535896401` Linux 3.10/3.12 均 2201 passed / 0 failed / 3 skipped，release success）；刹车 resume 后不重新触发已发到 0.3.76（真实 Linux CI 待验）；剩余 external steer record-only；「新增队列」S1.1→S4.2 已全部完成。
-- 新增队列 S1.1 已发到 0.3.65：宿主无关快照写入器 + 白名单脱敏 + 原子写，真实 Linux CI run `50557540158` 全绿（2212 passed / 3 skipped）。S1.2 已发到 0.3.66：needs-you 排序与双阈值 stale 标记，真实 Linux CI 待验。owner 的修正案 `b4a3e98` 已并入，面板交付物固定为仓库 `dashboard/` 静态站。
+- 队列第 6 项（低优先）已开始：advisory fast checks 已发到 0.3.63（CI run `50529611152` 全绿），short plan step 已发到 0.3.64（CI run `50535896401` Linux 3.10/3.12 均 2201 passed / 0 failed / 3 skipped，release success）；刹车 resume 后不重新触发已发到 0.3.76（CI run `50565230753` Linux 3.10/3.12 均 2258 passed / 0 failed / 3 skipped，全绿）；external steer 已发到 0.3.77（真实 Linux CI 待验）；原有队列 6 项全部完成，「新增队列」S1.1→S4.2 已全部完成。
+- 新增队列 S1.1 已发到 0.3.65：宿主无关快照写入器 + 白名单脱敏 + 原子写，真实 Linux CI run `50557540158` 全绿（2212 passed / 3 skipped）。S1.2 已发到 0.3.66：needs-you 排序与双阈值 stale 标记，真实 Linux CI run `50559101315` 全绿。owner 的修正案 `b4a3e98` 已并入，面板交付物固定为仓库 `dashboard/` 静态站。
+- 新增队列 S1.3–S4.1 的真实 Linux CI 依次全绿：0.3.67 `50560241277`、0.3.68 `50560410734`、0.3.69 `50560496253`、0.3.70 `50560627524`、0.3.71 `50560758548`。0.3.72 曾红（arbiter 源断言），0.3.75 `50562226343` Linux 3.10/3.12 与 release 全绿；0.3.73/0.3.74 的红是同一断言加已有竞态，0.3.75 已覆盖。
 
 ### 最近落地的关键能力（0.3.44–0.3.52）
 
@@ -74,7 +75,7 @@ pack 目前不带任务相关的代码上下文，被怀疑是长任务跑很多
 
 ### 6. [IN PROGRESS, low priority] 之后（低优先）
 
-test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI run `50535896401` 全绿。刹车 resume 后不重新触发的问题（citail2/citail3 观察到）— [DONE 0.3.76] 刹车停止后 resume 注入显式变更指令，同一 episode 的刹车提醒只发一次；未动阈值/轮次/路由。external steer 目前只是 record-only。
+test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI run `50535896401` 全绿。刹车 resume 后不重新触发的问题（citail2/citail3 观察到）— [DONE 0.3.76] 刹车停止后 resume 注入显式变更指令，同一 episode 的刹车提醒只发一次；未动阈值/轮次/路由。external steer — [DONE 0.3.77] 外部刹车提醒可经主管 queue channel 写入任务 goal/steering 供下一分段使用，仍不注入运行中外部会话、不授予任何验收/合并/发布权限。
 
 ## 工作规矩（owner 定，不要违反）
 
@@ -126,12 +127,12 @@ test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task crea
 面板不能绑死 Muse Space/主聊天：交付物为仓库 `dashboard/` 静态站 + 同目录 JSON，快照路径可配置、JSON 无 Muse 字段，"叫主管"做适配器（验收过本地 mock webhook），自建只绑 localhost/Tailscale 或 Basic Auth，S1.3 加零 Muse 运行时可移植验收。细节见 `docs/owner-dashboard-steps.md` 末尾修正案。其余设计与步骤不变。
 
 S1.1 快照写入器 — [DONE 0.3.65，CI run `50557540158` 全绿] `agentkit.dashboard_cli` 原子写 `dashboard-snapshot/v1`，白名单字段、强制 verified_by 与年龄档位，密钥/宿主路径/chat ID/goal ID 零泄漏。
-S1.2 needs-you 排序 — [DONE 0.3.66，真实 CI 待验] `awaiting_owner → awaiting_manager → stale → done`，running 与 dispatchable=false 排除；stale 子标记用 >3h/>24h，不等于 >45m/>2h 徽章。
-S1.3 静态面板 — [DONE 0.3.67，真实 CI 待验] 仓库 `dashboard/` 纯静态站读同目录快照，`?snapshot=` 可配；年龄/verified_by 取自快照、徽章三档与已落地链条带齐备，手机视口截图与干净目录 http.server 可移植验收通过。
-S1.4 叫主管适配器 — [DONE 0.3.68，真实 CI 待验] 固定 payload 经 webhook/outbox/Muse 桥分发，桥只绑 loopback；浏览器真点击过本地 mock webhook，重复点击被拦、失败有提示。
-S2.1 重复文件检测 — [DONE 0.3.69，真实 CI 待验] 近 24h 活跃片改动路径重叠 → 一条 `duplicate_work` 提醒，proxy 标记，只提醒不改契约。
-S2.2 危险命令扫描 — [DONE 0.3.70，真实 CI 待验] 规则 ID + 脱敏片段，历史回放误报 <15%，3 次无事故降 log_only；CLI JSON 报告与全量夹具通过。
-S3.1 role_line 冻结 — [DONE 0.3.71，真实 CI 待验] 主管写 ≤120 字动词+范围，`task create --role-line` 存 `role_hash`/`contract_sha256`，改文本或契约即失效；工人不自述。
-S3.2 pack 头部注入 — [DONE 0.3.75，0.3.72 CI 红已修] `=== ROLE (manager-set) ===` 头部输出，不进 zone、零预算消耗，无 role 时 pack 不变；头部改用列表字面量，保留单一 arbiter 渲染追加点。
-S4.1 status --json v1 — [DONE 0.3.73，真实 CI 待验] `agentkit status` 输出版本化信封，白名单字段 + verified_by + 年龄，密钥/env/prompt/宿主标识零泄漏；手册预算未抬高。
-S4.2 面板换源 — [DONE 0.3.74，真实 CI 待验] `?source=status` 读 `status --json`，徽章/链条带不变，CLI 与面板 needs_you 顺序/staleness 零差异。新增队列 10 步全部完成，待逐片真实 CI 回写。
+S1.2 needs-you 排序 — [DONE 0.3.66，CI run `50559101315` 全绿] `awaiting_owner → awaiting_manager → stale → done`，running 与 dispatchable=false 排除；stale 子标记用 >3h/>24h，不等于 >45m/>2h 徽章。
+S1.3 静态面板 — [DONE 0.3.67，CI run `50560241277` 全绿] 仓库 `dashboard/` 纯静态站读同目录快照，`?snapshot=` 可配；年龄/verified_by 取自快照、徽章三档与已落地链条带齐备，手机视口截图与干净目录 http.server 可移植验收通过。
+S1.4 叫主管适配器 — [DONE 0.3.68，CI run `50560410734` 全绿] 固定 payload 经 webhook/outbox/Muse 桥分发，桥只绑 loopback；浏览器真点击过本地 mock webhook，重复点击被拦、失败有提示。
+S2.1 重复文件检测 — [DONE 0.3.69，CI run `50560496253` 全绿] 近 24h 活跃片改动路径重叠 → 一条 `duplicate_work` 提醒，proxy 标记，只提醒不改契约。
+S2.2 危险命令扫描 — [DONE 0.3.70，CI run `50560627524` 全绿] 规则 ID + 脱敏片段，历史回放误报 <15%，3 次无事故降 log_only；CLI JSON 报告与全量夹具通过。
+S3.1 role_line 冻结 — [DONE 0.3.71，CI run `50560758548` 全绿] 主管写 ≤120 字动词+范围，`task create --role-line` 存 `role_hash`/`contract_sha256`，改文本或契约即失效；工人不自述。
+S3.2 pack 头部注入 — [DONE 0.3.75，CI run `50562226343` 全绿；0.3.72 CI 红已修] `=== ROLE (manager-set) ===` 头部输出，不进 zone、零预算消耗，无 role 时 pack 不变；头部改用列表字面量，保留单一 arbiter 渲染追加点。
+S4.1 status --json v1 — [DONE 0.3.73，CI run `50561868527` 红；0.3.75 已覆盖] `agentkit status` 输出版本化信封，白名单字段 + verified_by + 年龄，密钥/env/prompt/宿主标识零泄漏；手册预算未抬高。
+S4.2 面板换源 — [DONE 0.3.74，CI run `50562040167` 红；0.3.75 已覆盖] `?source=status` 读 `status --json`，徽章/链条带不变，CLI 与面板 needs_you 顺序/staleness 零差异。新增队列 10 步全部完成，真实 CI 已逐片回写。
