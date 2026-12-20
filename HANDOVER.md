@@ -165,7 +165,7 @@ sharpen 在确认之前：其新增需求会在复述时摊给 owner 批准；
    →不可变意图记录；sharpen/spec 步走强模型，每步 token 成本入账。
 4. [DONE 0.3.82 — 默认关；集成检查未进沙箱] to-spec（按复杂度条件触发）→ to-tickets 契约图规划器
    +确定性预检（依赖无环、写冲突、每票验收）+组级集成验收。
-5. 实施短板：create-verification-skill（项目验证脚本，补 pytest 单腿）、
+5. [DONE 0.3.83 — 默认关；脚本 30s 超时、handoff/v2 消费者未切换] 实施短板：create-verification-skill（项目验证脚本，补 pytest 单腿）、
    tdd 证据机制（旧代码红且原因对、新代码绿、记录证据）、handoff 标准化。
 6. 复盘闭环：correct 机制化（错误类出现两次→结构性守卫任务，文档最后）、
    retro 产出假设不产出记忆、no-prose 盲测消融；架构扫描等 benchmark 后。

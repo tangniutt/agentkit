@@ -102,6 +102,8 @@ ERRORS: dict = {
     "AK-RELEASE": ("release operation failed", "agentkit release plan"),
     "AK-RELEASE-HASH": ("artifact or manifest invalid", "restore or rebuild artifacts"),
     "AK-RUN-INTERRUPTED": ("run/verify interrupted; child process group killed", "retry; raise --timeout if needed"),
+    "AK-SCRIPT-DETECT": ("no verification legs detected in the repo (script store --detect)",
+                         "write the verification script yourself: agentkit script store NAME --file F --purpose P"),
     "AK-SCRIPT-NAME": ("invalid script name", "lowercase letters, digits, _ or -, up to 48 chars, starting with a letter"),
     "AK-LINT": ("dispatch lint refused the brief ([tasks] lint = \"refuse\")", "add the missing parts named in why"),
     "AK-PLAN": ("plan or slice missing, malformed, or in the wrong state", "agentkit plan show ID"),

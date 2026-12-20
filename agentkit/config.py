@@ -287,7 +287,11 @@ _RULES = {
               # Zero-change self-exit guard: automatic resumes after a run that changed no file
               # and failed its check; 0 disables it (the cap is structural, never a loop).
               "zero_change_resumes": ("nonnegative_int", "an integer >= 0"),
-              "min_free_mb": ("nonnegative_int", "an integer >= 0")},
+              "min_free_mb": ("nonnegative_int", "an integer >= 0"),
+              # Upgrade queue item 5, both off by default: TDD red/green evidence on verify, and
+              # the handoff/v2 normaliser at the report/snapshot producers.
+              "tdd_evidence": ("bool", "a boolean"),
+              "handoff_v2": ("bool", "a boolean")},
     "worker": {"supervisor_enabled": ("bool", "a boolean"),
                # One-pipeline zero-edit brake: tool calls without a file edit before the single
                # steering reminder; 0 disables it (the token-burn no-progress guard is untouched).

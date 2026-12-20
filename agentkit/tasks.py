@@ -1749,9 +1749,15 @@ def create(ctx: Ctx, a, **extra) -> dict:
         hash_goal += "\n" + json.dumps([skills_meta, docs_meta], sort_keys=True)
     if intent_ref:
         hash_goal += "\nintent:" + intent_ref["sha256"]
+    # Queue item 5b: TDD red/green evidence, frozen into the acceptance criteria only when on.
+    tdd = bool(getattr(a, "tdd", False)) or (cfg.get("tasks") or {}).get("tdd_evidence") is True
+    if tdd:
+        hash_goal += "\ntdd"
     h = content_hash(hash_goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs, effort or "")
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
+    if tdd:
+        acceptance["tdd"] = True
     from . import acceptance as ACC
 
     bad_check = ACC.check_references_main_repo(list(a.check or []), str(root))
@@ -2568,6 +2574,14 @@ def _write_evidence(root: Path, t: dict, wt: Path, changes: dict, checks: list, 
             if hashes:
                 c["log_sha256"] = hashes
         receipt_checks.append(c)
+    for item in ((report.get("tdd") or {}).get("red") or []) if isinstance(report.get("tdd"), dict) else []:
+        c = {"phase": "tdd_red", **item}  # queue item 5b: the red evidence, with its log hashes
+        if c.get("log"):
+            hashes = {s: hashlib.sha256(p.read_bytes()).hexdigest() for s in ("stdout", "stderr")
+                      if (p := root / ".agentkit" / "logs" / f"{c['log']}.{s}.log").is_file()}
+            if hashes:
+                c["log_sha256"] = hashes
+        receipt_checks.append(c)
     diff_hash = _diff_sha256(wt, changes)
     env_hash = _environment_sha256(root)
     receipt_id = "er_" + sha256({"task": t["id"], "diff": diff_hash, "acceptance": acceptance_hash,
@@ -2884,6 +2898,10 @@ def verify_task(root: Path, tid: str) -> dict:
     baseline_checks = []
     clean_kind = None
     baseline_required = bool((t.get("acceptance") or {}).get("baseline_must_fail", True))
+    from . import tdd as TDD
+
+    tdd_on = TDD.enabled(t)
+    tdd_red, tdd_overlay = [], []
     try:
         if static_flags:
             # A path that can alter how checks are interpreted changed: refuse to execute the
@@ -2914,6 +2932,28 @@ def verify_task(root: Path, tid: str) -> dict:
                     _git(clean, "clean", "-fdx")
                 else:
                     _materialize_tree(root, base, clean, tmp / "verify-index", reset=True)
+            if tdd_on and t.get("checks"):
+                # Queue item 5b: the red half of the TDD evidence. Reuse the baseline run when the
+                # diff has no test file; else lay only the changed test files over the base and run
+                # the same checks with the same runner/env/jail once more, then reset the tree.
+                tdd_overlay = TDD.overlay_paths(changes, V._TEST_PATH)
+                if tdd_overlay or not baseline_checks:
+                    for rel in tdd_overlay:
+                        src, dst = wt / rel, clean / rel
+                        if src.is_file():
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            if dst.exists() or dst.is_symlink():
+                                dst.unlink()
+                            shutil.copy2(src, dst)
+                    V.link_declared(root, clean, declared)
+                    tdd_red = V.run_checks(t.get("checks") or [], clean, timeout, log_dir, env=env, prefix=jail)
+                    if clean_kind == "worktree":
+                        _git(clean, "reset", "--hard", base)
+                        _git(clean, "clean", "-fdx")
+                    else:
+                        _materialize_tree(root, base, clean, tmp / "verify-index", reset=True)
+                else:
+                    tdd_red = baseline_checks
             for rel, st in changes.items():
                 src, dst = wt / rel, clean / rel
                 if st == "D":
@@ -2958,6 +2998,13 @@ def verify_task(root: Path, tid: str) -> dict:
         extra = sorted(p for p in changes if any(p == d or (d.endswith("/") and p.startswith(d)) for ds in deps_snapshot.values() for d in ds))
         if extra and not any(f["flag"] == "check_script_modified" for f in flags):
             flags.append({"flag": "check_script_modified", "paths": extra[:3]})
+        if tdd_on:
+            tdd_ev = (TDD.evidence(tdd_red, checks, root / ".agentkit" / "logs",
+                                   TDD.targets(changes, t.get("checks") or [], V._TEST_PATH),
+                                   tdd_overlay, reused=not tdd_overlay)
+                      if t.get("checks") else TDD.skipped("no acceptance checks"))
+            if tdd_ev["result"] != "ok":  # fail closed: no right-reason red + green, no clean pass
+                flags.append({"flag": "tdd_evidence", "paths": [], "why": tdd_ev["result"]})
         if verdict == "pass" and flags:
             verdict = "needs_review"
     t = load(root, tid)
@@ -2990,6 +3037,8 @@ def verify_task(root: Path, tid: str) -> dict:
         report["stopped"] = t["stopped"]
     if t.get("effort"):
         report["effort"] = t["effort"]
+    if tdd_on:
+        report["tdd"] = TDD.skipped("check-influencing path changed") if static_flags else tdd_ev
     if isinstance(t.get("route"), dict):
         # Local telemetry: tier + rule, and the task's tokens only when actually counted (> 0).
         # An uncounted run reports None, never an estimated 0.
@@ -3038,6 +3087,10 @@ def verify_task(root: Path, tid: str) -> dict:
         if t.get("resets_at"):
             report["error"]["resets_at"] = t["resets_at"]
     report["handover"] = _handover(root, t, verdict, changes, checks)
+    from . import handoff as HO
+
+    if HO.enabled(cfg):  # queue item 5c: one handoff/v2 record beside the seven fields (off = absent)
+        report["handoff_v2"] = HO.normalize(report, task={**t, "verdict": verdict})
     # C-26 WP0: read the gateway ledger for this task, or say honestly that it cannot be measured.
     # Disabled [usage] adds no key at all (report.json stays byte-identical to pre-WP0).
     from .config import usage_settings

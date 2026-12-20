@@ -170,8 +170,23 @@ def retry_snapshot(t: dict, wt: Path, d: Path, cap: int) -> Optional[dict]:
     snap = S.build(t, worktree=Path(wt), report=report, manifest=manifest, max_tokens=int(cap))
     if not snap.get("text"):
         return None
+    if _handoff_v2_on(Path(d)):  # queue item 5c: same normaliser as report.json (off = absent)
+        from . import handoff as HO
+
+        snap["handoff_v2"] = HO.normalize(snap, task=t)
     S.write(Path(d), snap)
     return snap
+
+
+def _handoff_v2_on(d: Path) -> bool:
+    """``[tasks] handoff_v2`` for the repo owning task dir ``<root>/.agentkit/tasks/<id>``."""
+    try:
+        from .config import load_config
+        from .handoff import enabled
+
+        return enabled(load_config(Path(d).resolve().parents[2]))
+    except Exception:  # noqa: BLE001 -- a snapshot must never break a retry; off on any doubt
+        return False
 
 
 def render_snapshot(snapshot: Optional[dict], *, max_tokens: int = 0) -> str:

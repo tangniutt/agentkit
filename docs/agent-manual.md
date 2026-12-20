@@ -6,7 +6,7 @@ AgentKit: frugal coding tools + verified cheap worker; one JSON line {ok,data,er
 
 Global options: --budget N=2000, --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1650 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4962 tokens).
+JSON form: `agentkit manual` (overview, ~1649 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4963 tokens).
 
 ## Quick start (supervisor)
 
@@ -569,6 +569,7 @@ dispatch
 | `--role-line` | str |  | manager role |
 | `--intent` | str |  | intent |
 | `--allow-baseline-pass` | bool |  | base ok |
+| `--tdd` | bool |  | red/green |
 | `--allow` | str |  | repeatable; paths |
 | `--attach` | str |  | repeatable; image |
 | `--skill` | str |  | repeatable; skill |
@@ -579,16 +580,16 @@ dispatch
 | `--script` | str |  | repeatable; script |
 | `--memory` | str |  | repeatable; mem id |
 | `--memory-category` | str |  | repeatable; mem cat |
-| `--reviewer` | str |  | reviewer |
+| `--reviewer` | str |  |  |
 | `--budget-tokens` | int |  | N |
 | `--budget-usd` | float |  | N |
 | `--budget-minutes` | float |  | N |
 | `--max-rounds` | int |  | cap |
-| `--effort` | str |  | effort |
+| `--effort` | str |  |  |
 | `--usage-token` | str |  | token |
-| `--tier` | str |  | tier |
-| `--model` | str |  | model |
-| `--backend` | str | `builtin` | backend |
+| `--tier` | str |  |  |
+| `--model` | str |  |  |
+| `--backend` | str | `builtin` |  |
 | `--fresh` | bool |  | no dedupe |
 
 - **Output `data`:** `id,status,deduped,budget,language,warn?,fast?`
@@ -1436,20 +1437,21 @@ run fixtures, no store
 
 ### `agentkit script store`
 
-verify, then register
+verify+register
 
 | arg | type | default | notes |
 |---|---|---|---|
 | `name` | str |  |  |
-| `--file` | str |  | required; script source (.py) |
-| `--purpose` | str |  | required; what it does; why it is deterministic |
+| `--file` | str |  | script source (.py) |
+| `--detect` | bool |  | generate verify legs from repo |
+| `--purpose` | str |  | what it does; why it is deterministic |
 | `--input` | str |  | repeatable; input field NAME[:desc], repeatable |
 | `--output` | str |  | repeatable; output field NAME[:desc], repeatable |
 | `--from` | str |  | repeatable; source task id, repeatable |
 | `--fixtures` | str |  | fixture directory (default: ./fixtures next to the source) |
 
 - **Output `data`:** `name,status,stored`
-- **Errors:** `AK-SCRIPT-SECRET` (script looks like it handles credentials)
+- **Errors:** `AK-SCRIPT-SECRET` (script looks like it handles credentials), `AK-SCRIPT-DETECT` (no verification legs detected in the repo (script store --detect))
 - **Side effects:** exec, state
 - **Example:** `agentkit script store h --file h.py --purpose p`
 

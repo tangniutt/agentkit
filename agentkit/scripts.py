@@ -436,15 +436,38 @@ def _write_script(root, name: str, script: str, meta: dict, fixtures: list) -> N
     write_meta(root, name, meta)
 
 
+def _detected(ctx, name: str) -> tuple:
+    """Queue item 5a: (script, fixtures, legs) generated from the repo's own declarations."""
+    from . import verifyskill as VS
+
+    legs = VS.detect(ctx.root)
+    if not legs:
+        raise AKError("no verification legs detected",
+                      "none of Makefile / package.json / pyproject.toml / setup.cfg / go.mod / Cargo.toml "
+                      "declares lint, typecheck, build, test or smoke",
+                      f"write the script yourself: agentkit script store {name} --file F --purpose P",
+                      code="AK-SCRIPT-DETECT")
+    return VS.render_script(legs), VS.fixtures(legs), legs
+
+
 def _store(ctx, a) -> Result:
     name = check_name(a.name)
-    src = ctx.resolve(a.file)
-    if not src.is_file():
-        raise AKError(f"script file not found: {a.file}", "pass --file with the script source", "agentkit script store --help",
-                      code="AK-PATH")
-    script = src.read_text(encoding="utf-8")
-    fixtures = _load_fixtures(Path(ctx.resolve(a.fixtures))) if getattr(a, "fixtures", None) \
-        else _load_fixtures(src.parent)
+    legs = None
+    if getattr(a, "detect", False):
+        script, fixtures, legs = _detected(ctx, name)
+        if not str(a.purpose or "").strip():
+            a.purpose = "project verification legs detected from the repo: " + ",".join(x["leg"] for x in legs)
+    else:
+        if not getattr(a, "file", None):
+            raise AKError("script source is required", "pass --file with the script source, or --detect",
+                          "agentkit script store --help", code="AK-USAGE")
+        src = ctx.resolve(a.file)
+        if not src.is_file():
+            raise AKError(f"script file not found: {a.file}", "pass --file with the script source", "agentkit script store --help",
+                          code="AK-PATH")
+        script = src.read_text(encoding="utf-8")
+        fixtures = _load_fixtures(Path(ctx.resolve(a.fixtures))) if getattr(a, "fixtures", None) \
+            else _load_fixtures(src.parent)
     meta = {
         "name": name,
         "purpose": str(a.purpose or "").strip(),
@@ -473,6 +496,8 @@ def _store(ctx, a) -> Result:
     sha = _sha(script)
     meta.update({"status": "verified", "verified_at": _now(), "verified_sha": sha,
                  "fixtures": [{"name": f["name"], "kind": f.get("kind", "success"), "edge": bool(f.get("edge"))} for f in fixtures]})
+    if legs is not None:
+        meta.update({"kind": "verification", "legs": legs, "skill_doc": "SKILL.md"})
     with _lock(ctx.root):
         sd = script_dir(ctx.root, name)
         if meta_exists(ctx.root, name):
@@ -483,9 +508,16 @@ def _store(ctx, a) -> Result:
         _write_script(ctx.root, name, script, meta, fixtures)
         _record_origin(ctx, meta)              # step 3: born provisional when a source task wrote it
         _trusted_put(ctx.root, name, sha)      # hash source outside the script dir
-    return Result({"name": name, "status": "verified", "stored": True, "verified_at": meta["verified_at"],
-                   "fixtures": len(fixtures), "path": ctx.rel(sd / "script.py"),
-                   "next": f"agentkit script run {name} --input '{{}}'"}, )
+        if legs is not None:
+            from . import verifyskill as VS
+
+            atomic_write(sd / "SKILL.md", VS.skill_doc(name, legs).encode("utf-8"))
+    out = {"name": name, "status": "verified", "stored": True, "verified_at": meta["verified_at"],
+           "fixtures": len(fixtures), "path": ctx.rel(sd / "script.py"),
+           "next": f"agentkit script run {name} --input '{{}}'"}
+    if legs is not None:
+        out.update({"legs": [x["leg"] for x in legs], "skill": ctx.rel(sd / "SKILL.md")})
+    return Result(out)
 
 
 def _edit(ctx, a) -> Result:

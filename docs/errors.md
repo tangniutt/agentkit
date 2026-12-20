@@ -71,6 +71,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-RELEASE-HASH` | artifact or manifest invalid | restore or rebuild artifacts |
 | `AK-INTERNAL` | bug in agentkit (uncaught exception) | agentkit debug-bundle RUN and attach it to an issue |
 | `AK-RUN-INTERRUPTED` | run/verify interrupted; child process group killed | retry; raise --timeout if needed |
+| `AK-SCRIPT-DETECT` | no verification legs detected in the repo (script store --detect) | write the verification script yourself: agentkit script store NAME --file F --purpose P |
 | `AK-SCRIPT-NAME` | invalid script name | lowercase letters, digits, _ or -, up to 48 chars, starting with a letter |
 | `AK-LINT` | dispatch lint refused the brief ([tasks] lint = "refuse") | add the missing parts named in why |
 | `AK-CHECK-MAIN-REPO` | acceptance check references the main repo root path | checks run against the task worktree: use relative paths |
