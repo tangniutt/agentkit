@@ -157,7 +157,7 @@ sharpen 在确认之前：其新增需求会在复述时摊给 owner 批准；
   禁止用工人自报代替。试点结果永远 incomplete，不冒充正式 benchmark。
 
 ### 后续（每项默认关，benchmark 分臂证明价值才开）
-1. 五档路由 Direct/Investigate/Clarify/Plan/Design + 遥测；
+1. [DONE 0.3.79 — 默认关、只记录；真实分臂数据待 owner 网关/Docker] 五档路由 Direct/Investigate/Clarify/Plan/Design + 遥测；
    benchmark 臂算力匹配，用独立 oracle 不用自家验收门自证。
 2. SKILL.md seat 元数据，调度器强制主管 skill 不进工人包；
    工人最多挂一个程序 skill，skills zone 实际 200-400 tok（1200 是天花板）。

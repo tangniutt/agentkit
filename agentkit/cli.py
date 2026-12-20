@@ -438,6 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="backfill (default): harvest every terminal verified task into the corpus")
     evl.add_argument("--corpus", metavar="FILE", help="corpus file to merge into (default: eval/corpus_real.json)")
 
+    rt = sub.add_parser("route", help="5-tier brief route")
+    rt.add_argument("brief", nargs="+", help="task brief text")
+
     stt = sub.add_parser("status", help="owner status")
     stt.add_argument("--json", action="store_true", help="JSON")
 
@@ -575,6 +578,7 @@ def _handlers():
         "logs": _diag("cmd_logs"), "uninstall": _uninstall, "debug-bundle": _diag("cmd_debug_bundle"), "feedback": _diag("cmd_feedback"),
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
         "status": _status_cmd,
+        "route": _route_cmd,
         "script": _script,
         "pack": _pack_cmd,
         "plan": _plan_cmd,
@@ -583,6 +587,12 @@ def _handlers():
         "eval": _eval_cmd,
         "tools": _tools_cmd,
     }
+
+
+def _route_cmd(ctx, a):
+    from . import tiers
+
+    return tiers.cmd_route(ctx, a)
 
 
 def _status_cmd(ctx, a):

@@ -377,6 +377,9 @@ _RULES = {
                  "records": ("language_tag", 'a language tag such as "en" or "zh"')},
     # C-26 WP3: manager-side MCP server schema profile. "full" is the pre-0.3.0 behavior.
     "mcp_server": {"profile": ("mcp_profile", 'one of full|core')},
+    # Upgrade queue item 1: five-tier brief routing, record-only, off by default. Only the switch is
+    # validated here; [routing] profiles (model routing for goals) keeps its own checks.
+    "routing": {"enabled": ("bool", "a boolean")},
     # C-26 WP0: per-task gateway accounting. Off by default; the DB is opened read-only, never created.
     "usage": {"enabled": ("bool", "a boolean"),
               "gateway_db": ("string", "a string (path to the new-api SQLite database)")},

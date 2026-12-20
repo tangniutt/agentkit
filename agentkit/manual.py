@@ -229,6 +229,8 @@ SPEC: dict = {
                 "ex": "agentkit release plan"},
     "manual": {"do": "this manual", "out": "overview | commands{path:detail}", "err": [], "fx": ["ro"], "ex": "agentkit manual task create"},
     "status": {"do": "owner", "out": "v1", "err": [], "fx": ["ro"], "ex": "agentkit status"},
+    "route": {"do": "5-tier route", "out": "tier,rule,reason", "err": [], "fx": ["ro"],
+              "ex": "agentkit route 'fix a.py'"},
     "goal create": {"do": "bounded Goal", "out": "id,task_id,status",
                     "err": ["AK-USAGE", "AK-TASK-STATE"], "fx": ["tokens", "net", "exec", "state"],
                     "ex": "agentkit goal create x"},
@@ -285,7 +287,7 @@ QUICK_START = [
 
 MODES = {
     "direct": "you read/edit/run; your tokens.",
-    "delegate": "task create: cheap worker spends tokens; you pay ~200-600.",
+    "delegate": "task create: cheap worker; you pay ~200-600.",
     "hybrid": "hard part direct, rest delegated.",
     "group": "group create: parallel subtasks.",
 }
@@ -293,11 +295,11 @@ MODES = {
 SAFETY = [
     "keys: env var NAME only; values never printed",
     "feedback drafts (posted:false); ask first",
-    "uninstall is dry-run unless --yes; never touches source or history",
+    "uninstall: dry-run unless --yes; source untouched",
     "workers cannot commit/push; you merge",
     "scripts: --script grant; unverified refused",
-    "money: --budget-tokens/usd/minutes; usd needs --price-in/out",
-    "language: chat=user; records English; task create --goal-summary-en",
+    "money: --budget-*; usd needs --price-in/out",
+    "language: chat=user; records English; --goal-summary-en",
     "decision: off; advisory",
 ]
 
@@ -305,7 +307,7 @@ RECOVER = ["AK-MODEL-NONE", "AK-MODEL-KEYENV", "AK-MODEL-AUTH", "AK-MODEL-429", 
            "AK-VERIFY-INVALID", "AK-VERIFY-SUSPICIOUS", "AK-BUDGET", "AK-WORKER-STUCK", "AK-TASK-INTERRUPTED",
            "AK-TOOL-EDIT-NOMATCH", "AK-RUN-DENIED", "AK-GROUP-STATE", "AK-INTERNAL"]
 
-COMPRESSION = ("C-08: run/check output filtered (data.filtered); error/fail/assert lines kept; "
+COMPRESSION = ("run/check output filtered; error/fail/assert lines kept; "
                "raw: logs RUN --raw; repeats -> same_as_turn.")
 
 NOTATION = "err: minus AK-; args name[:type], [--x] flag, ? opt, * zero+, + one+, =default, ! req, [r] repeat"
@@ -424,8 +426,9 @@ def compact_detail(path: str, entry) -> dict:
     # Slice 4 added `group check` to the index; clipping output keys from 38 to 34 chars pays for
     # it inside the hard 5000-token cap (the full key list stays in `agentkit manual <cmd>`).
     # WP6 decision seats cost the manual ~10 tokens; clipping to 32 pays for them without raising
-    # either cap (full < 5000, overview < 1900) -- trim, never raise.
-    d["out"] = short(d["out"], 30)
+    # either cap (full < 5000, overview < 1900) -- trim, never raise. Upgrade-queue item 1
+    # (`route`) clipped it to 28 for the same reason.
+    d["out"] = short(d["out"], 28)
     args = [compact_arg(x) for x in d["args"]]
     # A high-arity command cannot spell every grant flag in the ~180-token full manual and still fit
     # its 5000-token cap; the compact row names the count and the detail views list them all.
@@ -491,8 +494,8 @@ def short(text: str, n: int = 64) -> str:
 def overview(tree: Optional[dict] = None) -> dict:
     tree = tree or walk()
     return {
-        "about": "AgentKit: token-frugal coding tools + verified cheap worker; one JSON line {ok,data,error,truncated,next}.",
-        "globals": "--budget N (default 2000), --human, --root DIR",
+        "about": "AgentKit: frugal coding tools + verified cheap worker; one JSON line {ok,data,error,truncated,next}.",
+        "globals": "--budget N=2000, --human, --root DIR",
         "quick_start": QUICK_START,
         "modes": MODES,
         "safety": SAFETY,

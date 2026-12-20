@@ -25,6 +25,13 @@ Usage::
     --backend builtin --model gw --base-url http://127.0.0.1:3000/v1 \
     --model-id MODEL_ID --key-env GW_KEY --gateway-db /var/lib/new-api/one-api.db \
     --evaluate --run-id ak-swelite-001 --out /tmp/sl-real.json
+
+  # benchmark arms (upgrade queue item 1): same selection, same compute per run, tagged by arm;
+  # resolved still only from the official evaluator (the independent oracle)
+  python -m eval.swebench_lite_bench --real ... --arm baseline --arm-token-budget 400000 --out a.json
+  python -m eval.swebench_lite_bench --real ... --arm routed --arm-token-budget 400000 \
+    --arm-config $'[routing]\nenabled = true' --out b.json
+  python -m eval.swebench_lite_bench compare a.json b.json --out arms.json
 """
 from __future__ import annotations
 
@@ -92,6 +99,10 @@ class TokenReconciliationError(BenchError):
 # Only the official SWE-bench evaluator may set ``resolved``. A worker verdict, a pilot or a
 # missing evaluation leaves it unmeasured.
 RESOLVED_BY = "swebench-evaluator"
+
+
+# Arm names are labels in report/predictions paths: short, filesystem-safe.
+ARM_RE = r"^[a-z][a-z0-9_-]{0,31}$"
 
 
 # ------------------------------------------------------------------ corpus / selection
@@ -255,7 +266,7 @@ def official_resolved(rec: dict):
 
 
 def summarize(records: list, *, expected_instances: int, expected_trials: int = TRIALS,
-              pilot: bool = False) -> dict:
+              pilot: bool = False, arm_token_budget: Optional[int] = None) -> dict:
     """Aggregate runs without ever treating unmeasured tokens or resolution as zero."""
     reconcile_tokens(records)
     per_instance = {}
@@ -275,7 +286,7 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
         if usage_tokens(r.get("usage")) is None:
             reasons.append({"instance": r.get("instance"), "trial": r.get("trial"),
                             "reason": (r.get("usage") or {}).get("reason", "unmeasured")})
-    return {
+    out = {
         "runs": len(records),
         "expected_runs": expected_runs,
         "instances": len(per_instance),
@@ -300,6 +311,16 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
                     and len(measured) == expected_runs else "incomplete")),
         **({"pilot": True, "reason": "pilot"} if pilot else {}),
     }
+    if arm_token_budget is not None:
+        # Compute matching: a measured run above the shared per-run cap breaks the comparison;
+        # an unmeasured run cannot prove it stayed inside, so it is counted separately.
+        over = [f"{r.get('instance')}#t{r.get('trial')}" for r in records
+                if (usage_tokens(r.get("usage")) or 0) > arm_token_budget]
+        out["compute"] = {"token_budget_per_run": int(arm_token_budget),
+                          "over_budget_runs": over,
+                          "unverified_runs": len(records) - len(measured),
+                          "matched": not over and len(measured) == len(records)}
+    return out
 
 
 def _infra_by_kind(records: list) -> dict:
@@ -321,9 +342,11 @@ def _is_infra(reason: str) -> bool:
 
 def real_config(backend: str, model: str, *, base_url="", model_id="", key_env="",
                 worker_config="", gateway_db="", sandbox_mode="policy",
-                context=None, price_in=0.0, price_out=0.0) -> str:
+                context=None, price_in=0.0, price_out=0.0, arm_config="") -> str:
     """The per-task config. Token metering is enabled only when a gateway DB is supplied."""
     text = (worker_config or "").rstrip()
+    if arm_config:
+        text = (text + "\n\n" if text else "") + arm_config.strip()
     if backend == "builtin":
         if not base_url or not model_id:
             raise BenchError("real builtin runs need --base-url and --model-id")
@@ -492,19 +515,23 @@ def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, 
                  backend: str, model: str, base_url: str, model_id: str, key_env: str,
                  worker_config: str, gateway_db: str, usage_prefix: str,
                  budget_minutes: float, timeout: float, sandbox_mode: str,
-                 context=None, price_in=0.0, price_out=0.0) -> dict:
+                 context=None, price_in=0.0, price_out=0.0, arm: str = "",
+                 arm_token_budget: Optional[int] = None, arm_config: str = "") -> dict:
     """One real trial. Spends quota; all failures are recorded, never silently skipped."""
     rec = {"instance": str(instance["instance_id"]), "repo": str(instance["repo"]),
            "trial": int(trial), "mode": "real", "backend": backend, "model": model,
            "verdict": None, "worker_pass": False, "infra": False,
            "usage": {"source": UNMEASURED, "reason": "run did not reach a metered report"},
            "patch_file": None, "patch_bytes": 0, "error": None}
+    if arm:
+        rec["arm"] = arm
     try:
         root = prepare_repo(instance, repos_dir=repos_dir, workdir=workdir, trial=trial)
         cfg = real_config(backend, model, base_url=base_url, model_id=model_id,
                           key_env=key_env, worker_config=worker_config,
                           gateway_db=gateway_db, sandbox_mode=sandbox_mode,
-                          context=context, price_in=price_in, price_out=price_out)
+                          context=context, price_in=price_in, price_out=price_out,
+                          arm_config=arm_config)
         (root / ".agentkit").mkdir(exist_ok=True)
         (root / ".agentkit" / "config.toml").write_text(cfg, encoding="utf-8")
         trial_home = Path(home) / f"t{trial}"
@@ -520,6 +547,8 @@ def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, 
                "--budget-minutes", str(budget_minutes), "--allow-baseline-pass"]
         if token:
             cmd += ["--usage-token", token]
+        if arm_token_budget:
+            cmd += ["--budget-tokens", str(int(arm_token_budget))]
         started = time.monotonic()
         created = host(*cmd)
         if not created.get("ok"):
@@ -660,6 +689,90 @@ def evaluate_trial(predictions_path: Path, *, run_id: str, eval_dir: Path, datas
     return {"ok": True, "run_id": run_id, "results_path": str(result_path), "resolved": resolved}
 
 
+# ------------------------------------------------------------------ arms (compute matched)
+
+
+def arm_block(name: str, *, token_budget: Optional[int], minutes: float, timeout: float,
+              arm_config: str = "") -> dict:
+    """The arm declaration a report carries. Every arm of one comparison must declare the same
+    compute; the oracle is always the official evaluator, never the AgentKit acceptance gate."""
+    import re as _re
+    if not _re.match(ARM_RE, name or ""):
+        raise BenchError(f"--arm must match {ARM_RE}, got {name!r}")
+    if not token_budget or token_budget <= 0:
+        raise BenchError("--arm needs --arm-token-budget N > 0: arms are compared at equal compute")
+    if minutes <= 0:
+        raise BenchError("--arm needs --budget-minutes > 0: arms are compared at equal compute")
+    return {"name": name,
+            "compute": {"token_budget_per_run": int(token_budget),
+                        "minutes_per_run": float(minutes), "timeout_s": float(timeout)},
+            "oracle": RESOLVED_BY,
+            "config_sha256": _sha256_bytes((arm_config or "").strip().encode("utf-8"))}
+
+
+def compare_arms(reports: list) -> dict:
+    """Compare arm reports. Refuses (BenchError) anything that is not a like-for-like run:
+    different selection, trials or compute. Resolution is read only through official_resolved,
+    so a worker verdict or a self-acceptance pass can never count for an arm."""
+    if len(reports) < 2:
+        raise BenchError("compare needs at least two arm reports")
+    arms = []
+    for i, rep in enumerate(reports):
+        arm = rep.get("arm") if isinstance(rep, dict) else None
+        if not isinstance(arm, dict) or not arm.get("name"):
+            raise BenchError(f"report[{i}] has no arm block; run it with --arm")
+        if arm.get("oracle") != RESOLVED_BY:
+            raise BenchError(f"arm {arm.get('name')!r} oracle is {arm.get('oracle')!r}; "
+                             f"only {RESOLVED_BY!r} may resolve a run")
+        arms.append(arm)
+    names = [a["name"] for a in arms]
+    if len(set(names)) != len(names):
+        raise BenchError(f"duplicate arm names: {names}")
+    first = reports[0]
+    key = lambda r: (r.get("instances_sha256"), r.get("selection_seed"), r.get("trials"),
+                     [x.get("instance_id") for x in r.get("selected") or []])
+    for rep, arm in zip(reports[1:], arms[1:]):
+        if key(rep) != key(first):
+            raise BenchError(f"arm {arm['name']!r} ran a different selection/trials than {names[0]!r}")
+        if arm.get("compute") != arms[0].get("compute"):
+            raise BenchError(f"arm {arm['name']!r} compute {arm.get('compute')} != "
+                             f"{names[0]!r} compute {arms[0].get('compute')}; not compute matched")
+    rows, reasons = {}, []
+    for rep, arm in zip(reports, arms):
+        records = rep.get("records") or []
+        summary = summarize(records, expected_instances=len(rep.get("selected") or []),
+                            expected_trials=int(rep.get("trials") or TRIALS),
+                            pilot=bool(rep.get("pilot")),
+                            arm_token_budget=arm["compute"]["token_budget_per_run"])
+        rows[arm["name"]] = {k: summary[k] for k in ("runs", "evaluated", "resolved", "resolve_rate",
+                                                     "tokens", "compute", "status",
+                                                     "infra_excluded_runs")}
+        if summary["status"] != "complete":
+            reasons.append(f"{arm['name']}: status {summary['status']}")
+        if not summary["compute"]["matched"]:
+            reasons.append(f"{arm['name']}: compute not verified within the shared budget")
+    return {"arms": rows, "compute": arms[0]["compute"], "oracle": RESOLVED_BY,
+            "status": "comparable" if not reasons else "incomplete", "reasons": reasons}
+
+
+def compare_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="swebench_lite_bench compare",
+                                 description="compare compute-matched arm reports")
+    ap.add_argument("reports", nargs="+")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args(argv)
+    reports = []
+    for path in a.reports:
+        try:
+            reports.append(json.loads(Path(path).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            raise BenchError(f"cannot read arm report {path}: {e}") from None
+    out = compare_arms(reports)
+    write_json(a.out, out)
+    print(f"arms {', '.join(out['arms'])}: status={out['status']}; report {a.out}")
+    return 0
+
+
 # ------------------------------------------------------------------ report / CLI
 
 
@@ -671,6 +784,9 @@ def write_json(path, data: dict) -> None:
 
 
 def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["compare"]:
+        return compare_main(args[1:])
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--instances", required=True, help="SWE-bench Lite JSON/JSONL (test split)")
     ap.add_argument("--out", required=True, help="report JSON path")
@@ -709,8 +825,19 @@ def main(argv=None) -> int:
     ap.add_argument("--model-label", default="agentkit")
     ap.add_argument("--prefetch", action="store_true",
                     help="pre-clone repo mirrors and verify base commits, then stop (no model, no quota)")
-    a = ap.parse_args(argv)
+    ap.add_argument("--arm", default="",
+                    help="tag this run as one benchmark arm (requires --arm-token-budget)")
+    ap.add_argument("--arm-token-budget", type=int, default=None,
+                    help="per-run token cap shared by every arm (compute matching)")
+    ap.add_argument("--arm-config", default="", help="extra TOML that defines this arm")
+    a = ap.parse_args(args)
 
+    arm = None
+    if a.arm:
+        arm = arm_block(a.arm, token_budget=a.arm_token_budget, minutes=a.budget_minutes,
+                        timeout=a.timeout, arm_config=a.arm_config)
+    elif a.arm_token_budget is not None or a.arm_config:
+        raise BenchError("--arm-token-budget/--arm-config need --arm")
     instances = load_instances(a.instances)
     if a.pilot:
         if not PILOT_MIN_INSTANCES <= a.count <= MAX_INSTANCES:
@@ -723,6 +850,9 @@ def main(argv=None) -> int:
     trials = a.trials
     selected = select_instances(instances, count=a.count, seed=a.seed, pilot=a.pilot)
     work = Path(a.work_dir)
+    if arm:
+        # One arm's checkouts, patches and predictions never overwrite another arm's.
+        work = work / f"arm-{arm['name']}"
     work.mkdir(parents=True, exist_ok=True)
     mode = ("pilot-" if a.pilot else "") + ("real" if a.real else "dry-run")
     report = {
@@ -735,8 +865,11 @@ def main(argv=None) -> int:
     }
     if a.pilot:
         report["pilot"] = True
+    if arm:
+        report["arm"] = arm
+    arm_budget = arm["compute"]["token_budget_per_run"] if arm else None
     if a.prefetch:
-        pre = prefetch_repos(selected, Path(a.repos_dir or (work / "repos")))
+        pre = prefetch_repos(selected, Path(a.repos_dir or (Path(a.work_dir) / "repos")))
         report["prefetch"] = pre
         report["summary"] = summarize([], expected_instances=len(selected),
                                       expected_trials=trials, pilot=a.pilot)
@@ -747,7 +880,8 @@ def main(argv=None) -> int:
         return 0 if not bad else 3
     if not a.real:
         report["summary"] = summarize([], expected_instances=len(selected),
-                                      expected_trials=trials, pilot=a.pilot)
+                                      expected_trials=trials, pilot=a.pilot,
+                                      arm_token_budget=arm_budget)
         write_json(a.out, report)
         print(f"dry-run: selected {len(selected)} instances x {trials} trials; "
               f"no model, no quota; report {a.out}")
@@ -755,7 +889,7 @@ def main(argv=None) -> int:
 
     if not a.gateway_db:
         raise BenchError("real runs require --gateway-db; token measurement is mandatory")
-    repos_dir = Path(a.repos_dir or (work / "repos"))
+    repos_dir = Path(a.repos_dir or (Path(a.work_dir) / "repos"))
     home = Path(a.home or (work / "home"))
     repos_dir.mkdir(parents=True, exist_ok=True)
     home.mkdir(parents=True, exist_ok=True)
@@ -777,6 +911,8 @@ def main(argv=None) -> int:
                        "usage": {"source": UNMEASURED, "reason": "infra: repo cache not ready"},
                        "patch_file": None, "patch_bytes": 0,
                        "error": str(ready.get("error") or "prefetch did not cover this instance")}
+                if arm:
+                    rec["arm"] = arm["name"]
                 records.append(rec)
                 preds.append(predictions(instance, trial, "", a.model_label))
                 continue
@@ -784,9 +920,13 @@ def main(argv=None) -> int:
                 instance, trial, workdir=work, repos_dir=repos_dir, home=home,
                 backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
                 key_env=a.key_env, worker_config=a.worker_config, gateway_db=a.gateway_db,
-                usage_prefix=a.usage_prefix, budget_minutes=a.budget_minutes,
+                usage_prefix=(f"{a.usage_prefix}-{arm['name']}" if arm and a.usage_prefix
+                              else a.usage_prefix),
+                budget_minutes=a.budget_minutes,
                 timeout=a.timeout, sandbox_mode=a.sandbox_mode, context=a.context,
-                price_in=a.price_in, price_out=a.price_out)
+                price_in=a.price_in, price_out=a.price_out,
+                **({"arm": arm["name"], "arm_token_budget": arm_budget,
+                    "arm_config": a.arm_config} if arm else {}))
             records.append(rec)
             patch = Path(rec["patch_file"]).read_text(encoding="utf-8") if rec.get("patch_file") else ""
             preds.append(predictions(instance, trial, patch, a.model_label))
@@ -795,7 +935,8 @@ def main(argv=None) -> int:
                              encoding="utf-8")
         report[f"predictions_t{trial}"] = str(pred_path)
         if a.evaluate and docker_ok:
-            ev = evaluate_trial(pred_path, run_id=f"{a.run_id}-t{trial}", eval_dir=work,
+            ev = evaluate_trial(pred_path, run_id=(f"{a.run_id}-{arm['name']}-t{trial}" if arm
+                                                   else f"{a.run_id}-t{trial}"), eval_dir=work,
                                 dataset=a.dataset, max_workers=a.max_workers,
                                 cache_level=a.cache_level, timeout=a.eval_timeout)
         else:
@@ -805,7 +946,8 @@ def main(argv=None) -> int:
     report["records"] = records
     try:
         report["summary"] = summarize(records, expected_instances=len(selected),
-                                      expected_trials=trials, pilot=a.pilot)
+                                      expected_trials=trials, pilot=a.pilot,
+                                      arm_token_budget=arm_budget)
     except TokenReconciliationError as e:
         report["summary"] = {"status": "invalid", "error": str(e)}
         write_json(a.out, report)

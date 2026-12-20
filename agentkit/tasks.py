@@ -1850,6 +1850,11 @@ def create(ctx: Ctx, a, **extra) -> dict:
             t["dispatch_role"] = str(extra["dispatch_role"])
         if reviewer:
             t["reviewer"] = reviewer
+        # Upgrade queue item 1: five-tier route, record-only and off by default ([routing] enabled).
+        from . import tiers as TR
+
+        if TR.routing_enabled(cfg):
+            t["route"] = TR.record(goal_text)
         from . import sandbox as S
 
         smode = S.mode(cfg)
@@ -1865,6 +1870,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
         save(root, t)
         EventLog(root, tid, "task").emit("created", step=0, model=model_name or backend, backend=backend,
                                          cli_run=ctx.run_id or None)
+        if t.get("route"):
+            EventLog(root, tid, "task").emit("route", step=0, component="router", **t["route"])
     schedule(root)
     t = load(root, tid)
     # C-06: lean output. model / branch are known to the host (branch = agentkit/<id>); next goes in the envelope
@@ -1876,6 +1883,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
         out["backend"] = backend
     if t.get("effort"):
         out["effort"] = t["effort"]
+    if t.get("route"):
+        out["route"] = t["route"]["tier"]
     if mcp_grants:
         out["mcp_grants"] = [grant["server"] for grant in mcp_grants]
     if script_grants:
@@ -2956,6 +2965,11 @@ def verify_task(root: Path, tid: str) -> dict:
         report["stopped"] = t["stopped"]
     if t.get("effort"):
         report["effort"] = t["effort"]
+    if isinstance(t.get("route"), dict):
+        # Local telemetry: tier + rule, and the task's tokens only when actually counted (> 0).
+        # An uncounted run reports None, never an estimated 0.
+        report["route"] = {"tier": t["route"].get("tier"), "rule": t["route"].get("rule"),
+                           "tokens": int(t["tokens"]) if (t.get("tokens") or 0) > 0 else None}
     if t.get("max_rounds"):
         prior_rounds = int((t.get("prior") or {}).get("rounds") or 0)
         report["max_rounds"] = int(t["max_rounds"])
