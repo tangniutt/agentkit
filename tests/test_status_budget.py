@@ -40,3 +40,7 @@ def test_terminal_failed_cancelled_not_awaiting():
     assert _state({"status": "failed"}) == "failed"
     assert _state({"status": "cancelled"}) == "failed"
     assert _state({"status": "paused"}) == "awaiting_manager"  # resumable stays actionable
+
+
+def test_rejected_task_is_terminal():
+    assert _state({"status": "done", "verdict": "needs_review", "rejected": True}) == "failed"

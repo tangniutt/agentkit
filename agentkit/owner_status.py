@@ -25,6 +25,8 @@ def _state(task: dict) -> str:
     status = str(task.get("status") or "")
     if task.get("accepted"):
         return "done"  # manager accepted (landed); no longer awaiting the owner
+    if task.get("rejected"):
+        return "failed"  # owner/manager rejected; terminal, not awaiting anyone
     if status in ("done", "verifying"):
         return "done" if task.get("verdict") == "pass" else "awaiting_owner"
     if status in T.RESUMABLE:
