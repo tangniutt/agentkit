@@ -13,13 +13,18 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, owner_dashboard as OD, role_line as RL, tasks as T
-from .core import Ctx, Result
+from .core import CHARS_PER_TOKEN, Ctx, Result
 
 SCHEMA_VERSION = "status/v1"
+# The owner panel consumes the full needs_you list; the generic default budget
+# truncates it, dropping the newest items. An explicit --budget still wins.
+STATUS_BUDGET_TOKENS = 20000
 
 
 def _state(task: dict) -> str:
     status = str(task.get("status") or "")
+    if task.get("accepted"):
+        return "done"  # manager accepted (landed); no longer awaiting the owner
     if status in ("done", "verifying"):
         return "done" if task.get("verdict") == "pass" else "awaiting_owner"
     if status in T.RESUMABLE:
@@ -74,4 +79,6 @@ def build(ctx: Ctx, *, now: datetime | None = None) -> dict:
 def cmd_status(ctx: Ctx, a) -> Result:
     # The CLI has a global no-op --json flag; the owner envelope is always JSON
     # so a host cannot accidentally get a prose view of proxy data.
-    return Result(build(ctx))
+    if "--budget" in (ctx.argv or []):
+        return Result(build(ctx))  # explicit user budget wins
+    return Result(build(ctx), budget_chars=max(ctx.budget_chars, STATUS_BUDGET_TOKENS * CHARS_PER_TOKEN))
