@@ -46,6 +46,7 @@
     top.appendChild(el("span", "item-title", item.title || item.item_id));
     top.appendChild(el("span", "badge " + badgeClass(item), item.verified_by + " · " + humanAge(item.age_sec)));
     li.appendChild(top);
+    if (item.item_id) li.appendChild(el("p", "item-id", item.item_id));
     if (item.stale_reason) li.appendChild(el("p", "stale-note", "stale: " + item.stale_reason));
     if (item.context) li.appendChild(el("p", "context", item.context));
     if (withButton) {

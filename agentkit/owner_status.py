@@ -43,7 +43,7 @@ def build(ctx: Ctx, *, now: datetime | None = None) -> dict:
             "state": _state(t),
             "verified_by": "gate" if t.get("verdict") in ("pass", "reject") else "proxy",
             "observed_at": datetime.fromtimestamp(float(t.get("created") or clock.timestamp()), tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-            "title": str(t.get("id") or ""),
+            "title": str(t.get("role_line") or "") or str(t.get("id") or ""),
             # Counts, never the goal/prompt text.
             "context": f"checks={len(t.get('checks') or [])}",
             "dispatchable": _state(t) != "running",

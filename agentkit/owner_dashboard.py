@@ -32,7 +32,7 @@ OWNER_STALE_SEC = 24 * 60 * 60
 # cannot leak through an unknown key.
 _ITEM_FIELDS = (
     "item_id", "state", "verified_by", "observed_at", "age_sec", "staleness",
-    "title", "context", "dispatchable", "detail", "stale_reason",
+    "title", "context", "dispatchable", "detail", "stale_reason", "role_line",
 )
 _SENSITIVE_KEY = re.compile(
     r"(?i)(secret|token|password|passwd|credential|api[_-]?key|authorization|"
@@ -151,7 +151,14 @@ def normalize_item(raw: dict, *, now: datetime) -> dict:
     observed = parse_time(raw.get("observed_at"))
     age_sec = max(0, int((now - observed).total_seconds()))
     clean = sanitize({k: raw.get(k) for k in _ITEM_FIELDS if k in raw})
+    role_line = str(clean.get("role_line") or "").strip()
+    if role_line:
+        clean["role_line"] = role_line
+    else:
+        clean.pop("role_line", None)
+    title = role_line or str(clean.get("title") or "").strip() or item_id
     clean.update({
+        "title": _clean_text(title),
         "item_id": _clean_text(item_id),
         "state": state,
         "verified_by": verified_by,

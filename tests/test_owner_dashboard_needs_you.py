@@ -81,3 +81,14 @@ def test_badge_tier_and_stale_reason_are_not_confused():
     aged = OD.needs_you([item("mid", "awaiting_manager", 50)], now=NOW)[0]
     assert aged["staleness"] == "aging"
     assert aged["stale_reason"] is None
+
+
+def test_needs_you_title_uses_role_line_with_id_fallback():
+    with_role = item("t-role", "awaiting_owner", 10)
+    with_role["role_line"] = "fix dashboard title"
+    without_role = item("t-plain", "awaiting_manager", 10)
+    items = {i["item_id"]: i for i in OD.needs_you([with_role, without_role], now=NOW)}
+    assert items["t-role"]["role_line"] == "fix dashboard title"
+    assert items["t-role"]["title"] == "fix dashboard title"
+    assert items["t-plain"]["title"] == "t-plain"
+    assert "goal" not in items["t-role"] and "prompt" not in items["t-role"]
