@@ -9,6 +9,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | Code | Cause | Fix |
 |---|---|---|
 | `AK-USAGE` | bad command line arguments | agentkit <command> --help |
+| `AK-SKILL-SEAT` | skill seat refused for a worker task ([skills] enforce_seats on, [pack] off: manager seat or more than one skill) | mount one worker/any skill, or enable [pack] |
 | `AK-CONFIG` | unreadable .agentkit/config.toml or bad config value | fix the TOML; agentkit doctor |
 | `AK-PATH` | path missing, outside the repo, a directory, or protected | check the path with agentkit ls / glob |
 | `AK-READ-BINARY` | file is binary | binary files are not read; pick a text file |

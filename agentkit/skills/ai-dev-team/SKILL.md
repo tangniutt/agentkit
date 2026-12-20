@@ -1,6 +1,7 @@
 ---
 name: ai-dev-team
 description: "Orchestrates an AI software development team on top of agentkit tasks across nine gated phases (requirements, architecture, team formation, task decomposition, parallel worktree development, code review and integration, testing, independent acceptance, and delivery). Use when managing multi-file or multi-module software projects, sizing teams (S/M/L), maintaining docs/team/ knowledge-base artifacts, or coordinating specialist skills and model tiers under supervisor control."
+seat: manager
 ---
 
 # AI Development Team

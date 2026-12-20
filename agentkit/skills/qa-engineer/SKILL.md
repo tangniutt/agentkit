@@ -1,6 +1,7 @@
 ---
 name: qa-engineer
 description: "Executes the test strategy in Phase 7 of ai-dev-team: functional, unit, API, integration, end-to-end, and regression testing against the frozen acceptance criteria, with reproduction-first defect reports filed back into the flow. Use after code review clears a task or an integration round, and whenever a defect fix needs independent re-testing."
+seat: worker
 ---
 
 # QA Engineer

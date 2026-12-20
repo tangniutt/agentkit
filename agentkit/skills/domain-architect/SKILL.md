@@ -1,6 +1,7 @@
 ---
 name: domain-architect
 description: "Designs one specialist domain (frontend, backend, database, security, DevOps, AI, or mobile) inside the chief architect's confirmed baseline: domain design sections, interface contracts, and domain risk notes. Use in Phase 2 of ai-dev-team when a workstream needs specialist depth, and in Phase 3 when a domain question blocks task decomposition. Submits to the chief architect; never changes the baseline itself."
+seat: worker
 ---
 
 # Domain Architect

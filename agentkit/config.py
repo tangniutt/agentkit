@@ -380,6 +380,10 @@ _RULES = {
     # Upgrade queue item 1: five-tier brief routing, record-only, off by default. Only the switch is
     # validated here; [routing] profiles (model routing for goals) keeps its own checks.
     "routing": {"enabled": ("bool", "a boolean")},
+    # Upgrade queue item 2: SKILL.md seat metadata, off by default. worker_tokens is the effective
+    # skills-zone budget of a worker pack (200-400); [pack] skills_tokens stays the hard ceiling.
+    "skills": {"enforce_seats": ("bool", "a boolean"),
+               "worker_tokens": ("worker_skill_tokens", "an integer between 200 and 400")},
     # C-26 WP0: per-task gateway accounting. Off by default; the DB is opened read-only, never created.
     "usage": {"enabled": ("bool", "a boolean"),
               "gateway_db": ("string", "a string (path to the new-api SQLite database)")},
@@ -430,6 +434,8 @@ def _valid(kind: str, value) -> bool:
                 and (value > 0 if kind == "positive_number" else value >= 0))
     if kind == "bool":
         return isinstance(value, bool)
+    if kind == "worker_skill_tokens":
+        return _is_int(value) and 200 <= value <= 400
     if kind == "sandbox_mode":
         return isinstance(value, str) and value.lower() in ("auto", "required", "policy", "off")
     if kind == "network":

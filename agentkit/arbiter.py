@@ -24,6 +24,11 @@ randomness):
    Manager/auto entries that are not index lines earn admission by score like everything else.
 5. **Reminder delta.** The mid-task reminder is built from admitted decisions/procedures only
    and drops lines the brief already carries verbatim: the reminder carries the delta.
+1c. **Seat gate** (upgrade queue item 2; only when a pack sets ``seat_policy``, i.e.
+   ``[skills] enforce_seats = true``). A worker pack never admits a skill whose SKILL.md seat is
+   ``manager`` (or an unknown value, fail closed), and carries at most ``max_skills`` of the
+   rest: the highest goal rank wins, ties go to mount order. Every candidate of a refused skill,
+   must sections included, is dropped with a ``seat:*`` reason. Without a policy nothing changes.
 6. **Budget.** A global pack budget is enforced by score density after the must items; zone
    budgets are proposals (caps). The admitted set keeps the stable zone order so the rendered
    prefix stays cache-friendly.
@@ -66,6 +71,7 @@ class Candidate:
     provenance: dict = field(default_factory=dict)
     origin: str = ""                  # "auto" for machine-maintained entries
     index_line: bool = False          # rendered as one line of an index, not as a full item
+    skill: str = ""                   # mounted skill label (skills zone, seat-enforced packs only)
 
 
 @dataclass
@@ -86,6 +92,7 @@ class Verdict:
     admitted: list = field(default_factory=list)     # [(Candidate, reason)] in stable zone order
     log: list = field(default_factory=list)          # [Decision]
     reminder: str = ""
+    seats: dict = field(default_factory=dict)       # seat gate outcome (only with a seat policy)
 
     def summary(self) -> dict:
         dropped = [d for d in self.log if not d.admitted]
@@ -145,8 +152,10 @@ class Arbiter:
     proposals: they bound a zone's share but never refuse a must item."""
 
     def __init__(self, budget: int = 0, zone_caps: Optional[dict] = None, must_reserve: int = 0,
-                 near_dup: float = 0.6, shingle_dup: float = 0.4):
+                 near_dup: float = 0.6, shingle_dup: float = 0.4, seat_policy: Optional[dict] = None):
         self.budget = budget
+        # {"seat": pack seat, "max_skills": n, "skills": {label: {"seat", "rank", "order"}}}
+        self.seat_policy = seat_policy
         self.zone_caps = dict(zone_caps or {})
         self.must_reserve = must_reserve
         self.near_dup = near_dup
@@ -169,6 +178,11 @@ class Arbiter:
                 log[(it.zone, key)] = Decision(it.zone, key, False, "index-noise", estimate(it.text))
                 continue
             survivors.append(c)
+
+        # 1c. seat gate (worker packs with enforce_seats only)
+        seats: dict = {}
+        if self.seat_policy:
+            survivors, seats = self._seat_gate(survivors, log)
 
         # 2. must: always admitted
         admitted: list = [c for c in survivors if getattr(c.item, "must", False)]
@@ -242,7 +256,36 @@ class Arbiter:
             if d is not None:
                 rows.append(d)
         rows.extend(by_key[k] for k in sorted(by_key))
-        return Verdict(admitted=[(c, log[(c.item.zone, c.item.id)].reason) for c in final], log=rows)
+        return Verdict(admitted=[(c, log[(c.item.zone, c.item.id)].reason) for c in final], log=rows,
+                       seats=seats)
+
+    def _seat_gate(self, survivors: list, log: dict) -> tuple:
+        pol = self.seat_policy or {}
+        table = pol.get("skills") or {}
+        pack_seat = pol.get("seat") or "worker"
+        cap = int(pol.get("max_skills", 1))
+        refused: dict = {}
+        if pack_seat == "worker":
+            for label, meta in table.items():
+                if meta.get("seat") in ("manager", "invalid"):
+                    refused[label] = f"seat:{meta.get('seat')}"
+        eligible = sorted((k for k in table if k not in refused),
+                          key=lambda k: (-float(table[k].get("rank") or 0.0), int(table[k].get("order") or 0), k))
+        kept = eligible[:cap] if cap >= 0 else eligible
+        for label in eligible[len(kept):]:
+            refused[label] = "seat:skill-cap"
+        out = []
+        for c in survivors:
+            why = refused.get(c.skill) if c.skill else None
+            if why:
+                log[(c.item.zone, c.item.id)] = Decision(c.item.zone, c.item.id, False, why,
+                                                         estimate(c.item.text))
+                continue
+            out.append(c)
+        return out, {"kept": kept,
+                     "dropped": [{"skill": k, "seat": table[k].get("seat"), "reason": refused[k],
+                                  **({"kept_instead": kept[0]} if refused[k] == "seat:skill-cap" and kept else {})}
+                                 for k in table if k in refused]}
 
     def _is_index_noise(self, c: Candidate) -> bool:
         it = c.item

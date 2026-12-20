@@ -1,6 +1,7 @@
 ---
 name: code-reviewer
 description: "Independently reviews a finished development task diff against its task contract, confirmed requirements, and architecture baseline before merge, and enforces disciplined handling of review feedback. Use in Phase 6 of ai-dev-team before running agentkit task accept or reject, on S-tier tasks for combined review and acceptance, or when a worker evaluates review comments."
+seat: any
 ---
 
 # Code Reviewer

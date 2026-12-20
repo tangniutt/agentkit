@@ -1,6 +1,7 @@
 ---
 name: manager-dispatch
 description: "The manager's dispatch discipline: grade the task, write the five-piece brief, demand baseline-failing acceptance, steer files-first when a worker stalls, and attribute every gap to dispatch or worker afterwards. Use whenever creating, steering, resuming, or reviewing a worker task."
+seat: manager
 ---
 
 # Manager Dispatch

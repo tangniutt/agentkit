@@ -1,6 +1,7 @@
 ---
 name: chief-architect
 description: "Owns the project technical baseline from feasibility analysis and architecture design through task decomposition and baseline change control. Use in Phase 2 and Phase 4 of ai-dev-team on M/L projects, when reviewing L-tier domain-architect submissions, resolving cross-module architecture conflicts, or evaluating changes to a confirmed technical baseline."
+seat: manager
 ---
 
 # Chief Architect

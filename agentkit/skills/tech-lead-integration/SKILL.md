@@ -1,6 +1,7 @@
 ---
 name: tech-lead-integration
 description: "Owns integration in Phase 6 of ai-dev-team: checks interface consistency across parallel development tasks, organizes integration runs on the integration branch, resolves merge and contract conflicts, and escalates architecture deviations to the chief architect. Use when two or more tasks must land together, when task diffs touch shared interfaces, or when an integration run fails."
+seat: any
 ---
 
 # Tech Lead (Integration)

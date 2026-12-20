@@ -24,6 +24,7 @@ from .redact import redact
 # code -> (one-line cause, fix hint)
 ERRORS: dict = {
     "AK-USAGE": ("bad command line arguments", "agentkit <command> --help"),
+    "AK-SKILL-SEAT": ("skill seat refused for a worker task", "mount one worker/any skill, or enable [pack]"),
     "AK-CHECK-MAIN-REPO": ("acceptance check references the main repo root path",
                            "checks run against the task worktree: use relative paths, not the main repo absolute path"),
     "AK-CONFIG": ("unreadable .agentkit/config.toml or bad config value", "fix the TOML; agentkit doctor"),

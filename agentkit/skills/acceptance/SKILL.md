@@ -1,6 +1,7 @@
 ---
 name: acceptance
 description: "Performs final, independent acceptance verification of the integrated result against confirmed requirements and per-feature acceptance criteria using fresh execution evidence. Use in Phase 8 of ai-dev-team on M/L projects after Phase 7 testing passes, or whenever issuing a formal acceptance verdict before delivery."
+seat: manager
 ---
 
 # Acceptance

@@ -1366,7 +1366,7 @@ def _acceptance_sha(acc: dict) -> str:
     return hashlib.sha256(json.dumps(acc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _mount_reading(ctx: Ctx, a, packed_mounts: bool = False) -> tuple[str, list, list]:
+def _mount_reading(ctx: Ctx, a, packed_mounts: bool = False, enforce_seats: bool = False) -> tuple[str, list, list]:
     """Resolve --skill/--doc mounts for task create (H1).
 
     Bundled skill texts and project docs are prepended to the stored goal as
@@ -1391,6 +1391,17 @@ def _mount_reading(ctx: Ctx, a, packed_mounts: bool = False) -> tuple[str, list,
             raise AKError(f"unknown bundled skill '{name}'", "bundled skills ship in the agentkit package under agentkit/skills/<name>/SKILL.md",
                           "agentkit task create --help", code="AK-USAGE")
         raw = p.read_bytes()
+        if enforce_seats and not packed_mounts:
+            # Upgrade queue item 2: with [pack] disabled the skill text goes straight into the goal
+            # and no arbiter sees it, so the seat rule can only fail closed here.
+            from .pack import WORKER_SKILL_MAX, skill_seat
+
+            seat = skill_seat(raw.decode("utf-8", "replace"))
+            if seat in ("manager", "invalid") or len(skills) > WORKER_SKILL_MAX:
+                raise AKError(f"skill '{name}' cannot be mounted into a worker task (seat: {seat or 'none'})",
+                              "[skills] enforce_seats is on and [pack] is disabled: a worker may carry one "
+                              "non-manager skill", "mount one worker/any skill, or enable [pack]",
+                              code="AK-SKILL-SEAT")
         version = hashlib.sha256(raw).hexdigest()[:12]
         skills_meta.append({"name": name, "version": version})
         parts.append(f"----- skill: {name} (version {version}) -----\n{raw.decode('utf-8')}")
@@ -1572,7 +1583,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
     from . import pack as _pack
 
     packed_mounts = _pack.enabled(cfg)
-    goal_text, skills_meta, docs_meta = _mount_reading(ctx, a, packed_mounts)
+    goal_text, skills_meta, docs_meta = _mount_reading(ctx, a, packed_mounts,
+                                                       _pack.seat_settings(cfg)["enforce"])
     # C-23 rule 3/5(a): keep the user's wording verbatim and attach an English summary beside it.
     goal_original = goal_text
     goal_summary_en = _goal_summary(a)

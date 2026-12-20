@@ -1,6 +1,7 @@
 ---
 name: dispatch-routing
 description: "Choose and pin the model supplier for a worker dispatch: one task runs on one supplier via a pinned model alias, probed with a real call before dispatch, and is reassigned only on genuine supplier failure. Use whenever dispatching or resuming a task whose model is served by more than one supplier/channel behind a gateway."
+seat: manager
 ---
 
 # Dispatch Routing

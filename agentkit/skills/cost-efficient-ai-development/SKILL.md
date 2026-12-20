@@ -1,6 +1,7 @@
 ---
 name: cost-efficient-ai-development
 description: Cross-vendor AI coding cost optimization and intelligent model routing workflow. For grading task difficulty and risk, assessing model capability, executing at low cost first and escalating on evidence, Planner/Implementer/Reviewer layering, token and budget control, tracking verified success rate and cost per successful task, and building reproducible Skill evals. Use when the user wants to save money, choose a model, escalate dynamically, compare models, or optimize AI coding quality and cost.
+seat: manager
 ---
 
 # AI 编程成本优化与智能模型调度专家

@@ -390,6 +390,80 @@ def _mount_text(root: Path, mount: dict) -> tuple:
     return f"doc:{rel}", (root / rel).read_text(encoding="utf-8")
 
 
+# ---------------------------------------------------------------- skill seats (upgrade queue item 2)
+
+# SKILL.md front matter may carry ``seat: manager | worker | any``. Absent = no seat (today's
+# behaviour). Off by default: only ``[skills] enforce_seats = true`` makes the arbiter read it.
+SEATS = ("manager", "worker", "any")
+# pack.build is the worker funnel (every backend's context comes from it), so its seat is worker.
+PACK_SEAT = "worker"
+WORKER_SKILL_TOKENS = 300
+WORKER_SKILL_MAX = 1   # procedural skills a worker pack may carry
+_SEAT_RE = re.compile(r"^seat:[ \t]*['\"]?([^'\"#\s]*)['\"]?[ \t]*(?:#.*)?$", re.M)
+
+
+def skill_seat(text: str) -> Optional[str]:
+    """The ``seat:`` of a SKILL.md front matter: None when absent, one of SEATS, else "invalid"
+    (an unknown value fails closed: the arbiter treats it like a manager skill)."""
+    text = str(text or "")
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---", 4)
+    if end < 0:
+        return None
+    m = _SEAT_RE.search(text[4:end])
+    if not m:
+        return None
+    v = m.group(1).strip().lower()
+    return v if v in SEATS else "invalid"
+
+
+def seat_settings(cfg: dict, ceiling: Optional[int] = None) -> dict:
+    """``[skills]``: enforce_seats (default false) and worker_tokens (200-400, default 300).
+    The effective worker budget never exceeds the skills-zone ceiling (``[pack] skills_tokens``)."""
+    raw = (cfg or {}).get("skills") if isinstance((cfg or {}).get("skills"), dict) else {}
+    wt = raw.get("worker_tokens")
+    wt = wt if isinstance(wt, int) and not isinstance(wt, bool) and 200 <= wt <= 400 else WORKER_SKILL_TOKENS
+    ceil = DEFAULT_BUDGET["skills"] if ceiling is None else int(ceiling)
+    return {"enforce": raw.get("enforce_seats", False) is True, "worker_tokens": min(wt, ceil),
+            "ceiling": ceil}
+
+
+def _seat_skill_proposals(root: Path, t: dict, goal: str, st: dict, seats: dict, manifest: dict) -> tuple:
+    """Skills-zone proposals for a seat-enforced worker pack: each mounted skill is filled on its
+    own against the effective worker budget (its own toc line), and tagged with its seat and a
+    goal rank so the arbiter -- not this function -- decides which skill survives."""
+    loaded = []
+    for n, mount in enumerate(t.get("mounts") or []):
+        if not mount.get("skill"):
+            continue
+        try:
+            label, text = _mount_text(root, mount)
+        except (OSError, UnicodeDecodeError) as e:
+            manifest["dropped"].append({"zone": "skills", "id": str(mount), "tokens": 0,
+                                        "reason": f"unreadable: {e}"[:120]})
+            continue
+        manifest.setdefault("mount_hashes", {})[label] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        loaded.append((n, label, text))
+    ranks = bm25_scores(goal, [text for _, _, text in loaded]) if loaded else []
+    items, table = [], {}
+    for (n, label, text), rank in zip(loaded, ranks):
+        table[label] = {"seat": skill_seat(text), "rank": round(float(rank), 5), "order": n}
+        if st["skill_sections"]:
+            mine = _section_items("skills", label, text, goal)
+        else:
+            mine = [Item("skills", label, _clean(text), 1.0, True, "L2", label)]
+        kept = _fill(mine, seats["worker_tokens"], manifest)
+        left = [r for r in manifest["dropped"] if r["zone"] == "skills" and r["reason"] == "budget"
+                and r["id"].startswith(label + "#")]
+        if left:
+            kept.append(Item("skills", f"skills-toc:{label}", f"({label} sections not included: " +
+                             "; ".join(r["id"].split(":", 2)[-1] for r in left) + ")", must=True,
+                             level="L0", source=label))
+        items += kept
+    return items, table
+
+
 # ---------------------------------------------------------------- touched set + decisions
 
 
@@ -1165,7 +1239,12 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     # every zone's selection output -- one global pass can see duplicates a per-zone pass cannot.
     from . import arbiter as A
 
-    budget = st["budget"]
+    budget = dict(st["budget"])
+    # Upgrade queue item 2: with [skills] enforce_seats on, the skills zone of this worker pack
+    # is budgeted at the effective worker size; the configured skills budget stays the ceiling.
+    seats = seat_settings(cfg, budget["skills"])
+    if seats["enforce"]:
+        budget["skills"] = seats["worker_tokens"]
     # The global cap is the sum of the partitions that actually render (tools only when its zone
     # is active); zone caps below remain the per-zone proposals.
     brief_zones = ("project", "code", "skills", "docs", "decisions", "procedures", "memory", "tools")
@@ -1176,6 +1255,7 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
     arb = A.Arbiter(budget=global_budget,
                     zone_caps={z: budget[z] for z in active_zones},
                     must_reserve=st["must_tokens"] or 0)
+    seat_table: dict = {}
     ctx = Ctx(root=root, cwd=root)
     goal = str(t.get("goal_original") or t.get("goal") or "") + "\n" + str(t.get("goal_summary_en") or "")
     resume_txt, diff = _resume_text(t, backend, wt, d, budget["resume"], manifest)
@@ -1228,6 +1308,10 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
 
     # skills / docs mounted for this task (pack mode stores mounts, not text in the goal)
     for zone, key in (("skills", "skill"), ("docs", "doc")):
+        if zone == "skills" and seats["enforce"]:
+            zones[zone], seat_table = _seat_skill_proposals(root, t, goal, st, seats, manifest)
+            arb.seat_policy = {"seat": PACK_SEAT, "max_skills": WORKER_SKILL_MAX, "skills": seat_table}
+            continue
         items = []
         for mount in t.get("mounts") or []:
             if not mount.get(key):
@@ -1505,8 +1589,17 @@ def build(root: Path, cfg: dict, t: dict, backend: str, wt: Path, d: Path,
         for it in zones.get(z) or []:
             index_line = z == "memory" and it.id.startswith("index:")
             cands.append(A.Candidate(it, trust=_trust_of(ctx, it, trust_table),
-                                     index_line=index_line, origin=str(it.source or "")))
+                                     index_line=index_line, origin=str(it.source or ""),
+                                     skill=(str(it.source) if z == "skills" and it.source in seat_table
+                                            else "")))
     verdict = arb.run(cands)
+    if seats["enforce"]:
+        # What the seat gate decided, per skill, read back from the arbiter's own verdict.
+        manifest["skill_seats"] = {
+            "enforced": True, "pack_seat": PACK_SEAT, "worker_tokens": seats["worker_tokens"],
+            "ceiling": seats["ceiling"], "max_skills": WORKER_SKILL_MAX,
+            "mounted": [{"skill": k, "seat": v["seat"], "rank": v["rank"]} for k, v in seat_table.items()],
+            **verdict.seats}
     admitted_ids = {id(c.item) for c, _ in verdict.admitted}
     must_over = {(d.zone, d.key) for d in verdict.log
                  if d.admitted and d.reason == "must-over-budget"}
