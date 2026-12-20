@@ -5,7 +5,7 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.71**（tag `v0.3.71`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 最新版本 **0.3.72**（tag `v0.3.72`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
 - 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
 - 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
@@ -131,4 +131,5 @@ S1.3 静态面板 — [DONE 0.3.67，真实 CI 待验] 仓库 `dashboard/` 纯�
 S1.4 叫主管适配器 — [DONE 0.3.68，真实 CI 待验] 固定 payload 经 webhook/outbox/Muse 桥分发，桥只绑 loopback；浏览器真点击过本地 mock webhook，重复点击被拦、失败有提示。
 S2.1 重复文件检测 — [DONE 0.3.69，真实 CI 待验] 近 24h 活跃片改动路径重叠 → 一条 `duplicate_work` 提醒，proxy 标记，只提醒不改契约。
 S2.2 危险命令扫描 — [DONE 0.3.70，真实 CI 待验] 规则 ID + 脱敏片段，历史回放误报 <15%，3 次无事故降 log_only；CLI JSON 报告与全量夹具通过。
-S3.1 role_line 冻结 — [DONE 0.3.71，真实 CI 待验] 主管写 ≤120 字动词+范围，`task create --role-line` 存 `role_hash`/`contract_sha256`，改文本或契约即失效；工人不自述。下一片 S3.2 pack 头部注入。
+S3.1 role_line 冻结 — [DONE 0.3.71，真实 CI 待验] 主管写 ≤120 字动词+范围，`task create --role-line` 存 `role_hash`/`contract_sha256`，改文本或契约即失效；工人不自述。
+S3.2 pack 头部注入 — [DONE 0.3.72，真实 CI 待验] `=== ROLE (manager-set) ===` 头部输出，不进 zone、零预算消耗，无 role 时 pack 不变。下一片 S4.1 status --json v1。

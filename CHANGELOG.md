@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.72 — 2026-12-20
+Owner dashboard S3.2: the manager-frozen `role_line` renders as a pack header (`=== ROLE (manager-set) ===`) before budgeted zones. It is not a zone item, consumes no memory/skills/doc tokens and leaves the no-role pack byte-identical; the manifest records `role_line.verified_by=manager`. Added `tests/test_role_line_pack.py` with a zero-zone-budget fixture. No worker loop or acceptance change.
+
 ## 0.3.71 — 2026-12-20
 Owner dashboard S3.1: manager-written `role_line` is now frozen into every task record. `agentkit.role_line` lints a short verb + scope line (<=120 chars), rejects empty/self-describing text and binds `role_hash` + `contract_sha256` to the frozen acceptance contract; changing either side invalidates the identity. `task create --role-line` is manager-only and workers cannot self-report a role. Added `tests/test_role_line.py`; manual help was trimmed so the hard per-command token budget stays unchanged. No worker loop or acceptance change.
 
