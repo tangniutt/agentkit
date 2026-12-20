@@ -149,7 +149,7 @@ sharpen 在确认之前：其新增需求会在复述时摊给 owner 批准；
 保留出处）；Arena GPT-6.3 评审已融合（seat 元数据、契约图预检、
 五档路由、correct 长期价值最高、benchmark 算力匹配+独立 oracle）。
 
-### 第 0 片：benchmark 试点前置（全量 40×3 之前必须修）
+### [DONE 0.3.78 — 代码侧；InstaBox Docker 主机待 owner 准备] 第 0 片：benchmark 试点前置（全量 40×3 之前必须修）
 - 仓库缓存预克隆+基线 checkout 校验；缓存缺失记 infra 失败不记工人失败
   （试点 5 题 2 题死于克隆/checkout）。
 - token 计量对账：measured_runs>0 而 tokens=0 必须响亮失败，不许报 0。

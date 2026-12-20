@@ -37,6 +37,27 @@ the official SWE-bench evaluator over the trial's `predictions.jsonl`.
 double-counted. A run without a gateway record is `unmeasured`, never `0`; a report with any
 unmeasured trial is `incomplete` and cannot support a token claim.
 
+## Preconditions (slice 0)
+
+Run these before any real 40×3 run:
+
+```bash
+# 1. pre-clone one mirror per repo and verify every base commit (no model, no quota)
+python -m eval.swebench_lite_bench --instances SWE-bench_Lite_test.jsonl \
+  --repos-dir /var/cache/swebench-repos --prefetch --out /tmp/sl-prefetch.json
+# exit 0 = every selected instance ready; exit 3 = see report.prefetch.instances
+```
+
+- A real run prefetches again and never starts a worker on an instance whose cache or base
+  commit is not ready; such trials are `infra=true, infra_kind=repo_cache`, not worker failures.
+- Token reconciliation: any gateway-metered run with 0 tokens, or measured runs that add up to
+  0, fails the report (`summary.status=invalid`, exit code 2). It never reports 0.
+- `resolved` comes only from the official evaluator (`resolved_by=swebench-evaluator`). Without
+  a working Docker daemon `--evaluate` records each trial's evaluation as skipped and resolution
+  stays `unmeasured`. A Docker-capable host (for example an InstaBox Linux VM, which ships Docker)
+  is an owner-side setup step.
+- `--pilot` results are always `incomplete` and never stand in for the benchmark.
+
 ## Prepare the dataset
 
 The dataset is not vendored into this repository. Export the `test` split once, e.g.:

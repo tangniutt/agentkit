@@ -73,6 +73,27 @@ class BenchError(ValueError):
     """The benchmark inputs cannot support a trustworthy run."""
 
 
+class InfraError(BenchError):
+    """The harness's own infrastructure failed (repo cache, checkout, evaluator host).
+
+    A trial that dies on one of these is an *infra* failure, never a worker failure: the
+    worker never saw the task, so the run says nothing about its capability.
+    """
+
+
+class TokenReconciliationError(BenchError):
+    """Metering claims to have measured runs but the ledger adds up to nothing.
+
+    Raised loudly instead of reporting ``0`` tokens: a zero here means the metering is broken
+    (wrong usage token, wrong gateway DB, ledger not flushed), not that the runs were free.
+    """
+
+
+# Only the official SWE-bench evaluator may set ``resolved``. A worker verdict, a pilot or a
+# missing evaluation leaves it unmeasured.
+RESOLVED_BY = "swebench-evaluator"
+
+
 # ------------------------------------------------------------------ corpus / selection
 
 
@@ -192,9 +213,51 @@ def usage_completion(usage) -> Optional[int]:
         return None
 
 
+def reconcile_tokens(records: list) -> None:
+    """Fail loudly when gateway-sourced metering adds up to zero.
+
+    A record whose usage claims ``source == "gateway"`` but carries 0 prompt + completion
+    tokens, or a set of measured runs whose total is 0, means the metering pipe is broken.
+    Reporting that as ``0`` would let a broken ledger look like a cheap run.
+    """
+    zero = []
+    measured = 0
+    total = 0
+    for r in records:
+        t = usage_tokens(r.get("usage"))
+        if t is None:
+            continue
+        measured += 1
+        total += t
+        if t <= 0:
+            zero.append(f"{r.get('instance')}#t{r.get('trial')}")
+    if zero:
+        raise TokenReconciliationError(
+            f"token reconciliation failed: {len(zero)} gateway-metered run(s) report 0 tokens "
+            f"({', '.join(zero[:5])}{'...' if len(zero) > 5 else ''}); check --usage-prefix, "
+            "--gateway-db and that the gateway ledger was flushed. Refusing to report 0.")
+    if measured and total <= 0:
+        raise TokenReconciliationError(
+            f"token reconciliation failed: measured_runs={measured} but tokens=0; refusing to report 0")
+
+
+def official_resolved(rec: dict):
+    """``resolved`` only when the official evaluator set it; otherwise None (unmeasured)."""
+    value = rec.get("resolved")
+    if not isinstance(value, bool):
+        return None
+    if rec.get("resolved_by") != RESOLVED_BY:
+        raise BenchError(
+            f"record {rec.get('instance')}#t{rec.get('trial')} carries resolved={value} without "
+            f"resolved_by={RESOLVED_BY!r}; only the official SWE-bench evaluator may resolve a run "
+            "(worker verdicts are context, never a substitute)")
+    return value
+
+
 def summarize(records: list, *, expected_instances: int, expected_trials: int = TRIALS,
               pilot: bool = False) -> dict:
-    """Aggregate runs without ever treating unmeasured tokens as zero."""
+    """Aggregate runs without ever treating unmeasured tokens or resolution as zero."""
+    reconcile_tokens(records)
     per_instance = {}
     for rec in records:
         iid = str(rec.get("instance") or "")
@@ -205,7 +268,7 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
     completions = [usage_completion(r.get("usage")) for r in records]
     measured_prompts = [v for v in prompts if v is not None]
     measured_completions = [v for v in completions if v is not None]
-    resolved_values = [r.get("resolved") for r in records if isinstance(r.get("resolved"), bool)]
+    resolved_values = [v for v in (official_resolved(r) for r in records) if v is not None]
     expected_runs = expected_instances * expected_trials
     reasons = []
     for r in records:
@@ -218,7 +281,7 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
         "instances": len(per_instance),
         "trials": expected_trials,
         "evaluated": len(resolved_values),
-        "resolved": sum(resolved_values),
+        "resolved": sum(resolved_values) if resolved_values else UNMEASURED,
         "resolve_rate": round(sum(resolved_values) / len(resolved_values), 4) if resolved_values else None,
         "tokens": {
             "measured_runs": len(measured),
@@ -229,6 +292,7 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
             "mean_per_measured_run": round(sum(measured) / len(measured), 2) if measured else None,
         },
         "infra_excluded_runs": sum(1 for r in records if r.get("infra")),
+        "infra_by_kind": _infra_by_kind(records),
         "unmeasured_reasons": reasons,
         "status": ("incomplete" if pilot else
                    ("complete" if len(records) == expected_runs
@@ -236,6 +300,15 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
                     and len(measured) == expected_runs else "incomplete")),
         **({"pilot": True, "reason": "pilot"} if pilot else {}),
     }
+
+
+def _infra_by_kind(records: list) -> dict:
+    out = {}
+    for r in records:
+        if r.get("infra"):
+            kind = str(r.get("infra_kind") or "other")
+            out[kind] = out.get(kind, 0) + 1
+    return out
 
 
 # ------------------------------------------------------------------ real workers
@@ -274,29 +347,96 @@ def _git(args: list, cwd: Path, *, timeout=300) -> subprocess.CompletedProcess:
                           timeout=timeout, check=False)
 
 
+def repo_source(repo: str) -> str:
+    source = str(repo)
+    if not source.startswith(("http://", "https://", "/", ".")):
+        source = f"https://github.com/{source}.git"
+    return source
+
+
+def repo_cache(repos_dir, repo: str) -> Path:
+    """One mirror per *repository* (not per instance): 40 instances share a handful of repos."""
+    return Path(repos_dir) / (re_slug(str(repo)) + ".git")
+
+
+def _commit_present(cache: Path, sha: str) -> bool:
+    r = subprocess.run(["git", "--git-dir", str(cache), "cat-file", "-e", f"{sha}^{{commit}}"],
+                       capture_output=True, text=True, timeout=120, check=False)
+    return r.returncode == 0
+
+
+def prefetch_repos(instances: list, repos_dir, *, clone=True, timeout=1800) -> dict:
+    """Pre-clone every repo mirror and verify every base commit exists in it.
+
+    Runs before any worker is started, so a clone or base-commit problem is found up front
+    and charged to infrastructure instead of to a worker (pilot: 2 of 5 instances died on
+    clone/checkout). Returns ``{"repos": {repo: {...}}, "instances": {iid: {...}}, "ok": bool}``.
+    """
+    repos_dir = Path(repos_dir)
+    repos_dir.mkdir(parents=True, exist_ok=True)
+    repos = {}
+    for repo in sorted({str(r["repo"]) for r in instances}):
+        cache = repo_cache(repos_dir, repo)
+        entry = {"cache": str(cache), "ok": False, "error": None, "cloned": False}
+        if not cache.exists() and clone:
+            try:
+                r = subprocess.run(["git", "clone", "--mirror", "--quiet", repo_source(repo), str(cache)],
+                                   capture_output=True, text=True, timeout=timeout, check=False)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                r = None
+                entry["error"] = f"clone failed: {e}"[:500]
+            if r is not None and r.returncode:
+                entry["error"] = f"clone failed: {r.stderr[-300:]}"
+                shutil.rmtree(cache, ignore_errors=True)
+            elif r is not None:
+                entry["cloned"] = True
+        if cache.exists() and not entry["error"]:
+            entry["ok"] = True
+        elif not entry["error"]:
+            entry["error"] = "repo cache missing"
+        repos[repo] = entry
+    per_instance = {}
+    for inst in instances:
+        iid, repo, sha = str(inst["instance_id"]), str(inst["repo"]), str(inst["base_commit"])
+        entry = repos[repo]
+        if not entry["ok"]:
+            per_instance[iid] = {"ok": False, "error": entry["error"]}
+        elif not _commit_present(Path(entry["cache"]), sha):
+            per_instance[iid] = {"ok": False, "error": f"base commit {sha[:12]} not in cache"}
+        else:
+            per_instance[iid] = {"ok": True, "error": None}
+    return {"ok": all(v["ok"] for v in per_instance.values()), "repos": repos,
+            "instances": per_instance}
+
+
 def prepare_repo(instance: dict, *, repos_dir: Path, workdir: Path, trial: int) -> Path:
-    """Clone from a per-repo cache and check out the SWE-bench base commit."""
-    slug = re_slug(str(instance["instance_id"]))
-    cache = Path(repos_dir) / slug
+    """Check out the SWE-bench base commit from the pre-fetched cache.
+
+    Never clones from the network here: a missing cache, a failed local clone or a checkout
+    that does not land exactly on ``base_commit`` is an :class:`InfraError`.
+    """
+    cache = repo_cache(repos_dir, str(instance["repo"]))
     if not cache.exists():
-        source = str(instance["repo"])
-        if not source.startswith(("http://", "https://", "/", ".")):
-            source = f"https://github.com/{source}.git"
-        Path(repos_dir).mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["git", "clone", "--mirror", "--quiet", source, str(cache)],
-                           capture_output=True, text=True, timeout=1800)
-        if r.returncode:
-            raise BenchError(f"clone failed for {source}: {r.stderr[-300:]}")
+        raise InfraError(f"repo cache missing for {instance['repo']} (run --prefetch first)")
+    slug = re_slug(str(instance["instance_id"]))
     dest = Path(workdir) / f"{slug}-t{trial}"
     if dest.exists():
         shutil.rmtree(dest)
-    r = subprocess.run(["git", "clone", "--quiet", str(cache), str(dest)],
+    r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", str(cache), str(dest)],
                        capture_output=True, text=True, timeout=600)
     if r.returncode:
-        raise BenchError(f"worktree clone failed: {r.stderr[-300:]}")
-    r = _git(["checkout", "--quiet", "--detach", str(instance["base_commit"])], dest)
+        raise InfraError(f"local clone from cache failed: {r.stderr[-300:]}")
+    base = str(instance["base_commit"])
+    r = _git(["checkout", "--quiet", "--detach", base], dest)
     if r.returncode:
-        raise BenchError(f"base checkout failed: {r.stderr[-300:]}")
+        raise InfraError(f"base checkout failed: {r.stderr[-300:]}")
+    head = _git(["rev-parse", "HEAD"], dest)
+    if head.returncode or head.stdout.strip() != base:
+        raise InfraError(f"checkout verification failed: HEAD={head.stdout.strip()[:12]} "
+                         f"expected {base[:12]}")
+    dirty = _git(["status", "--porcelain"], dest)
+    if dirty.returncode or dirty.stdout.strip():
+        raise InfraError("checkout verification failed: working tree not clean at base commit")
     return dest
 
 
@@ -414,9 +554,15 @@ def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, 
         rec["patch_file"] = str(p)
         rec["patch_bytes"] = len(patch.encode("utf-8"))
         return rec
+    except InfraError as e:
+        rec["error"] = str(e)[:500]
+        rec["infra"] = True
+        rec["infra_kind"] = "repo_cache"
+        return rec
     except subprocess.TimeoutExpired as e:
         rec["error"] = f"timeout: {e}"
         rec["infra"] = True
+        rec["infra_kind"] = "timeout"
         return rec
     except Exception as e:
         rec["error"] = str(e)[:500]
@@ -451,6 +597,36 @@ def parse_results(path) -> dict:
             if isinstance(value, dict) and isinstance(value.get("resolved"), bool):
                 out[str(key)] = value["resolved"]
     return out
+
+
+def docker_available(timeout: float = 30) -> tuple:
+    """(ok, why). The official evaluator needs a working Docker daemon."""
+    exe = shutil.which("docker")
+    if not exe:
+        return False, "docker CLI not found"
+    try:
+        r = subprocess.run([exe, "info", "--format", "{{.ServerVersion}}"], capture_output=True,
+                           text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"docker info failed: {e}"[:300]
+    if r.returncode:
+        return False, f"docker daemon unavailable: {(r.stderr or r.stdout)[-200:].strip()}"
+    return True, ""
+
+
+def apply_evaluation(records: list, trial: int, ev: dict) -> None:
+    """Annotate one trial's records with the official evaluator's verdicts, and only those."""
+    resolved = ev.get("resolved") or {} if ev.get("ok") else {}
+    for rec in records:
+        if rec.get("trial") != trial:
+            continue
+        if rec.get("instance") in resolved:
+            rec["resolved"] = bool(resolved[rec["instance"]])
+            rec["resolved_by"] = RESOLVED_BY
+        else:
+            rec.pop("resolved", None)
+            rec.pop("resolved_by", None)
+            rec["resolution"] = UNMEASURED
 
 
 def evaluate_trial(predictions_path: Path, *, run_id: str, eval_dir: Path, dataset: str,
@@ -531,6 +707,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cache-level", default="")
     ap.add_argument("--eval-timeout", type=float, default=7200)
     ap.add_argument("--model-label", default="agentkit")
+    ap.add_argument("--prefetch", action="store_true",
+                    help="pre-clone repo mirrors and verify base commits, then stop (no model, no quota)")
     a = ap.parse_args(argv)
 
     instances = load_instances(a.instances)
@@ -557,6 +735,16 @@ def main(argv=None) -> int:
     }
     if a.pilot:
         report["pilot"] = True
+    if a.prefetch:
+        pre = prefetch_repos(selected, Path(a.repos_dir or (work / "repos")))
+        report["prefetch"] = pre
+        report["summary"] = summarize([], expected_instances=len(selected),
+                                      expected_trials=trials, pilot=a.pilot)
+        write_json(a.out, report)
+        bad = [k for k, v in pre["instances"].items() if not v["ok"]]
+        print(f"prefetch: {len(pre['repos'])} repos, {len(selected) - len(bad)}/{len(selected)} "
+              f"instances ready; report {a.out}")
+        return 0 if not bad else 3
     if not a.real:
         report["summary"] = summarize([], expected_instances=len(selected),
                                       expected_trials=trials, pilot=a.pilot)
@@ -571,10 +759,27 @@ def main(argv=None) -> int:
     home = Path(a.home or (work / "home"))
     repos_dir.mkdir(parents=True, exist_ok=True)
     home.mkdir(parents=True, exist_ok=True)
+    pre = prefetch_repos(selected, repos_dir)
+    report["prefetch"] = pre
+    docker_ok, docker_why = (docker_available() if a.evaluate else (False, "--evaluate not set"))
+    report["evaluator_host"] = {"docker": docker_ok, "why": docker_why}
     records = []
     for trial in range(1, trials + 1):
         preds = []
         for instance in selected:
+            ready = pre["instances"].get(str(instance["instance_id"])) or {}
+            if not ready.get("ok"):
+                # Never start a worker (or spend quota) on a checkout we already know is bad.
+                rec = {"instance": str(instance["instance_id"]), "repo": str(instance["repo"]),
+                       "trial": int(trial), "mode": "real", "backend": a.backend, "model": a.model,
+                       "verdict": None, "worker_pass": False, "infra": True,
+                       "infra_kind": "repo_cache",
+                       "usage": {"source": UNMEASURED, "reason": "infra: repo cache not ready"},
+                       "patch_file": None, "patch_bytes": 0,
+                       "error": str(ready.get("error") or "prefetch did not cover this instance")}
+                records.append(rec)
+                preds.append(predictions(instance, trial, "", a.model_label))
+                continue
             rec = run_real_one(
                 instance, trial, workdir=work, repos_dir=repos_dir, home=home,
                 backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
@@ -589,18 +794,23 @@ def main(argv=None) -> int:
         pred_path.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in preds),
                              encoding="utf-8")
         report[f"predictions_t{trial}"] = str(pred_path)
-        if a.evaluate:
+        if a.evaluate and docker_ok:
             ev = evaluate_trial(pred_path, run_id=f"{a.run_id}-t{trial}", eval_dir=work,
                                 dataset=a.dataset, max_workers=a.max_workers,
                                 cache_level=a.cache_level, timeout=a.eval_timeout)
-            report["evaluations"].append(ev)
-            resolved = ev.get("resolved") or {}
-            for rec in records:
-                if rec["trial"] == trial and rec["instance"] in resolved:
-                    rec["resolved"] = resolved[rec["instance"]]
+        else:
+            ev = {"ok": False, "run_id": f"{a.run_id}-t{trial}", "skipped": docker_why}
+        report["evaluations"].append(ev)
+        apply_evaluation(records, trial, ev)
     report["records"] = records
-    report["summary"] = summarize(records, expected_instances=len(selected),
-                                  expected_trials=trials, pilot=a.pilot)
+    try:
+        report["summary"] = summarize(records, expected_instances=len(selected),
+                                      expected_trials=trials, pilot=a.pilot)
+    except TokenReconciliationError as e:
+        report["summary"] = {"status": "invalid", "error": str(e)}
+        write_json(a.out, report)
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
     write_json(a.out, report)
     print(f"real run: {len(records)} trials recorded; "
           f"tokens={report['summary']['tokens']['total']} "
