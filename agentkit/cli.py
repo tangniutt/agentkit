@@ -216,7 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--check", action="append", default=[], help="cmd")
     tc.add_argument("--fast-check", action="append", default=[], help="quick")
     tc.add_argument("--role-line", help="manager role")
-    tc.add_argument("--allow-baseline-pass", action="store_true", help="base may pass")
+    tc.add_argument("--intent", metavar="ID", help="intent")
+    tc.add_argument("--allow-baseline-pass", action="store_true", help="base ok")
     tc.add_argument("--allow", action="append", default=[], help="paths")
     tc.add_argument("--attach", action="append", default=[], help="image")
     tc.add_argument("--skill", action="append", default=[], help="skill")
@@ -231,10 +232,10 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--memory", action="append", default=[], help="mem id")
     tc.add_argument("--memory-category", action="append", default=[], help="mem cat")
     tc.add_argument("--reviewer", help="reviewer")
-    tc.add_argument("--budget-tokens", type=int, help="N tokens")
-    tc.add_argument("--budget-usd", type=float, help="N USD")
-    tc.add_argument("--budget-minutes", type=float, help="N min")
-    tc.add_argument("--max-rounds", type=int, help="round cap")
+    tc.add_argument("--budget-tokens", type=int, help="N")
+    tc.add_argument("--budget-usd", type=float, help="N")
+    tc.add_argument("--budget-minutes", type=float, help="N")
+    tc.add_argument("--max-rounds", type=int, help="cap")
     tc.add_argument("--effort", choices=("low", "medium", "high"), help="effort")
     tc.add_argument("--usage-token", metavar="NAME",
                     help="token")
@@ -438,6 +439,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="backfill (default): harvest every terminal verified task into the corpus")
     evl.add_argument("--corpus", metavar="FILE", help="corpus file to merge into (default: eval/corpus_real.json)")
 
+    ik = sub.add_parser("intake", help="owner intent chain")
+    ik.add_argument("action", choices=("start", "answer", "restate", "confirm", "show"))
+    ik.add_argument("rest", nargs="*", help="brief | ID [QID TEXT | VERSION]")
+    ik.add_argument("--from", dest="from_id", metavar="ID", help="new version of a confirmed intent")
+
     rt = sub.add_parser("route", help="5-tier brief route")
     rt.add_argument("brief", nargs="+", help="task brief text")
 
@@ -579,6 +585,7 @@ def _handlers():
         "manual": _manual, "mcp": _mcp, "release": _release, "credential": credentials.cmd_credential,
         "status": _status_cmd,
         "route": _route_cmd,
+        "intake": _intake_cmd,
         "script": _script,
         "pack": _pack_cmd,
         "plan": _plan_cmd,
@@ -587,6 +594,12 @@ def _handlers():
         "eval": _eval_cmd,
         "tools": _tools_cmd,
     }
+
+
+def _intake_cmd(ctx, a):
+    from . import intake
+
+    return intake.cmd_intake(ctx, a)
 
 
 def _route_cmd(ctx, a):

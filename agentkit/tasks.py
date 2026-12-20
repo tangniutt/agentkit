@@ -1703,6 +1703,13 @@ def create(ctx: Ctx, a, **extra) -> dict:
         if not v.allowed:
             raise AKError(f"fast check refused by permission rule '{v.rule}'", v.why or "",
                           "use a quick check command that is allowed")
+    intent_ref = None
+    if getattr(a, "intent", None):
+        # Upgrade queue item 3: reference an owner-confirmed intent by id + sha256; never rewrite it.
+        from . import intake as IN
+
+        IN.require_enabled(cfg)
+        intent_ref = IN.ref(IN.verified(ctx.root, str(a.intent)))
     max_rounds = getattr(a, "max_rounds", None)
     if max_rounds is not None and (isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1):
         raise AKError("max_rounds must be an integer >= 1", "omit --max-rounds for no cap",
@@ -1740,6 +1747,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
     hash_goal = goal_text + ("\n" + goal_summary_en if goal_summary_en else "")
     if packed_mounts and (skills_meta or docs_meta):  # mounts are not in the goal text: keep them in the dedup hash
         hash_goal += "\n" + json.dumps([skills_meta, docs_meta], sort_keys=True)
+    if intent_ref:
+        hash_goal += "\nintent:" + intent_ref["sha256"]
     h = content_hash(hash_goal, a.check or [], a.allow or [], model_name, tier, budget, base, baseline_must_fail,
                      backend, attachment_specs, effort or "")
     acceptance = {"checks": a.check or [], "allow": a.allow or [], "baseline_must_fail": baseline_must_fail}
@@ -1828,6 +1837,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
         if frozen_role:
             # Manager-written identity only; workers never self-report a role_line.
             t.update(frozen_role)
+        if intent_ref:
+            t["intent"] = intent_ref
         if skills_meta:
             t["skills"] = skills_meta
         if docs_meta:
@@ -1897,6 +1908,8 @@ def create(ctx: Ctx, a, **extra) -> dict:
         out["effort"] = t["effort"]
     if t.get("route"):
         out["route"] = t["route"]["tier"]
+    if t.get("intent"):
+        out["intent"] = f"{t['intent']['id']}@v{t['intent']['version']}"
     if mcp_grants:
         out["mcp_grants"] = [grant["server"] for grant in mcp_grants]
     if script_grants:

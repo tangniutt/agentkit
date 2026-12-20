@@ -52,6 +52,9 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-TASK-STATE` | operation not allowed in the task's current state | agentkit task status ID |
 | `AK-STALL` | supervisor resume cap reached: the task stopped growing for too long | agentkit task report ID --details; narrow the goal or resume by hand |
 | `AK-SELF-ACCEPT` | a worker process tried to accept or reject a task (`AGENTKIT_WORKER_TASK` is set) | ask the manager/human to run agentkit task accept/reject outside the worker |
+| `AK-INTENT-UNKNOWN` | no intent record with that id/version | agentkit intake start 'brief' |
+| `AK-INTENT-UNCONFIRMED` | intent not confirmed by the owner (or not ready: open questions / no restatement) | answer, agentkit intake restate ID, then the owner runs agentkit intake confirm ID |
+| `AK-INTENT-IMMUTABLE` | a confirmed intent version is immutable (edit refused or sha256 mismatch) | make a new version: agentkit intake start --from ID |
 | `AK-ACCEPT-SECRET` | the task's HMAC acceptance credential does not match this decision | do not edit task records; re-create the task if its acceptance MAC was tampered with |
 | `AK-MCP-UNKNOWN` | MCP server name is not in the project `[mcp_servers]` registry | add `[mcp_servers.NAME]` to .agentkit/config.toml, then re-dispatch |
 | `AK-SANDBOX-UNAVAILABLE` | bubblewrap could not start the isolated worker | agentkit doctor; use a Linux host that permits the full bubblewrap launch |

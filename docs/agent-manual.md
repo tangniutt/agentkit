@@ -6,7 +6,7 @@ AgentKit: frugal coding tools + verified cheap worker; one JSON line {ok,data,er
 
 Global options: --budget N=2000, --human, --root DIR.
 
-JSON form: `agentkit manual` (overview, ~1637 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4969 tokens).
+JSON form: `agentkit manual` (overview, ~1646 tokens), `agentkit manual <command>` (one command), `agentkit manual --all` (everything, ~4956 tokens).
 
 ## Quick start (supervisor)
 
@@ -175,7 +175,7 @@ replace a unique snippet
 - **Output `data`:** `checkpoint,files[{path,action,sha}],undo|dry_run`
 - **Errors:** `AK-PATH` (path missing, outside the repo, a directory, or protected), `AK-TOOL-EDIT-NOMATCH` (old text not found (0 matches)), `AK-TOOL-EDIT-MULTI` (old text matches more than once), `AK-TOOL-EDIT-SYNTAX` (the edit would introduce a syntax error), `AK-TOOL-EDIT-STALE` (file changed since it was last read), `AK-TOOL-EDIT-OP` (bad edit/patch operation (exists, not found, bad JSON, unknown op))
 - **Side effects:** repo
-- **Example:** `agentkit edit calc.py --old 'a - b' --new 'a + b'`
+- **Example:** `agentkit edit a.py --old x --new y`
 
 ### `agentkit patch`
 
@@ -250,7 +250,7 @@ shell cmd, filtered
 - **Output `data`:** `exit_code,timed_out,stdout_tail,stderr_tail,logs`
 - **Errors:** `AK-RUN-DENIED` (command refused by a permission rule (M-22)), `AK-PATH` (path missing, outside the repo, a directory, or protected)
 - **Side effects:** exec
-- **Example:** `agentkit run 'pytest -q' --timeout 120`
+- **Example:** `agentkit run 'pytest -q'`
 
 ### `agentkit checkpoint list`
 
@@ -304,7 +304,7 @@ snapshot files now
 - **Output `data`:** `id,files`
 - **Errors:** `AK-CHECKPOINT` (unknown checkpoint or checkpoint failure), `AK-PATH` (path missing, outside the repo, a directory, or protected)
 - **Side effects:** state
-- **Example:** `agentkit checkpoint create src/app.py --reason refactor`
+- **Example:** `agentkit checkpoint create a.py`
 
 ### `agentkit verify`
 
@@ -344,7 +344,7 @@ save a memory
 - **Output `data`:** `id,category,pinned,anchors`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor)
 - **Side effects:** state
-- **Example:** `agentkit memory add 'run tests' 'pytest -q' -c tools-models`
+- **Example:** `agentkit memory add t 'pytest -q'`
 
 ### `agentkit memory list`
 
@@ -459,7 +459,7 @@ propose memory+skill edits
 - **Output `data`:** `proposal,actions,by_op`
 - **Errors:** `AK-MEMORY` (unknown memory id, category or anchor), `AK-USAGE` (bad command line arguments)
 - **Side effects:** state
-- **Example:** `agentkit memory curate --since 7d --mode deep`
+- **Example:** `agentkit memory curate --since 7d`
 
 ### `agentkit doctor`
 
@@ -567,7 +567,8 @@ dispatch
 | `--check` | str |  | repeatable; cmd |
 | `--fast-check` | str |  | repeatable; quick |
 | `--role-line` | str |  | manager role |
-| `--allow-baseline-pass` | bool |  | base may pass |
+| `--intent` | str |  | intent |
+| `--allow-baseline-pass` | bool |  | base ok |
 | `--allow` | str |  | repeatable; paths |
 | `--attach` | str |  | repeatable; image |
 | `--skill` | str |  | repeatable; skill |
@@ -579,10 +580,10 @@ dispatch
 | `--memory` | str |  | repeatable; mem id |
 | `--memory-category` | str |  | repeatable; mem cat |
 | `--reviewer` | str |  | reviewer |
-| `--budget-tokens` | int |  | N tokens |
-| `--budget-usd` | float |  | N USD |
-| `--budget-minutes` | float |  | N min |
-| `--max-rounds` | int |  | round cap |
+| `--budget-tokens` | int |  | N |
+| `--budget-usd` | float |  | N |
+| `--budget-minutes` | float |  | N |
+| `--max-rounds` | int |  | cap |
 | `--effort` | str |  | effort |
 | `--usage-token` | str |  | token |
 | `--tier` | str |  | tier |
@@ -593,7 +594,7 @@ dispatch
 - **Output `data`:** `id,status,deduped,budget,language,warn?,fast?`
 - **Errors:** `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-VERIFY-NOCHECK` (verify/task has no check command), `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-LINT` (dispatch lint refused the brief ([tasks] lint = "refuse")), `AK-SCRIPT-NAME` (invalid script name), `AK-SCRIPT-UNKNOWN` (no stored script with that name)
 - **Side effects:** tokens, net, exec
-- **Example:** `agentkit task create x --check true --script s`
+- **Example:** `agentkit task create x --check true`
 
 ### `agentkit task status`
 
@@ -758,7 +759,7 @@ record rejection and reason
 - **Output `data`:** `id,rejected,verdict`
 - **Errors:** `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** state
-- **Example:** `agentkit task reject t1 'wrong approach'`
+- **Example:** `agentkit task reject t1 'why'`
 
 ### `agentkit task clean`
 
@@ -902,7 +903,7 @@ resume Goal/task
 - **Output `data`:** `id,status,task_id`
 - **Errors:** `AK-TASK-STATE` (operation not allowed in the task's current state), `AK-BUDGET` (task stopped: token / USD / time budget exceeded)
 - **Side effects:** tokens, net, exec, state
-- **Example:** `agentkit goal resume g1 --budget-tokens 400000`
+- **Example:** `agentkit goal resume g1`
 
 ### `agentkit goal answer`
 
@@ -985,7 +986,7 @@ index a folder with XERJ
 - **Output `data`:** `backend,prefix,files_indexed,records_total`
 - **Errors:** `AK-PATH` (path missing, outside the repo, a directory, or protected), `AK-MODEL-NONE` (no worker model configured (direct mode)), `AK-INTERNAL` (bug in agentkit (uncaught exception))
 - **Side effects:** state, net
-- **Example:** `agentkit code index . --prefix agentkit`
+- **Example:** `agentkit code index .`
 
 ### `agentkit code memory store`
 
@@ -1000,7 +1001,7 @@ store a note in XERJ memory
 - **Output `data`:** `backend,namespace,result`
 - **Errors:** `AK-INTERNAL` (bug in agentkit (uncaught exception))
 - **Side effects:** state, net
-- **Example:** `agentkit code memory store project 'use pytest'`
+- **Example:** `agentkit code memory store p 'x'`
 
 ### `agentkit code memory recall`
 
@@ -1015,7 +1016,7 @@ recall XERJ memory
 - **Output `data`:** `backend,namespace,hits`
 - **Errors:** `AK-INTERNAL` (bug in agentkit (uncaught exception))
 - **Side effects:** ro, net
-- **Example:** `agentkit code memory recall project 'test command'`
+- **Example:** `agentkit code memory recall p 'x'`
 
 ### `agentkit credential`
 
@@ -1136,7 +1137,7 @@ findings corpus
 - **Output `data`:** `source,entries,stale_at_export,out? | corpus`
 - **Errors:** `AK-EVIDENCE` (an evidence corpus could not be read, is not a corpus, or has no findings), `AK-GROUP-STATE` (group state.json is missing, partial or corrupt; scheduling cannot resume), `AK-TASK-UNKNOWN` (unknown or invalid task id)
 - **Side effects:** ro
-- **Example:** `agentkit evidence export --group g1a2b3c --out facts.json`
+- **Example:** `agentkit evidence export --group g1 --out f.json`
 
 ### `agentkit evidence import`
 
@@ -1151,7 +1152,7 @@ carry facts; stale refused
 - **Output `data`:** `into,added,deduped,entries | findings,doc`
 - **Errors:** `AK-EVIDENCE-STALE` (an evidence corpus cites files that changed in this tree; the import was refused), `AK-USAGE` (bad command line arguments)
 - **Side effects:** state
-- **Example:** `agentkit evidence import facts.json --into group:g1a2b3c`
+- **Example:** `agentkit evidence import f.json --into group:g1`
 
 ### `agentkit eval`
 
@@ -1166,6 +1167,21 @@ terminal tasks -> corpus
 - **Errors:** `AK-USAGE` (bad command line arguments)
 - **Side effects:** repo
 - **Example:** `agentkit eval`
+
+### `agentkit intake`
+
+owner intent gate
+
+| arg | type | default | notes |
+|---|---|---|---|
+| `action` | str |  |  |
+| `rest` | str |  | zero or more; brief \| ID [QID TEXT \| VERSION] |
+| `--from` | str |  | new version of a confirmed intent |
+
+- **Output `data`:** `id,version,status,questions?`
+- **Errors:** `AK-INTENT-UNKNOWN` (no intent record with that id/version), `AK-INTENT-UNCONFIRMED` (intent not confirmed by the owner (or not ready: open questions / no restatement)), `AK-INTENT-IMMUTABLE` (a confirmed intent version is immutable (edit refused or sha256 mismatch)), `AK-SELF-ACCEPT` (a worker process tried to accept or reject a task (AGENTKIT_WORKER_TASK is set))
+- **Side effects:** state
+- **Example:** `agentkit intake start 'add x'`
 
 ### `agentkit route`
 
@@ -1270,7 +1286,7 @@ block, drive scheduler
 - **Output `data`:** `id,done,status,summary | timed_out,next`
 - **Errors:** `AK-GROUP` (unknown or malformed group id / definition), `AK-GROUP-STATE` (group state.json is missing, partial or corrupt; scheduling cannot resume)
 - **Side effects:** state
-- **Example:** `agentkit group wait g1a2b3c --timeout 60`
+- **Example:** `agentkit group wait g1`
 
 ### `agentkit plan create`
 
@@ -1332,7 +1348,7 @@ slices -> group.json
 - **Output `data`:** `plan,file,subtasks,warnings`
 - **Errors:** `AK-PLAN` (plan or slice missing, malformed, or in the wrong state), `AK-USAGE` (bad command line arguments)
 - **Side effects:** ro
-- **Example:** `agentkit plan export-group p1a2b3c --out g.json`
+- **Example:** `agentkit plan export-group p1 --out g.json`
 
 ### `agentkit plan run`
 

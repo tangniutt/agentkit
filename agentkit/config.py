@@ -380,6 +380,9 @@ _RULES = {
     # Upgrade queue item 1: five-tier brief routing, record-only, off by default. Only the switch is
     # validated here; [routing] profiles (model routing for goals) keeps its own checks.
     "routing": {"enabled": ("bool", "a boolean")},
+    # Upgrade queue item 3: intake chain + immutable intent records, off by default.
+    "intake": {"enabled": ("bool", "a boolean"), "strong_model": ("string", "a string (a model alias)"),
+               "skip_tiers": ("tier_list", "a list of direct|investigate|clarify|plan|design")},
     # Upgrade queue item 2: SKILL.md seat metadata, off by default. worker_tokens is the effective
     # skills-zone budget of a worker pack (200-400); [pack] skills_tokens stays the hard ceiling.
     "skills": {"enforce_seats": ("bool", "a boolean"),
@@ -459,6 +462,10 @@ def _valid(kind: str, value) -> bool:
         return value == "" or (isinstance(value, str) and bool(MCP_ENV_RE.match(value)))
     if kind == "string":
         return isinstance(value, str)
+    if kind == "tier_list":
+        from .tiers import TIERS
+
+        return isinstance(value, list) and all(isinstance(v, str) and v in TIERS for v in value)
     return False
 
 

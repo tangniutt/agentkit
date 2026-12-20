@@ -33,7 +33,7 @@ _REQUIRED_MODULES = (
     "deferred.py", "diag.py",
     "direct.py", "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py", "executor.py", "owner_dashboard.py",
     "fsutil.py",
-    "goals.py", "groups.py", "images.py", "isolation.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
+    "goals.py", "groups.py", "images.py", "intake.py", "isolation.py", "lifecycle.py", "lsp.py", "manual.py", "mcp_filter.py", "mcp_server.py", "mcp_stdio.py",
     "memory.py", "models.py", "model_ledger.py", "toolcat.py",
     "netproxy.py", "pack.py", "permissions.py", "plans.py", "protocol.py", "provenance.py", "read.py", "redact.py", "release.py", "repomap.py", "report.py", "resumepack.py",
     "run.py", "router.py", "sandbox.py", "scratchpad.py", "script_shim.py", "scripts.py", "search.py", "secretscan.py", "snapshot.py", "state.py", "statemachine.py", "supervisor.py", "symbols.py", "tasks.py", "tiers.py", "tokens.py", "usage.py", "verify.py", "worker.py",
