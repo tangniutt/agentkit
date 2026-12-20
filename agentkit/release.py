@@ -28,7 +28,7 @@ MANIFEST = "release-manifest.json"
 SUMS = "SHA256SUMS"
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _REQUIRED_MODULES = (
-    "__init__.py", "__main__.py", "acceptance.py", "arbiter.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py", "dashboard_cli.py",
+    "__init__.py", "__main__.py", "acceptance.py", "arbiter.py", "backends.py", "checkpoint.py", "cli.py", "codeintel.py", "coldstart.py", "compress.py", "dashboard_adapter.py", "dashboard_cli.py",
     "config.py", "context.py", "core.py", "credentials.py", "curator.py", "curator_guard.py", "decision.py",
     "deferred.py", "diag.py",
     "direct.py", "dispatch.py", "doctor.py", "edit.py", "events.py", "evidence.py", "evidence_cli.py", "executor.py", "owner_dashboard.py",

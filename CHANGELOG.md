@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.68 — 2026-12-20
+Owner dashboard S1.4: call-manager is now an adapter boundary with a fixed payload (`item_id`, `verified_by`, `age_sec`, `context`). `agentkit.dashboard_adapter` validates that allowlist and dispatches to a webhook, an outbox or a Muse bridge (outbox + optional webhook fan-out); the loopback bridge refuses public binds. The static site blocks duplicate clicks, reports failures, and accepts a per-host adapter URL via `?webhook=`. Added `tests/test_dashboard_adapter.py` and `tests/test_dashboard_adapter_js.py`; a real browser click delivered exactly one payload to a local mock webhook and one Muse outbox line. No worker, pack or manual budget change.
+
 ## 0.3.67 — 2026-12-20
 Owner dashboard S1.3: a portable, build-free static site in `dashboard/` (HTML/CSS/JS only). It reads a same-directory `dashboard-snapshot.json` by default, with `?snapshot=` override; ages and `verified_by` are rendered from the snapshot, never invented by the browser. Badge tiers are fresh / aging (>45m) / stale (>2h), and the landed chain band shows `done` items. Call-manager actions use a fixed payload through configurable adapters. Added `tests/test_dashboard_static.py` with a clean-directory `python -m http.server` portability check, a mobile-viewport screenshot check and a host-identifier scan. No worker, pack or manual budget change.
 

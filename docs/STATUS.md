@@ -1,5 +1,7 @@
 # 进度
 
+**2026-12-20（0.3.68）**：新增队列 S1.4 真叫主管落地：固定 payload 只有 `item_id`/`verified_by`/`age_sec`/`context`，`agentkit.dashboard_adapter` 校验后分发到 webhook、outbox 或 Muse 桥（outbox + 可选 webhook），桥只绑 loopback；静态站防重复点击、失败提示、`?webhook=` 可配宿主地址。夹具先失败后通过；真实浏览器点击一次向本地 mock webhook 送达恰好一条固定 payload，Muse 桥写出 1 行 outbox 并转发 1 次。真实 Linux CI 待验。
+
 **2026-12-20（0.3.67）**：新增队列 S1.3 可移植静态面板落地：`dashboard/` 纯 HTML/CSS/JS，无构建、无后端；默认读同目录 `dashboard-snapshot.json`，`?snapshot=` 可换源。年龄与 `verified_by` 全部取自快照，徽章 fresh/aging(>45m)/stale(>2h)，已落地链条带显示 `done` 项；叫主管按钮走固定 payload 适配器。夹具先失败后通过，含干净目录 `python -m http.server` 与手机视口 390×844 截图核对（三档颜色正确、无横向溢出），真实 Linux CI 待验。
 
 **2026-12-20（0.3.66）**：新增队列 S1.2 needs-you 排序落地：`needs_you()` 按 `awaiting_owner → awaiting_manager → stale → done` 分组，同组按年龄从旧到新；`running` 与 `dispatchable=false` 的聊天记录不进置顶。stale 子标记用运营阈值（活跃片 >3h、老板事项 >24h），与展示徽章（>45m/>2h）分开；快照信封新增 `needs_you`。夹具先失败后通过，真实 Linux CI 待验。0.3.65 真实 GitHub CI run `50557540158`：Linux 3.10/3.12 均 **2212 passed / 0 failed / 3 skipped**，release success，整体 success；Windows direct 仍非阻塞 red，不在范围内。

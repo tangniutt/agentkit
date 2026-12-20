@@ -5,7 +5,7 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.67**（tag `v0.3.67`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 最新版本 **0.3.68**（tag `v0.3.68`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
 - 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
 - 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
@@ -127,4 +127,5 @@ test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task crea
 
 S1.1 快照写入器 — [DONE 0.3.65，CI run `50557540158` 全绿] `agentkit.dashboard_cli` 原子写 `dashboard-snapshot/v1`，白名单字段、强制 verified_by 与年龄档位，密钥/宿主路径/chat ID/goal ID 零泄漏。
 S1.2 needs-you 排序 — [DONE 0.3.66，真实 CI 待验] `awaiting_owner → awaiting_manager → stale → done`，running 与 dispatchable=false 排除；stale 子标记用 >3h/>24h，不等于 >45m/>2h 徽章。
-S1.3 静态面板 — [DONE 0.3.67，真实 CI 待验] 仓库 `dashboard/` 纯静态站读同目录快照，`?snapshot=` 可配；年龄/verified_by 取自快照、徽章三档与已落地链条带齐备，手机视口截图与干净目录 http.server 可移植验收通过。下一片 S1.4 叫主管适配器。
+S1.3 静态面板 — [DONE 0.3.67，真实 CI 待验] 仓库 `dashboard/` 纯静态站读同目录快照，`?snapshot=` 可配；年龄/verified_by 取自快照、徽章三档与已落地链条带齐备，手机视口截图与干净目录 http.server 可移植验收通过。
+S1.4 叫主管适配器 — [DONE 0.3.68，真实 CI 待验] 固定 payload 经 webhook/outbox/Muse 桥分发，桥只绑 loopback；浏览器真点击过本地 mock webhook，重复点击被拦、失败有提示。下一片 S2.1 重复文件检测。
