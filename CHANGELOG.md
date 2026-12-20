@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.67 — 2026-12-20
+Owner dashboard S1.3: a portable, build-free static site in `dashboard/` (HTML/CSS/JS only). It reads a same-directory `dashboard-snapshot.json` by default, with `?snapshot=` override; ages and `verified_by` are rendered from the snapshot, never invented by the browser. Badge tiers are fresh / aging (>45m) / stale (>2h), and the landed chain band shows `done` items. Call-manager actions use a fixed payload through configurable adapters. Added `tests/test_dashboard_static.py` with a clean-directory `python -m http.server` portability check, a mobile-viewport screenshot check and a host-identifier scan. No worker, pack or manual budget change.
+
 ## 0.3.66 — 2026-12-20
 Owner dashboard S1.2: `needs_you()` orders items `awaiting_owner → awaiting_manager → stale → done`, excludes `running` and undispatchable chat records from the top list, and adds operational stale sub-marks distinct from the display badge (active >3h, owner >24h). `build_snapshot()` now carries the ordered `needs_you` list. Added `tests/test_owner_dashboard_needs_you.py`; no worker, pack or manual budget change.
 

@@ -174,6 +174,7 @@ def build_snapshot(items: Iterable[dict], *, now: datetime | None = None, source
         "source": _clean_text(source),
         "items": normalized,
         "needs_you": needs_you(normalized, now=clock),
+        "landed": [i for i in normalized if i["state"] == "done"],
     }
 
 
