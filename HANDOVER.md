@@ -137,3 +137,42 @@ S3.1 role_line 冻结 — [DONE 0.3.71，CI run `50560758548` 全绿] 主管写 
 S3.2 pack 头部注入 — [DONE 0.3.75，CI run `50562226343` 全绿；0.3.72 CI 红已修] `=== ROLE (manager-set) ===` 头部输出，不进 zone、零预算消耗，无 role 时 pack 不变；头部改用列表字面量，保留单一 arbiter 渲染追加点。
 S4.1 status --json v1 — [DONE 0.3.73，CI run `50561868527` 红；0.3.75 已覆盖] `agentkit status` 输出版本化信封，白名单字段 + verified_by + 年龄，密钥/env/prompt/宿主标识零泄漏；手册预算未抬高。
 S4.2 面板换源 — [DONE 0.3.74，CI run `50562040167` 红；0.3.75 已覆盖] `?source=status` 读 `status --json`，徽章/链条带不变，CLI 与面板 needs_you 顺序/staleness 零差异。新增队列 10 步全部完成，真实 CI 已逐片回写。
+
+## 升级队列（2026-12-21 owner 定稿，聪明模型接手前先读）
+
+需求链定稿：模糊需求 → grilling 盘问（先查仓库，代码能答的不问 owner）
+→ sharpen 深入理解 → reframe 对齐术语 → 复述 → **owner 确认**
+→ to-spec → to-tickets 分片 → 派活。小活跳过全链直派（分级路由）。
+sharpen 在确认之前：其新增需求会在复述时摊给 owner 批准；
+确认后的意图不可变、版本化，下游只能引用不能改写。
+来源：pstack（Lauren Tan/土豆姐）+ mattpocock/skills（均 MIT，
+保留出处）；Arena GPT-6.3 评审已融合（seat 元数据、契约图预检、
+五档路由、correct 长期价值最高、benchmark 算力匹配+独立 oracle）。
+
+### 第 0 片：benchmark 试点前置（全量 40×3 之前必须修）
+- 仓库缓存预克隆+基线 checkout 校验；缓存缺失记 infra 失败不记工人失败
+  （试点 5 题 2 题死于克隆/checkout）。
+- token 计量对账：measured_runs>0 而 tokens=0 必须响亮失败，不许报 0。
+- Docker 评测环境（试 InstaBox）；无评测则 resolved 保持 unmeasured，
+  禁止用工人自报代替。试点结果永远 incomplete，不冒充正式 benchmark。
+
+### 后续（每项默认关，benchmark 分臂证明价值才开）
+1. 五档路由 Direct/Investigate/Clarify/Plan/Design + 遥测；
+   benchmark 臂算力匹配，用独立 oracle 不用自家验收门自证。
+2. SKILL.md seat 元数据，调度器强制主管 skill 不进工人包；
+   工人最多挂一个程序 skill，skills zone 实际 200-400 tok（1200 是天花板）。
+3. intake 链落地：查仓库→盘问→sharpen→术语→复述→owner 确认门
+   →不可变意图记录；sharpen/spec 步走强模型，每步 token 成本入账。
+4. to-spec（按复杂度条件触发）→ to-tickets 契约图规划器
+   +确定性预检（依赖无环、写冲突、每票验收）+组级集成验收。
+5. 实施短板：create-verification-skill（项目验证脚本，补 pytest 单腿）、
+   tdd 证据机制（旧代码红且原因对、新代码绿、记录证据）、handoff 标准化。
+6. 复盘闭环：correct 机制化（错误类出现两次→结构性守卫任务，文档最后）、
+   retro 产出假设不产出记忆、no-prose 盲测消融；架构扫描等 benchmark 后。
+
+### 纪律（不变）
+- 范围冻结 M-01..M-22，owner 直接命令除外；pytest 绿才合并；
+  手册预算硬顶（full <5000、overview <1900、per-command <450），
+  只能删词不能涨预算；不删/不 skip 失败测试；错误码进 events.py
+  + docs/errors.md；MIT/Apache/BSD only；无遥测/无密钥；
+  发布包不含记忆；Windows 失败不在范围内。
