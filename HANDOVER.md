@@ -5,13 +5,14 @@
 
 ## 当前状态（已完成、已推送）
 
-- 最新版本 **0.3.64**（tag `v0.3.64`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
+- 最新版本 **0.3.65**（tag `v0.3.65`；本文件按队列进度更新，最终以 `docs/STATUS.md`、Git tag 和真实 CI 为准）。
 - 队列第 1 片已发到 0.3.54，第 2 片 default-deny 已发到 0.3.56，第 3 片 HMAC 验收隔离已发到 0.3.59；0.3.57/0.3.58 的 CI 红已由 0.3.58/0.3.59 修复，历史 tag 保留未改写。
 - 0.3.59 真实 GitHub CI（run `50518130962`）：Linux Python 3.10/3.12 均 **2171 passed / 0 failed / 3 skipped**，release success，整体 success。
 - Windows direct job 仍有平台失败，但 `continue-on-error`，**明确不在当前范围内**，不要顺手修，除非 owner 另行决定。
 - 第 4 片（0.3.60）已落地真实 benchmark harness 与测试；本机无真实网关凭据、Docker daemon 不可用，因此尚未产生真实运行报告，禁止用 fake-run 结果代替。
 - 第 5 片（0.3.61）已把 task-ranked code zone 接入 pack，但默认预算 0 保持关闭；真实 benchmark 报告出现前不要打开新的 default-on。
-- 队列第 6 项（低优先）已开始：advisory fast checks 已发到 0.3.63（CI run `50529611152` 全绿），short plan step 已发到 0.3.64（真实 Linux CI 待验）；剩余刹车 resume 后不重新触发、external steer record-only；需 owner 确认优先级。
+- 队列第 6 项（低优先）已开始：advisory fast checks 已发到 0.3.63（CI run `50529611152` 全绿），short plan step 已发到 0.3.64（CI run `50535896401` Linux 3.10/3.12 均 2201 passed / 0 failed / 3 skipped，release success）；剩余刹车 resume 后不重新触发、external steer record-only；随后按「新增队列」S1.1→S4.2 顺序执行。
+- 新增队列 S1.1 已发到 0.3.65：宿主无关快照写入器 + 白名单脱敏 + 原子写，真实 Linux CI 待验。owner 的修正案 `b4a3e98` 已并入本地历史，面板交付物固定为仓库 `dashboard/` 静态站。
 
 ### 最近落地的关键能力（0.3.44–0.3.52）
 
@@ -73,7 +74,7 @@ pack 目前不带任务相关的代码上下文，被怀疑是长任务跑很多
 
 ### 6. [IN PROGRESS, low priority] 之后（低优先）
 
-test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI 待验。刹车 resume 后不重新触发的问题（citail2/citail3 观察到，折进一片刹车修复）；external steer 目前只是 record-only。
+test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task create --fast-check CMD` 只给 worker 快速反馈，不进验收；真实 Linux CI run `50529611152` 全绿。短 plan step — [DONE 0.3.64] plan 限制为 ≤3 行、≤600 字符的编号短计划，超长 fail closed，不静默截断；真实 Linux CI run `50535896401` 全绿。刹车 resume 后不重新触发的问题（citail2/citail3 观察到，折进一片刹车修复）；external steer 目前只是 record-only。
 
 ## 工作规矩（owner 定，不要违反）
 
@@ -123,3 +124,5 @@ test selection / 快速反馈 — [DONE 0.3.63, advisory fast checks] `task crea
 
 ### 修正案（2026-12-20，owner 批准）— 面板可移植
 面板不能绑死 Muse Space/主聊天：交付物为仓库 `dashboard/` 静态站 + 同目录 JSON，快照路径可配置、JSON 无 Muse 字段，"叫主管"做适配器（验收过本地 mock webhook），自建只绑 localhost/Tailscale 或 Basic Auth，S1.3 加零 Muse 运行时可移植验收。细节见 `docs/owner-dashboard-steps.md` 末尾修正案。其余设计与步骤不变。
+
+S1.1 快照写入器 — [DONE 0.3.65，真实 CI 待验] `agentkit.dashboard_cli` 原子写 `dashboard-snapshot/v1`，白名单字段、强制 verified_by 与年龄档位，密钥/宿主路径/chat ID/goal ID 零泄漏。下一片 S1.2 needs-you 排序。

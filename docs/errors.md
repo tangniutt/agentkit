@@ -103,6 +103,7 @@ draft an issue (never posted automatically): `agentkit feedback --bug <id>`.
 | `AK-SCRIPT-PROVISIONAL` | a worker-authored script is provisional: its origin task was never accepted | accept the task that wrote it, then re-dispatch / run it |
 | `AK-SCRIPT-UNTRUSTED` | a stored script has no trusted verification hash outside the worker-writable script directory | agentkit script verify NAME to record one |
 | `AK-TURN-LIMIT` | task reached its per-segment `--max-rounds` checkpoint | `agentkit task resume ID` (fresh round budget) or `--max-rounds M` |
+| `AK-DASHBOARD` | a dashboard snapshot could not be built, loaded or verified by the allowlist | regenerate with `agentkit.dashboard_cli`; every item needs `item_id`, `state` and `verified_by` |
 
 Event log line fields (JSONL, redacted): `ts, run_id, step, component, event, duration, error_code` + event-specific extras.
 Commands log to `.agentkit/logs/events.jsonl` (rotated at 5 MB); each task logs to `.agentkit/logs/events-<task id>.jsonl`.

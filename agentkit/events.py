@@ -164,6 +164,9 @@ ERRORS: dict = {
                             "agentkit script verify NAME to record one"),
     "AK-TURN-LIMIT": ("task reached its per-segment --max-rounds checkpoint",
                       "agentkit task resume ID (fresh round budget) or --max-rounds M"),
+    # Owner dashboard S1: host-neutral snapshot contract.
+    "AK-DASHBOARD": ("a dashboard snapshot could not be built, loaded or verified by the allowlist",
+                     "regenerate with agentkit.dashboard_cli; every item needs item_id, state and verified_by"),
 }
 
 _RULES = [
