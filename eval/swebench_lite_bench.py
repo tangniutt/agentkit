@@ -300,8 +300,16 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
     measured_completions = [v for v in completions if v is not None]
     resolved_values = [v for v in (official_resolved(r) for r in records) if v is not None]
     expected_runs = expected_instances * expected_trials
+    # An instance the harness could not run is pair excluded: paired arms drop it, so it is
+    # neither a worker failure nor an unresolved run and must not block "complete".
+    pair_excluded = [r for r in records if r.get("pair_excluded")]
+    pair_ids = sorted({str(r.get("instance") or "") for r in pair_excluded})
+    effective_runs = max(0, expected_runs - len(pair_excluded))
+    reportable_runs = len(records) - len(pair_excluded)
     reasons = []
     for r in records:
+        if r.get("pair_excluded"):
+            continue
         if usage_tokens(r.get("usage")) is None:
             reasons.append({"instance": r.get("instance"), "trial": r.get("trial"),
                             "reason": (r.get("usage") or {}).get("reason", "unmeasured")})
@@ -323,11 +331,13 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
         },
         "infra_excluded_runs": sum(1 for r in records if r.get("infra")),
         "infra_by_kind": _infra_by_kind(records),
+        "pair_excluded_runs": len(pair_excluded),
+        "pair_excluded_instances": pair_ids,
         "unmeasured_reasons": reasons,
         "status": ("incomplete" if pilot else
-                   ("complete" if len(records) == expected_runs
-                    and len(resolved_values) == expected_runs
-                    and len(measured) == expected_runs else "incomplete")),
+                   ("complete" if reportable_runs == effective_runs
+                    and len(resolved_values) == effective_runs
+                    and len(measured) == effective_runs else "incomplete")),
         **({"pilot": True, "reason": "pilot"} if pilot else {}),
     }
     if arm_token_budget is not None:
@@ -337,7 +347,7 @@ def summarize(records: list, *, expected_instances: int, expected_trials: int = 
                 if (usage_tokens(r.get("usage")) or 0) > arm_token_budget]
         out["compute"] = {"token_budget_per_run": int(arm_token_budget),
                           "over_budget_runs": over,
-                          "unverified_runs": len(records) - len(measured),
+                          "unverified_runs": reportable_runs - len(measured),
                           "matched": not over and len(measured) == len(records)}
     return out
 
@@ -357,6 +367,66 @@ def _infra_by_kind(records: list) -> dict:
 def _is_infra(reason: str) -> bool:
     text = str(reason or "").lower()
     return any(m in text for m in INFRA_MARKERS)
+
+
+# A blip is worth exactly one more attempt: a rate limit (429), an overloaded host (503) or
+# the network dying under us. Retrying anything else (a broken checkout, a worker that failed
+# the acceptance gate) would only spend quota twice on the same known answer.
+RETRYABLE_MARKERS = (
+    "429", "503", "rate limit", "ratelimit", "too many requests", "service unavailable",
+    "connection", "network", "unreachable", "reset by peer", "temporary failure",
+)
+
+# An instance the harness could not run for its own reasons is dropped from the paired
+# comparison. It is not a worker failure and it is not an "unresolved" instance either.
+PAIR_EXCLUDED = "pair_excluded"
+
+
+def is_retryable_infra(rec: dict) -> bool:
+    """True when this failed trial is a transient infra blip worth one retry."""
+    if not isinstance(rec, dict) or not rec.get("infra"):
+        return False
+    if str(rec.get("infra_kind") or "") == "repo_cache":
+        return False  # a bad checkout stays bad; a retry only burns time and quota
+    text = " ".join(str(rec.get(k) or "") for k in ("error", "reason", "infra_kind")).lower()
+    return any(m in text for m in RETRYABLE_MARKERS)
+
+
+def mark_pair_excluded(rec: dict, why: str = "") -> dict:
+    """Drop this instance from the paired arms: infra broke it, no worker verdict applies."""
+    reason = why or rec.get("error") or rec.get("infra_kind") or "infra failure"
+    rec["pair_excluded"] = True
+    rec["pair_excluded_reason"] = str(reason)[:300]
+    rec["resolution"] = PAIR_EXCLUDED
+    # A run the harness could not perform must never carry a verdict, not even one that
+    # happened to be written before the failure.
+    rec.pop("resolved", None)
+    rec.pop("resolved_by", None)
+    rec["worker_pass"] = False
+    return rec
+
+
+def run_with_retry(attempt, *, retries: int = 1, delay: float = 2.0, sleep=None) -> dict:
+    """Run one trial, retrying a transient infra failure once.
+
+    ``attempt()`` returns the trial record. If that record is an infra failure of the
+    retryable kind (429/503/network) the trial is run again, at most ``retries`` times. A
+    record that is *still* infra-failing is marked ``pair_excluded`` rather than left as an
+    unresolved failure, so paired arms drop the instance instead of scoring it.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    rec = attempt() or {}
+    attempts = 1
+    while attempts <= retries and is_retryable_infra(rec):
+        if delay:
+            sleep(delay)
+        rec = attempt() or {}
+        attempts += 1
+    rec["attempts"] = attempts
+    if rec.get("infra"):
+        mark_pair_excluded(rec)
+    return rec
 
 
 def real_config(backend: str, model: str, *, base_url="", model_id="", key_env="",
@@ -921,7 +991,7 @@ def apply_evaluation(records: list, trial: int, ev: dict) -> None:
     """Annotate one trial's records with the official evaluator's verdicts, and only those."""
     resolved = ev.get("resolved") or {} if ev.get("ok") else {}
     for rec in records:
-        if rec.get("trial") != trial:
+        if rec.get("trial") != trial or rec.get("pair_excluded"):
             continue
         if rec.get("instance") in resolved:
             rec["resolved"] = bool(resolved[rec["instance"]])
@@ -1119,6 +1189,29 @@ def compare_main(argv) -> int:
 # ------------------------------------------------------------------ report / CLI
 
 
+def iter_blocks(items: list, size) -> list:
+    """Split the selection into processing blocks. No (or zero) size means one block."""
+    rows = list(items)
+    n = int(size or 0)
+    if n <= 0 or not rows:
+        return [rows]
+    return [rows[i:i + n] for i in range(0, len(rows), n)]
+
+
+def write_checkpoint(path, report: dict, *, records: list, trial: int, block: int,
+                     blocks_total: int, complete: bool = False):
+    """Rewrite the report after a finished block, so a killed run loses at most one block."""
+    if not path:
+        return None
+    snapshot = {k: v for k, v in report.items() if k not in ("records", "summary")}
+    snapshot["records"] = list(records)
+    snapshot["checkpoint"] = {"trial": int(trial), "block": int(block),
+                              "blocks_total": int(blocks_total),
+                              "records": len(records), "complete": bool(complete)}
+    write_json(path, snapshot)
+    return Path(path)
+
+
 def write_json(path, data: dict) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1164,6 +1257,12 @@ def main(argv=None) -> int:
     ap.add_argument("--run-id", default="ak-swelite")
     ap.add_argument("--max-workers", type=int, default=4)
     ap.add_argument("--cache-level", default="")
+    ap.add_argument("--block-size", type=int, default=0, metavar="N",
+                    help="process instances in blocks of N and write a checkpoint after each "
+                         "block (default 0: one block, no checkpoint)")
+    ap.add_argument("--checkpoint", default="",
+                    help="checkpoint JSON rewritten after every block "
+                         "(default OUT.checkpoint.json when --block-size is set)")
     ap.add_argument("--eval-timeout", type=float, default=7200)
     ap.add_argument("--model-label", default="agentkit")
     ap.add_argument("--prefetch", action="store_true",
@@ -1180,6 +1279,10 @@ def main(argv=None) -> int:
                     help="records carry a hashed arm id; the name goes only to --blind-key")
     ap.add_argument("--blind-key", default="", help="where --blind writes the arm's reveal key")
     a = ap.parse_args(args)
+    if a.block_size < 0:
+        raise BenchError(f"--block-size must be >= 0, got {a.block_size}")
+    if a.block_size and not a.checkpoint:
+        a.checkpoint = str(Path(a.out).with_suffix(".checkpoint.json"))
 
     strategy = DEFAULT_STRATEGY
     if a.arm is None:
@@ -1266,61 +1369,69 @@ def main(argv=None) -> int:
     docker_ok, docker_why = (docker_available() if a.evaluate else (False, "--evaluate not set"))
     report["evaluator_host"] = {"docker": docker_ok, "why": docker_why}
     records = []
+    blocks = iter_blocks(selected, a.block_size)
     for trial in range(1, trials + 1):
         preds = []
-        for instance in selected:
-            ready = pre["instances"].get(str(instance["instance_id"])) or {}
-            if not ready.get("ok"):
-                # Never start a worker (or spend quota) on a checkout we already know is bad.
-                rec = {"instance": str(instance["instance_id"]), "repo": str(instance["repo"]),
-                       "trial": int(trial), "mode": "real", "backend": a.backend, "model": a.model,
-                       "verdict": None, "worker_pass": False, "infra": True,
-                       "infra_kind": "repo_cache",
-                       "usage": {"source": UNMEASURED, "reason": "infra: repo cache not ready"},
-                       "patch_file": None, "patch_bytes": 0,
-                       "error": str(ready.get("error") or "prefetch did not cover this instance")}
-                if arm:
-                    rec["arm"] = arm["name"]
+        for bi, block in enumerate(blocks, start=1):
+            for instance in block:
+                ready = pre["instances"].get(str(instance["instance_id"])) or {}
+                if not ready.get("ok"):
+                    # Never start a worker (or spend quota) on a checkout we already know is bad.
+                    rec = {"instance": str(instance["instance_id"]), "repo": str(instance["repo"]),
+                           "trial": int(trial), "mode": "real", "backend": a.backend, "model": a.model,
+                           "verdict": None, "worker_pass": False, "infra": True,
+                           "infra_kind": "repo_cache",
+                           "usage": {"source": UNMEASURED, "reason": "infra: repo cache not ready"},
+                           "patch_file": None, "patch_bytes": 0,
+                           "error": str(ready.get("error") or "prefetch did not cover this instance")}
+                    if arm:
+                        rec["arm"] = arm["name"]
+                    records.append(mark_pair_excluded(rec))
+                    preds.append(predictions(instance, trial, "", a.model_label))
+                    continue
+                def _attempt():
+                    if strategy == "bare":
+                        # Bare control arm: same checkout, same per-run budget, no AgentKit loop.
+                        return run_bare_one(
+                            instance, trial, workdir=work, repos_dir=repos_dir,
+                            model=a.model, model_id=a.model_id, base_url=a.base_url,
+                            gateway_key=os.environ.get("GW_KEY", ""),
+                            budget_minutes=a.budget_minutes, timeout=a.timeout,
+                            sandbox_mode=a.sandbox_mode,
+                            **({"arm": arm["name"], "arm_token_budget": arm_budget} if arm else {}))
+                    else:
+                        return run_real_one(
+                            instance, trial, workdir=work, repos_dir=repos_dir, home=home,
+                            backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
+                            key_env=a.key_env, worker_config=a.worker_config, gateway_db=a.gateway_db,
+                            usage_prefix=(f"{a.usage_prefix}-{arm['name']}" if arm and a.usage_prefix
+                                          else a.usage_prefix),
+                            budget_minutes=a.budget_minutes,
+                            timeout=a.timeout, sandbox_mode=a.sandbox_mode, context=a.context,
+                            price_in=a.price_in, price_out=a.price_out,
+                            **({"arm": arm["name"], "arm_token_budget": arm_budget,
+                                "arm_config": a.arm_config} if arm else {}))
+                rec = run_with_retry(_attempt)
                 records.append(rec)
-                preds.append(predictions(instance, trial, "", a.model_label))
-                continue
-            if strategy == "bare":
-                # Bare control arm: same checkout, same per-run budget, no AgentKit loop.
-                rec = run_bare_one(
-                    instance, trial, workdir=work, repos_dir=repos_dir,
-                    model=a.model, model_id=a.model_id, base_url=a.base_url,
-                    gateway_key=os.environ.get("GW_KEY", ""),
-                    budget_minutes=a.budget_minutes, timeout=a.timeout,
-                    sandbox_mode=a.sandbox_mode,
-                    **({"arm": arm["name"], "arm_token_budget": arm_budget} if arm else {}))
+                patch = Path(rec["patch_file"]).read_text(encoding="utf-8") if rec.get("patch_file") else ""
+                preds.append(predictions(instance, trial, patch, a.model_label))
+            pred_path = work / f"predictions-t{trial}.jsonl"
+            pred_path.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in preds),
+                                 encoding="utf-8")
+            report[f"predictions_t{trial}"] = str(pred_path)
+            if a.evaluate and docker_ok:
+                ev = evaluate_trial(pred_path, run_id=(f"{a.run_id}-{arm['name']}-t{trial}" if arm
+                                                       else f"{a.run_id}-t{trial}"), eval_dir=work,
+                                    dataset=a.dataset, max_workers=a.max_workers,
+                                    cache_level=a.cache_level, timeout=a.eval_timeout)
             else:
-                rec = run_real_one(
-                    instance, trial, workdir=work, repos_dir=repos_dir, home=home,
-                    backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
-                    key_env=a.key_env, worker_config=a.worker_config, gateway_db=a.gateway_db,
-                    usage_prefix=(f"{a.usage_prefix}-{arm['name']}" if arm and a.usage_prefix
-                                  else a.usage_prefix),
-                    budget_minutes=a.budget_minutes,
-                    timeout=a.timeout, sandbox_mode=a.sandbox_mode, context=a.context,
-                    price_in=a.price_in, price_out=a.price_out,
-                    **({"arm": arm["name"], "arm_token_budget": arm_budget,
-                        "arm_config": a.arm_config} if arm else {}))
-            records.append(rec)
-            patch = Path(rec["patch_file"]).read_text(encoding="utf-8") if rec.get("patch_file") else ""
-            preds.append(predictions(instance, trial, patch, a.model_label))
-        pred_path = work / f"predictions-t{trial}.jsonl"
-        pred_path.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in preds),
-                             encoding="utf-8")
-        report[f"predictions_t{trial}"] = str(pred_path)
-        if a.evaluate and docker_ok:
-            ev = evaluate_trial(pred_path, run_id=(f"{a.run_id}-{arm['name']}-t{trial}" if arm
-                                                   else f"{a.run_id}-t{trial}"), eval_dir=work,
-                                dataset=a.dataset, max_workers=a.max_workers,
-                                cache_level=a.cache_level, timeout=a.eval_timeout)
-        else:
-            ev = {"ok": False, "run_id": f"{a.run_id}-t{trial}", "skipped": docker_why}
-        report["evaluations"].append(ev)
-        apply_evaluation(records, trial, ev)
+                ev = {"ok": False, "run_id": f"{a.run_id}-t{trial}", "skipped": docker_why}
+            report["evaluations"].append(ev)
+            apply_evaluation(records, trial, ev)
+            if a.checkpoint:
+                # A killed run loses at most one block: the finished ones are already saved.
+                write_checkpoint(a.checkpoint, report, records=records, trial=trial,
+                                 block=bi, blocks_total=len(blocks))
     report["records"] = records
     try:
         report["summary"] = summarize(records, expected_instances=len(selected),
