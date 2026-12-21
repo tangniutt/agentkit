@@ -26,6 +26,11 @@ Usage::
     --model-id MODEL_ID --key-env GW_KEY --gateway-db /var/lib/new-api/one-api.db \
     --evaluate --run-id ak-swelite-001 --out /tmp/sl-real.json
 
+  # bare-model arm: the same instance, checkout and budget, but no AgentKit loop at all --
+  # one gateway chat completion that is asked for a unified diff. Patch files, records and
+  # compute accounting are identical, so the two arms are comparable (GW_URL/GW_KEY env)
+  python -m eval.swebench_lite_bench --real ... --arm bare --out bare.json
+
   # benchmark arms (upgrade queue item 1): same selection, same compute per run, tagged by arm;
   # resolved still only from the official evaluator (the independent oracle)
   python -m eval.swebench_lite_bench --real ... --arm baseline --arm-token-budget 400000 --out a.json
@@ -45,12 +50,15 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -109,6 +117,11 @@ RESOLVED_BY = "swebench-evaluator"
 
 # Arm names are labels in report/predictions paths: short, filesystem-safe.
 ARM_RE = r"^[a-z][a-z0-9_-]{0,31}$"
+
+# Run strategies selected by --arm. "agentkit" is the existing behaviour (a real AgentKit task);
+# "bare" is the no-harness control: one gateway chat completion asked for a patch.
+ARM_STRATEGIES = ("agentkit", "bare")
+DEFAULT_STRATEGY = "agentkit"
 
 
 # ------------------------------------------------------------------ corpus / selection
@@ -605,6 +618,261 @@ def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, 
         return rec
 
 
+# ------------------------------------------------------------------ bare-model arm
+
+# The bare arm is the control condition of the benchmark: the *same* instance, the same clean
+# checkout of the base commit and the same per-run budget, but none of AgentKit -- no pack, no
+# tools, no verification loop. The model gets one turn to produce a patch. If a bare model
+# matches the AgentKit arm, the harness added nothing; that is exactly what the arm is for.
+
+BARE_INSTRUCTIONS = (
+    "You are given a software defect report for a repository that is checked out at the exact\n"
+    "commit where the defect was reported. Fix the defect by editing the repository.\n\n"
+    "Answer with ONE unified diff that can be applied with `git apply` from the repository root\n"
+    "(the output of `git diff`). Wrap it in a single ```diff fenced block and put nothing but\n"
+    "the diff inside that block. Do not explain the change and do not ask questions.\n"
+    "If you cannot produce a patch, answer with the single word: IMPOSSIBLE\n"
+)
+
+DIFF_START_MARKERS = ("diff --git ", "--- a/", "Index: ")
+
+
+def bare_prompt(instance: dict) -> str:
+    """The bare arm's whole prompt: instructions plus the problem statement, nothing else.
+
+    Built from :func:`goal` on purpose, so the bare arm sees exactly the same text as the
+    AgentKit arm and no gold patch, test patch, hints or commit hints can leak in.
+    """
+    return BARE_INSTRUCTIONS + "\nProblem statement:\n\"\"\"\n" + goal(instance) + "\n\"\"\"\n"
+
+
+def _clean_diff(text: str) -> str:
+    body = str(text or "").replace("\r\n", "\n").strip("\n")
+    return (body + "\n") if body.strip() else ""
+
+
+def _cut_fence(lines: list) -> list:
+    out = []
+    for line in lines:
+        if line.strip().startswith("```"):
+            break
+        out.append(line)
+    return out
+
+
+DIFF_LINE_PREFIXES = (
+    "diff --git ", "diff --cc ", "diff --combined ", "index ", "--- ", "+++ ", "@@",
+    "\\ No newline", "old mode ", "new mode ", "new file mode ", "deleted file mode ",
+    "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
+    "copy from ", "copy to ", "Binary files ", "GIT binary patch", "literal ", "delta ",
+)
+
+
+def _cut_prose(lines: list) -> list:
+    """Unfenced answers trail off into prose; a diff line starts with ' ', '+', '-', '@' or
+    one of the git headers, so the first line that does neither ends the patch."""
+    out = []
+    for line in lines:
+        if not line.strip():
+            out.append(line)
+        elif line[0] in " +-@" or line.startswith(DIFF_LINE_PREFIXES):
+            out.append(line)
+        else:
+            break
+    return out
+
+
+def extract_diff(text) -> str:
+    """Pull the unified diff out of a model answer, whatever wrapping it used.
+
+    Tried in order: a ```diff/```patch fenced block, any fenced block that holds a diff, an
+    unfenced ``diff --git`` run, and finally a bare ``---``/``+++`` pair. Returns ``""`` when
+    the answer contains no diff at all (the caller records that as an empty prediction, never
+    as a pass).
+    """
+    body = str(text or "").replace("\r\n", "\n")
+    if not body.strip():
+        return ""
+    for m in re.finditer(r"```[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\n(.*?)```", body, re.S):
+        lang, inner = m.group(1).lower(), m.group(2)
+        if lang in ("diff", "patch") or "diff --git " in inner:
+            cleaned = _clean_diff(inner)
+            if cleaned:
+                return cleaned
+    lines = body.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            return _clean_diff("\n".join(_cut_prose(_cut_fence(lines[i:]))))
+    for i, line in enumerate(lines):
+        if line.startswith("--- a/") or line.startswith("--- "):
+            if any(x.startswith("+++ ") for x in lines[i + 1:i + 3]):
+                return _clean_diff("\n".join(_cut_prose(_cut_fence(lines[i:]))))
+    return ""
+
+
+def gateway_url(env=None) -> str:
+    """The gateway base URL for the bare arm: ``--base-url`` style value from env GW_URL."""
+    source = os.environ if env is None else env
+    return str(source.get("GW_URL") or "").strip()
+
+
+def chat_completions_url(base: str) -> str:
+    """``GW_URL`` may be a host, a ``/v1`` root or the full endpoint; accept all three."""
+    root = str(base or "").strip().rstrip("/")
+    if not root:
+        return ""
+    if root.endswith("/chat/completions"):
+        return root
+    return root + "/chat/completions"
+
+
+def http_post_json(url: str, key: str, payload: dict, timeout: float) -> dict:
+    """One JSON POST. Kept separate so tests can stub the network here or at urlopen."""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - explicit gw URL
+        raw = resp.read().decode("utf-8", "replace")
+    try:
+        out = json.loads(raw)
+    except ValueError as e:
+        raise BenchError(f"gateway returned non-JSON: {e}: {raw[:200]}") from None
+    if not isinstance(out, dict):
+        raise BenchError("gateway returned a non-object JSON body")
+    return out
+
+
+def bare_completion(prompt: str, *, url: str, key: str = "", model: str, timeout: float = 900,
+                   temperature: float = 0.0, max_tokens: Optional[int] = None) -> dict:
+    """One chat completion. Usage stays ``gateway``-sourced so token accounting is real."""
+    if not url:
+        raise BenchError("bare arm needs the gateway URL (env GW_URL or --base-url)")
+    if not str(model or "").strip():
+        raise BenchError("bare arm needs a model id (--model-id or --model)")
+    payload = {"model": str(model), "temperature": float(temperature),
+               "messages": [{"role": "user", "content": prompt}]}
+    if max_tokens:
+        payload["max_tokens"] = int(max_tokens)
+    resp = http_post_json(url, key, payload, timeout)
+    try:
+        content = resp["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise BenchError(f"gateway response has no choices[0].message.content: {e}") from None
+    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+    if "prompt_tokens" in usage or "completion_tokens" in usage:
+        try:
+            measured = {"source": "gateway",
+                        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                        "completion_tokens": int(usage.get("completion_tokens") or 0)}
+        except (TypeError, ValueError):
+            measured = {"source": UNMEASURED, "reason": "gateway usage was not numeric"}
+    else:
+        measured = {"source": UNMEASURED, "reason": "gateway response carried no usage"}
+    return {"content": str(content or ""), "usage": measured}
+
+
+def run_bare_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path,
+                 model: str, model_id: str = "", base_url: str = "", gateway_key: str = "",
+                 budget_minutes: float = 30.0, timeout: float = 1800, sandbox_mode: str = "",
+                 arm: str = "", arm_token_budget=None,
+                 temperature: float = 0.0) -> dict:
+    """One bare-arm trial: same checkout, same budget, single shot, patch file like the other arm.
+
+    Nothing here may declare success: ``resolved`` stays unset until the official evaluator runs.
+    """
+    rec = {"instance": str(instance["instance_id"]), "repo": str(instance["repo"]),
+           "trial": int(trial), "mode": "real", "backend": "bare",
+           "model": str(model_id or model), "strategy": "bare",
+           "verdict": None, "worker_pass": False, "infra": False,
+           "usage": {"source": UNMEASURED, "reason": "run did not reach a metered reply"},
+           "patch_file": None, "patch_bytes": 0, "error": None}
+    if arm:
+        rec["arm"] = arm
+    started = time.monotonic()
+    try:
+        root = prepare_repo(instance, repos_dir=repos_dir, workdir=workdir, trial=trial)
+        url = chat_completions_url(base_url or gateway_url())
+        if not url:
+            raise BenchError("bare arm needs the gateway URL: set GW_URL (or --base-url)")
+        # Same per-run wall clock as the AgentKit arm, so the two stay compute matched.
+        cap = int(arm_token_budget) if arm_token_budget else None
+        wait = max(1.0, min(float(timeout), float(budget_minutes) * 60))
+        reply = bare_completion(bare_prompt(instance), url=url,
+                                key=gateway_key or os.environ.get("GW_KEY", ""),
+                                model=(model_id or model), timeout=wait,
+                                temperature=temperature,
+                                max_tokens=cap)
+        rec["usage"] = reply["usage"]
+        rec["rounds"] = 1
+        rec["seconds"] = round(time.monotonic() - started, 2)
+        diff = extract_diff(reply["content"])
+        if not diff:
+            rec["error"] = "model answer contained no unified diff"
+            rec["status"] = "no_patch"
+        else:
+            rec["status"] = "done"
+        # Written in exactly the format the agentkit arm writes: patches/<instance>-t<trial>.patch
+        patch_dir = Path(workdir) / "patches"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        p = patch_dir / f"{re_slug(str(instance['instance_id']))}-t{trial}.patch"
+        p.write_text(diff, encoding="utf-8")
+        rec["patch_file"] = str(p)
+        rec["patch_bytes"] = len(diff.encode("utf-8"))
+        rec["answer_bytes"] = len(str(reply["content"]).encode("utf-8"))
+        return rec
+    except InfraError as e:
+        rec["error"] = str(e)[:500]
+        rec["infra"] = True
+        rec["infra_kind"] = "repo_cache"
+        return rec
+    except urllib.error.HTTPError as e:
+        rec["error"] = f"gateway HTTP {e.code}: {str(e.reason)[:200]}"
+        rec["infra"] = True
+        rec["infra_kind"] = "gateway"
+        return rec
+    except urllib.error.URLError as e:
+        rec["error"] = f"gateway unreachable: {e.reason}"[:500]
+        rec["infra"] = True
+        rec["infra_kind"] = "gateway"
+        return rec
+    except TimeoutError as e:
+        rec["error"] = f"timeout: {e}"[:500]
+        rec["infra"] = True
+        rec["infra_kind"] = "timeout"
+        return rec
+    except Exception as e:
+        why = str(e) or e.__class__.__name__
+        rec["error"] = why[:500]
+        rec["infra"] = _is_infra(why)
+        if rec["infra"]:
+            rec["infra_kind"] = "gateway"
+        return rec
+
+
+def resolve_arm(value, *, token_budget=None, arm_config: str = "", arm_preset: str = "") -> dict:
+    """Split ``--arm`` into the run strategy and the (optional) compute-matched arm label.
+
+    ``--arm`` now names both things, because they are almost always the same thing:
+
+    * ``--arm`` absent or ``agentkit`` -> the existing AgentKit arm, unchanged **and unlabelled**
+      unless a token budget / arm config is also given.
+    * ``--arm bare`` -> the bare-model control, unlabelled.
+    * ``--arm <label>`` (any other name, e.g. ``baseline``, ``noprose``) -> the AgentKit arm
+      tagged as that benchmark arm, exactly as before.
+    * ``--arm bare --arm-token-budget N`` -> bare strategy *and* an arm labelled ``bare``, which
+      is what ``compare`` needs to line it up against another compute-matched arm.
+    """
+    name = str(value or "").strip()
+    strategy = name if name in ARM_STRATEGIES else DEFAULT_STRATEGY
+    labelled = (token_budget is not None or bool((arm_config or "").strip())
+                or bool((arm_preset or "").strip()))
+    label = name if (name and (name not in ARM_STRATEGIES or labelled)) else ""
+    return {"strategy": strategy, "label": label}
+
+
 # ------------------------------------------------------------------ official evaluation
 
 
@@ -900,8 +1168,10 @@ def main(argv=None) -> int:
     ap.add_argument("--model-label", default="agentkit")
     ap.add_argument("--prefetch", action="store_true",
                     help="pre-clone repo mirrors and verify base commits, then stop (no model, no quota)")
-    ap.add_argument("--arm", default="",
-                    help="tag this run as one benchmark arm (requires --arm-token-budget)")
+    ap.add_argument("--arm", default=None, metavar="{agentkit,bare}",
+                    help="run strategy: 'agentkit' (default, a real AgentKit task) or 'bare' "
+                         "(same instance/budget, one gateway chat completion). Any other value "
+                         "tags this run as one benchmark arm and requires --arm-token-budget")
     ap.add_argument("--arm-token-budget", type=int, default=None,
                     help="per-run token cap shared by every arm (compute matching)")
     ap.add_argument("--arm-config", default="", help="extra TOML that defines this arm")
@@ -911,6 +1181,16 @@ def main(argv=None) -> int:
     ap.add_argument("--blind-key", default="", help="where --blind writes the arm's reveal key")
     a = ap.parse_args(args)
 
+    strategy = DEFAULT_STRATEGY
+    if a.arm is None:
+        # --arm absent: the untouched AgentKit path. Arm-only options still need --arm.
+        if a.arm_token_budget is not None or a.arm_config or a.arm_preset or a.blind or a.blind_key:
+            raise BenchError("--arm-token-budget/--arm-config/--arm-preset/--blind need --arm")
+        a.arm = ""
+    else:
+        chosen = resolve_arm(a.arm, token_budget=a.arm_token_budget,
+                             arm_config=a.arm_config, arm_preset=a.arm_preset)
+        strategy, a.arm = chosen["strategy"], chosen["label"]
     arm = None
     if a.arm:
         a.arm_config = preset_config(a.arm_preset, a.arm_config)
@@ -923,8 +1203,6 @@ def main(argv=None) -> int:
             write_json(a.blind_key, key)
         elif a.blind_key:
             raise BenchError("--blind-key needs --blind")
-    elif a.arm_token_budget is not None or a.arm_config or a.arm_preset or a.blind or a.blind_key:
-        raise BenchError("--arm-token-budget/--arm-config/--arm-preset/--blind need --arm")
     instances = load_instances(a.instances)
     if a.pilot:
         if not PILOT_MIN_INSTANCES <= a.count <= MAX_INSTANCES:
@@ -945,7 +1223,7 @@ def main(argv=None) -> int:
     report = {
         "dataset": a.dataset, "instances_file": str(Path(a.instances).resolve()),
         "instances_sha256": instances_sha256(a.instances), "selection_seed": a.seed,
-        "count": len(selected), "trials": trials, "mode": mode,
+        "count": len(selected), "trials": trials, "mode": mode, "strategy": strategy,
         "selected": [{"instance_id": r["instance_id"], "repo": r["repo"],
                       "base_commit": r["base_commit"]} for r in selected],
         "records": [], "evaluations": [], "summary": None,
@@ -976,6 +1254,9 @@ def main(argv=None) -> int:
 
     if not a.gateway_db:
         raise BenchError("real runs require --gateway-db; token measurement is mandatory")
+    if strategy == "bare" and not chat_completions_url(gateway_url()):
+        raise BenchError("--arm bare needs the gateway URL in GW_URL (the key goes in GW_KEY); "
+                         "without it the arm cannot be metered or compared")
     repos_dir = Path(a.repos_dir or (Path(a.work_dir) / "repos"))
     home = Path(a.home or (work / "home"))
     repos_dir.mkdir(parents=True, exist_ok=True)
@@ -1003,17 +1284,27 @@ def main(argv=None) -> int:
                 records.append(rec)
                 preds.append(predictions(instance, trial, "", a.model_label))
                 continue
-            rec = run_real_one(
-                instance, trial, workdir=work, repos_dir=repos_dir, home=home,
-                backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
-                key_env=a.key_env, worker_config=a.worker_config, gateway_db=a.gateway_db,
-                usage_prefix=(f"{a.usage_prefix}-{arm['name']}" if arm and a.usage_prefix
-                              else a.usage_prefix),
-                budget_minutes=a.budget_minutes,
-                timeout=a.timeout, sandbox_mode=a.sandbox_mode, context=a.context,
-                price_in=a.price_in, price_out=a.price_out,
-                **({"arm": arm["name"], "arm_token_budget": arm_budget,
-                    "arm_config": a.arm_config} if arm else {}))
+            if strategy == "bare":
+                # Bare control arm: same checkout, same per-run budget, no AgentKit loop.
+                rec = run_bare_one(
+                    instance, trial, workdir=work, repos_dir=repos_dir,
+                    model=a.model, model_id=a.model_id, base_url=a.base_url,
+                    gateway_key=os.environ.get("GW_KEY", ""),
+                    budget_minutes=a.budget_minutes, timeout=a.timeout,
+                    sandbox_mode=a.sandbox_mode,
+                    **({"arm": arm["name"], "arm_token_budget": arm_budget} if arm else {}))
+            else:
+                rec = run_real_one(
+                    instance, trial, workdir=work, repos_dir=repos_dir, home=home,
+                    backend=a.backend, model=a.model, base_url=a.base_url, model_id=a.model_id,
+                    key_env=a.key_env, worker_config=a.worker_config, gateway_db=a.gateway_db,
+                    usage_prefix=(f"{a.usage_prefix}-{arm['name']}" if arm and a.usage_prefix
+                                  else a.usage_prefix),
+                    budget_minutes=a.budget_minutes,
+                    timeout=a.timeout, sandbox_mode=a.sandbox_mode, context=a.context,
+                    price_in=a.price_in, price_out=a.price_out,
+                    **({"arm": arm["name"], "arm_token_budget": arm_budget,
+                        "arm_config": a.arm_config} if arm else {}))
             records.append(rec)
             patch = Path(rec["patch_file"]).read_text(encoding="utf-8") if rec.get("patch_file") else ""
             preds.append(predictions(instance, trial, patch, a.model_label))
