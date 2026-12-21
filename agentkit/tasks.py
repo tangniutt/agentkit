@@ -3319,6 +3319,8 @@ def compact_status(root: Path, t: dict) -> dict:
         s["stopped"] = t["stopped"]
     if t.get("effort"):
         s["effort"] = t["effort"]
+    if isinstance(t.get("route"), dict) and t["route"].get("tier"):  # routing tier, as `task create` reports it
+        s["route"] = t["route"]["tier"]
     s["rounds"] = t.get("rounds", 0)
     if t.get("max_rounds"):
         prior_rounds = int((t.get("prior") or {}).get("rounds") or 0)

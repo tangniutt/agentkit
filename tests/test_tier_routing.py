@@ -115,6 +115,18 @@ def test_task_create_records_tier_and_event_when_on(repo, ak, fake):
     assert route[0]["component"] == "router"
 
 
+# ---------------------------------------------------------------- status view
+
+def test_compact_status_reports_route_tier_only():
+    from agentkit.tasks import compact_status
+
+    root = Path(".")
+    t = {"id": "T-1", "status": "done", "tokens": 0,
+         "route": {"tier": "direct", "rule": "R5"}}
+    assert compact_status(root, t)["route"] == "direct"
+    assert "route" not in compact_status(root, {"id": "T-1", "status": "done", "tokens": 0})
+
+
 # ---------------------------------------------------------------- benchmark arms
 
 def _rows(n=5):
