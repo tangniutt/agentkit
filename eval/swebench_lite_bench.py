@@ -1287,6 +1287,9 @@ def evaluator_dataset(dataset: str, eval_dir: Path) -> tuple:
             elif value is None:
                 row[field] = "[]"
         row.setdefault("split", "test")
+        if not row.get("image"):
+            iid=str(row.get("instance_id","")).replace("__","_1776_")
+            row["image"]=f"swebench/sweb.eval.x86_64.{iid}:latest"
         normalised.append(row)
     eval_dir.mkdir(parents=True, exist_ok=True)
     out = eval_dir / "dataset-normalized.json"
