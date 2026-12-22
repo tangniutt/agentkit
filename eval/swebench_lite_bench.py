@@ -151,6 +151,8 @@ def load_instances(path) -> list:
         data = rows
     if isinstance(data, dict):
         rows = data.get("test") or data.get("instances")
+        if rows is None and "instance_id" in data:
+            rows = [data]  # a one-row JSONL file parses as a single object, not a wrapper
     else:
         rows = data
     if not isinstance(rows, list) or not rows:
@@ -269,6 +271,133 @@ def reconcile_tokens(records: list) -> None:
     if measured and total <= 0:
         raise TokenReconciliationError(
             f"token reconciliation failed: measured_runs={measured} but tokens=0; refusing to report 0")
+
+
+# ------------------------------------------------------------------ gateway ledger lookup
+#
+# The bench passes ``--usage-token swelite-<instance>-t<trial>``, but that is only the name AgentKit
+# records on the task: the gateway writes the name OF THE API KEY IT SERVED into
+# ``logs.token_name``. A bench run reuses one key, so the name the bench asked for matches zero
+# rows even when every request went through the gateway and was billed -- reconcile reported 0 for
+# runs that were fully metered. The lookup therefore walks from most to least specific and says
+# which one matched, so a weaker attribution is visible instead of silent:
+#
+#   1. ``token`` + ``model``           the key itself is named per trial (best)
+#   2. ``token`` (any model)           the model id changed under one token name
+#   3. ``model`` + the trial window    the only facts the bench really has: weaker attribution,
+#                                      recorded as ``attribution="window+model"``
+#
+# A trial's window is its own wall-clock start/end, so a fallback can never pick up another
+# trial's rows (trials of one instance are minutes apart, and this never crosses instances).
+
+LOOKUP_ATTRIBUTIONS = ("token+model", "token", "window+model")
+
+
+def _open_ledger(db_path):
+    """Open the gateway SQLite read-only (URI ``mode=ro``), or return (None, reason)."""
+    import sqlite3
+
+    path = Path(str(db_path or "").strip()).expanduser()
+    if not str(db_path or "").strip():
+        return None, "no gateway database given (--gateway-db)"
+    if not path.is_file():
+        return None, f"gateway database not found: {path}"
+    try:
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        con.execute("PRAGMA query_only = ON")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(logs)").fetchall()}
+    except Exception as e:  # sqlite3.Error and anything the URI cannot express
+        return None, f"gateway database unreadable: {e}"[:200]
+    if "prompt_tokens" not in columns or "created_at" not in columns:
+        con.close()
+        return None, "gateway database has no logs(prompt_tokens, created_at) table"
+    return con, ""
+
+
+def _ledger_sum(con, where: str, params: tuple) -> dict:
+    row = con.execute(
+        "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
+        "COALESCE(SUM(completion_tokens), 0) FROM logs WHERE " + where, params).fetchone()
+    return {"requests": int(row[0] or 0), "prompt_tokens": int(row[1] or 0),
+            "completion_tokens": int(row[2] or 0)}
+
+
+def gateway_usage(db_path, *, token_name: str = "", models=(), start_epoch, end_epoch) -> dict:
+    """Sum one trial's gateway rows, most specific attribution first. Never raises, never writes."""
+    try:
+        start, end = int(start_epoch), int(end_epoch)
+    except (TypeError, ValueError):
+        return {"source": UNMEASURED, "reason": "trial time window is unknown"}
+    if end < start:
+        return {"source": UNMEASURED, "reason": "trial time window is invalid"}
+    names = []
+    for name in (models if isinstance(models, (list, tuple)) else [models]):
+        text = str(name or "").strip()
+        if text and text not in names:
+            names.append(text)
+    token = str(token_name or "").strip()
+    con, why = _open_ledger(db_path)
+    if con is None:
+        return {"source": UNMEASURED, "reason": why}
+    attempts = []
+    try:
+        if token:
+            for model in names:
+                attempts.append(("token+model",
+                                 "token_name = ? AND model_name = ? AND created_at BETWEEN ? AND ?",
+                                 (token, model, start, end)))
+            attempts.append(("token", "token_name = ? AND created_at BETWEEN ? AND ?",
+                             (token, start, end)))
+        for model in names:
+            attempts.append(("window+model", "model_name = ? AND created_at BETWEEN ? AND ?",
+                             (model, start, end)))
+        seen = {}
+        for attribution, where, params in attempts:
+            got = _ledger_sum(con, where, params)
+            seen[attribution] = got["requests"]
+            if got["requests"]:
+                return {"source": "gateway", "prompt_tokens": got["prompt_tokens"],
+                        "completion_tokens": got["completion_tokens"],
+                        "requests": got["requests"], "attribution": attribution,
+                        "token": token, "model": names[0] if names else "",
+                        "window": {"start": start, "end": end}}
+    except Exception as e:  # sqlite3.Error, a missing column, a locked file
+        return {"source": UNMEASURED, "reason": f"gateway ledger query failed: {e}"[:200]}
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+    return {"source": UNMEASURED,
+            "reason": "no gateway rows for this trial's token name, model or window",
+            "attempts": seen}
+
+
+def reconcile_usage(usage, *, gateway_db: str = "", token_name: str = "", models=(),
+                    start_epoch=None, end_epoch=None) -> dict:
+    """The trial's usage, re-read from the ledger when the report's own number is unusable.
+
+    A report can legitimately carry ``unmeasured`` (accounting off) or a gateway figure of 0 (the
+    name mismatch above). Both cases fall through to the ledger instead of being reported as 0 or
+    thrown away; when the ledger cannot answer either, the original reason is kept and extended so
+    the report says what was tried.
+    """
+    measured = usage_tokens(usage)
+    if measured is not None and measured > 0:
+        return usage
+    if not gateway_db or start_epoch is None:
+        return usage if isinstance(usage, dict) else {"source": UNMEASURED, "reason": "no usage"}
+    found = gateway_usage(gateway_db, token_name=token_name, models=models,
+                          start_epoch=start_epoch, end_epoch=end_epoch)
+    if found.get("source") == "gateway" and (usage_tokens(found) or 0) > 0:
+        if isinstance(usage, dict) and usage.get("reason"):
+            found["report_reason"] = str(usage["reason"])[:200]
+        return found
+    base = dict(usage) if isinstance(usage, dict) else {"source": UNMEASURED,
+                                                       "reason": "report.json has no usage key"}
+    if found.get("reason"):
+        base["reason"] = (f"{base.get('reason') or ''}; ledger fallback: {found['reason']}").strip("; ")[:300]
+    return base
 
 
 def official_resolved(rec: dict):
@@ -590,14 +719,119 @@ def _wait_done(host: Host, tid: str, timeout: float) -> dict:
             return {}
 
 
-def _worker_patch(root: Path, base_commit: str) -> str:
-    r = _git(["add", "-A", "--", ".", ":(exclude).agentkit"], root)
-    if r.returncode:
-        raise BenchError(f"git add failed: {r.stderr[-300:]}")
-    r = _git(["diff", "--cached", "--binary", str(base_commit)], root, timeout=600)
-    if r.returncode:
-        raise BenchError(f"git diff failed: {r.stderr[-300:]}")
-    return r.stdout
+# ------------------------------------------------------------------ patch extraction
+#
+# A worker never edits the checkout the bench cloned: AgentKit dispatches every task into its own
+# git worktree, ``<root>/.agentkit/worktrees/<task-id>/`` on branch ``agentkit/<task-id>``. Diffing
+# ``<root>`` therefore sees a clean tree and wrote a 0-byte patch for every trial of a real run
+# (the pilot's "patch extraction empty" bug), while the worker's changes sat in the worktree the
+# whole time. The patch is taken from the task worktree first and only then from the main
+# checkout, and AgentKit's own admin directory (config, logs, tasks, other worktrees) is never part
+# of a prediction.
+
+WORKTREE_DIR = Path(".agentkit") / "worktrees"
+AGENTKIT_PATHSPEC = ":(exclude).agentkit"
+
+
+def _is_agentkit_path(path: str) -> bool:
+    """True for anything under an ``.agentkit/`` directory, at the root or nested."""
+    parts = [p for p in str(path or "").replace("\\", "/").split("/") if p]
+    return ".agentkit" in parts
+
+
+def strip_agentkit_sections(patch: str) -> str:
+    """Drop every ``diff --git`` section that touches AgentKit's own admin directory.
+
+    The pathspec already excludes ``.agentkit`` on the root, but a nested ``.agentkit`` (or a
+    rename across it) would still leak into a prediction, so the sections are filtered by path as
+    well. A patch without ``diff --git`` headers is returned untouched.
+    """
+    text = str(patch or "")
+    if "diff --git " not in text:
+        return text
+    sections, current = [], None
+    for line in text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if current is not None:
+                sections.append(current)
+            current = [line]
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        sections.append(current)
+    kept = []
+    for sec in sections:
+        paths = []
+        m = re.match(r"diff --git a/(\S+) b/(\S+)", sec[0])
+        if m:
+            paths = [m.group(1), m.group(2)]
+        for line in sec[1:]:
+            if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                paths.append(line.split(" ", 1)[1].strip())
+        if any(_is_agentkit_path(p) for p in paths):
+            continue
+        kept.append("".join(sec))
+    return "".join(kept)
+
+
+def patch_trees(root: Path, task_id: str = "") -> list:
+    """Where a trial's edits can be, most specific first: task worktree, other worktrees, root.
+
+    ``task_id`` is the id the dispatched task reported; its worktree wins. The remaining worktree
+    directories are a fallback for a caller that did not keep the id, and the main checkout is the
+    last resort (content can end up there when a worker or a person edits in place).
+    """
+    root = Path(root)
+    base = root / WORKTREE_DIR
+    trees = []
+    if task_id:
+        first = base / str(task_id)
+        if first.is_dir():
+            trees.append(first)
+    if base.is_dir():
+        try:
+            for d in sorted(base.iterdir()):
+                if d.is_dir() and d not in trees:
+                    trees.append(d)
+        except OSError:
+            pass
+    trees.append(root)
+    return trees
+
+
+def _diff_one_tree(tree: Path, base_commit: str) -> str:
+    """``git diff base`` of one tree, untracked files included, ``.agentkit/`` excluded."""
+    add = _git(["add", "-A", "--", ".", AGENTKIT_PATHSPEC], tree)
+    if add.returncode == 0:
+        d = _git(["diff", "--cached", "--binary", str(base_commit), "--", ".",
+                  AGENTKIT_PATHSPEC], tree, timeout=600)
+    else:
+        # A locked or unwritable index still yields the tracked changes (untracked files are
+        # then missing from the patch, which is honest: nothing was staged for them).
+        d = _git(["diff", "--binary", str(base_commit), "--", ".", AGENTKIT_PATHSPEC],
+                 tree, timeout=600)
+    if d.returncode:
+        raise BenchError(f"git diff failed in {tree}: {d.stderr[-300:]}")
+    return strip_agentkit_sections(d.stdout)
+
+
+def worker_patch(root: Path, base_commit: str, task_id: str = "") -> dict:
+    """The trial's unified diff, taken from the task worktree and only then from the checkout.
+
+    Returns ``{"patch": str, "source": "worktree"|"checkout"|None, "tree": path|None}`` so a
+    report can say where the patch came from instead of silently carrying an empty one.
+    """
+    for tree in patch_trees(root, task_id):
+        patch = _diff_one_tree(tree, base_commit)
+        if patch.strip():
+            kind = "worktree" if tree != Path(root) else "checkout"
+            return {"patch": patch, "source": kind, "tree": str(tree)}
+    return {"patch": "", "source": None, "tree": None}
+
+
+def _worker_patch(root: Path, base_commit: str, task_id: str = "") -> str:
+    """The patch text alone (see :func:`worker_patch` for the provenance)."""
+    return worker_patch(root, base_commit, task_id)["patch"]
 
 
 def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, home: Path,
@@ -639,6 +873,7 @@ def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, 
         if arm_token_budget:
             cmd += ["--budget-tokens", str(int(arm_token_budget))]
         started = time.monotonic()
+        wall_start = int(time.time())
         created = host(*cmd)
         if not created.get("ok"):
             why = (created.get("error") or {}).get("what") or str(created.get("error"))
@@ -664,13 +899,21 @@ def run_real_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path, 
         rec["rounds"] = task.get("rounds")
         rec["seconds"] = round(time.monotonic() - started, 2)
         rec["infra"] = _is_infra(rec.get("reason"))
-        patch = _worker_patch(root, str(instance["base_commit"]))
+        rec["usage"] = reconcile_usage(
+            rec["usage"], gateway_db=gateway_db, token_name=token,
+            models=[model_id, model], start_epoch=wall_start, end_epoch=int(time.time()))
+        found = worker_patch(root, str(instance["base_commit"]), task_id=tid)
+        rec["patch_source"] = found["source"]
+        rec["patch_tree"] = found["tree"]
+        rec["patch_empty_reason"] = (None if found["patch"].strip() else
+                                     "the worker worktree and the checkout are both clean at "
+                                     "the base commit; nothing was edited")
         patch_dir = Path(workdir) / "patches"
         patch_dir.mkdir(parents=True, exist_ok=True)
         p = patch_dir / f"{re_slug(str(instance['instance_id']))}-t{trial}.patch"
-        p.write_text(patch, encoding="utf-8")
+        p.write_text(found["patch"], encoding="utf-8")
         rec["patch_file"] = str(p)
-        rec["patch_bytes"] = len(patch.encode("utf-8"))
+        rec["patch_bytes"] = len(found["patch"].encode("utf-8"))
         return rec
     except InfraError as e:
         rec["error"] = str(e)[:500]
@@ -847,7 +1090,7 @@ def bare_completion(prompt: str, *, url: str, key: str = "", model: str, timeout
 def run_bare_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path,
                  model: str, model_id: str = "", base_url: str = "", gateway_key: str = "",
                  budget_minutes: float = 30.0, timeout: float = 1800, sandbox_mode: str = "",
-                 arm: str = "", arm_token_budget=None,
+                 arm: str = "", arm_token_budget=None, gateway_db: str = "",
                  temperature: float = 0.0) -> dict:
     """One bare-arm trial: same checkout, same budget, single shot, patch file like the other arm.
 
@@ -862,6 +1105,7 @@ def run_bare_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path,
     if arm:
         rec["arm"] = arm
     started = time.monotonic()
+    wall_start = int(time.time())
     try:
         root = prepare_repo(instance, repos_dir=repos_dir, workdir=workdir, trial=trial)
         url = chat_completions_url(base_url or gateway_url())
@@ -875,7 +1119,11 @@ def run_bare_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path,
                                 model=(model_id or model), timeout=wait,
                                 temperature=temperature,
                                 max_tokens=cap)
-        rec["usage"] = reply["usage"]
+        # A gateway reply without usage is metered from the ledger by window + model, the same
+        # fallback the AgentKit arm uses: one attribution rule for both arms.
+        rec["usage"] = reconcile_usage(
+            reply["usage"], gateway_db=gateway_db, models=[model_id or model],
+            start_epoch=wall_start, end_epoch=int(time.time()))
         rec["rounds"] = 1
         rec["seconds"] = round(time.monotonic() - started, 2)
         diff = extract_diff(reply["content"])
@@ -891,6 +1139,7 @@ def run_bare_one(instance: dict, trial: int, *, workdir: Path, repos_dir: Path,
         p.write_text(diff, encoding="utf-8")
         rec["patch_file"] = str(p)
         rec["patch_bytes"] = len(diff.encode("utf-8"))
+        rec["patch_source"] = "model_answer"  # nothing was applied to the checkout
         rec["answer_bytes"] = len(str(reply["content"]).encode("utf-8"))
         return rec
     except InfraError as e:
@@ -1002,19 +1251,76 @@ def apply_evaluation(records: list, trial: int, ev: dict) -> None:
             rec["resolution"] = UNMEASURED
 
 
+# ``make_test_spec`` (swebench/harness/test_spec.py) reads the two test-name fields with
+# ``json.loads(instance["PASS_TO_PASS"])``: a HuggingFace row (the fields are JSON strings) is fine,
+# a local JSON/JSONL file that the loader already decoded to a list raises
+# ``TypeError: the JSON object must be str, bytes or bytearray, not list`` from inside
+# make_test_spec. That traceback hit the bare arm the first time it produced non-empty patches
+# (the AgentKit arm was emptied by the patch bug, so it had nothing to evaluate). Handing the
+# evaluator a locally normalised copy fixes it without asking anyone to re-export the dataset.
+EVAL_SPEC_FIELDS = ("PASS_TO_PASS", "FAIL_TO_PASS")
+
+
+def evaluator_dataset(dataset: str, eval_dir: Path) -> tuple:
+    """``(dataset argument, split)`` for the evaluator, normalised when it points at a file.
+
+    A HuggingFace id is passed through untouched. A local file is rewritten once, with both
+    test-name fields back in the JSON-string form the harness's ``make_test_spec`` expects and a
+    ``split`` column added, into ``<eval_dir>/dataset-normalized.json``.
+    """
+    raw = str(dataset or "").strip()
+    if not raw:
+        raise BenchError("--dataset is empty; use a HuggingFace id such as " + DATASET)
+    p = Path(raw)
+    if not p.is_file():
+        if raw.endswith((".json", ".jsonl")) or "/" in raw and raw.startswith("."):
+            raise BenchError(f"--dataset points at a missing file: {p}")
+        return raw, "test"
+    rows = load_instances(p)
+    normalised = []
+    for row in rows:
+        row = dict(row)
+        for field in EVAL_SPEC_FIELDS:
+            value = row.get(field)
+            if isinstance(value, (list, dict)):
+                row[field] = json.dumps(value)
+            elif value is None:
+                row[field] = "[]"
+        row.setdefault("split", "test")
+        normalised.append(row)
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    out = eval_dir / "dataset-normalized.json"
+    out.write_text(json.dumps(normalised, ensure_ascii=False), encoding="utf-8")
+    return str(out), "test"
+
+
+def evaluator_hint(output: str) -> str:
+    """A plain-language cause for the two evaluator failures this harness has actually caused."""
+    text = str(output or "")
+    lowered = text.lower()
+    if "make_test_spec" in lowered and "json object must be str" in lowered:
+        return ("the evaluator's make_test_spec got a decoded PASS_TO_PASS/FAIL_TO_PASS list; "
+                "run with --dataset <hf-id> or a dataset file the harness can normalise")
+    if "make_test_spec" in lowered:
+        return ("make_test_spec rejected the dataset row: the instance must carry repo, "
+                "base_commit, version, environment_setup_commit and the test-name fields")
+    return ""
+
+
 def evaluate_trial(predictions_path: Path, *, run_id: str, eval_dir: Path, dataset: str,
                    max_workers: int, cache_level: str, timeout: float) -> dict:
     """Run the official SWE-bench evaluator. Requires the MIT-licensed swebench CLI + Docker."""
     eval_dir.mkdir(parents=True, exist_ok=True)
+    dataset_arg, split = evaluator_dataset(dataset, eval_dir)
     executable = shutil.which("swebench")
     if executable:
-        cmd = [executable, "eval", dataset, "-p", str(predictions_path),
-               "--run-id", run_id, "-j", str(max_workers)]
+        cmd = [executable, "eval", dataset_arg, "-p", str(predictions_path),
+               "--run-id", run_id, "-j", str(max_workers), "--split", split]
     else:
         # The legacy module form still exists in SWE-bench and uses underscores.
-        cmd = [PY, "-m", "swebench.harness.run_evaluation", "--dataset_name", dataset,
+        cmd = [PY, "-m", "swebench.harness.run_evaluation", "--dataset_name", dataset_arg,
                "--predictions_path", str(predictions_path), "--run_id", run_id,
-               "--max_workers", str(max_workers)]
+               "--max_workers", str(max_workers), "--split", split]
         if cache_level:
             cmd += ["--cache_level", cache_level]
     try:
@@ -1024,8 +1330,10 @@ def evaluate_trial(predictions_path: Path, *, run_id: str, eval_dir: Path, datas
         return {"ok": False, "error": str(e)[:500], "run_id": run_id}
     result_path = eval_dir / "logs" / "evaluation" / run_id / "results.json"
     if r.returncode or not result_path.exists():
-        return {"ok": False, "error": (r.stdout[-300:] + "\n" + r.stderr[-300:]).strip(),
-                "run_id": run_id, "results_path": str(result_path)}
+        out = (r.stdout[-300:] + "\n" + r.stderr[-300:]).strip()
+        hint = evaluator_hint(r.stdout + "\n" + r.stderr)
+        return {"ok": False, "error": out, "run_id": run_id, "results_path": str(result_path),
+                **({"hint": hint} if hint else {})}
     try:
         resolved = parse_results(result_path)
     except BenchError as e:
@@ -1210,6 +1518,47 @@ def write_checkpoint(path, report: dict, *, records: list, trial: int, block: in
                               "records": len(records), "complete": bool(complete)}
     write_json(path, snapshot)
     return Path(path)
+
+
+def read_checkpoint(path) -> dict:
+    """Read a checkpoint back into ``{"report": {...}, "records": [...], "next": {...}}``.
+
+    A checkpoint is written after every finished block so a killed run loses at most one block;
+    this is the read side, and it is deliberately strict: a snapshot whose record count disagrees
+    with its own ``checkpoint.records`` (a torn write) is refused rather than resumed from
+    half-written state. ``next`` is what a resume has to start from: the trial and block after the
+    last finished one. Returns ``{"report": {}, "records": [], "next": None}`` when there is no
+    checkpoint yet, so a fresh run and a resumed run take the same code path.
+    """
+    if not path:
+        return {"report": {}, "records": [], "next": None, "exists": False}
+    p = Path(path)
+    if not p.is_file():
+        return {"report": {}, "records": [], "next": None, "exists": False}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BenchError(f"checkpoint {p} is unreadable: {e}") from None
+    if not isinstance(data, dict):
+        raise BenchError(f"checkpoint {p} is not a JSON object")
+    point = data.get("checkpoint")
+    records = data.get("records")
+    if not isinstance(point, dict) or not isinstance(records, list):
+        raise BenchError(f"checkpoint {p} has no checkpoint/records block")
+    try:
+        counted = int(point.get("records"))
+        trial = int(point.get("trial"))
+        block = int(point.get("block"))
+        blocks_total = int(point.get("blocks_total"))
+    except (TypeError, ValueError):
+        raise BenchError(f"checkpoint {p} has a malformed checkpoint block") from None
+    if counted != len(records):
+        raise BenchError(f"checkpoint {p} is torn: {len(records)} records but the header says {counted}")
+    report = {k: v for k, v in data.items() if k not in ("records", "checkpoint")}
+    nxt = None if point.get("complete") else {"trial": trial, "block": block + 1,
+                                                "blocks_total": blocks_total}
+    return {"report": report, "records": records, "next": nxt, "exists": True,
+            "complete": bool(point.get("complete"))}
 
 
 def write_json(path, data: dict) -> None:
@@ -1397,7 +1746,7 @@ def main(argv=None) -> int:
                             model=a.model, model_id=a.model_id, base_url=a.base_url,
                             gateway_key=os.environ.get("GW_KEY", ""),
                             budget_minutes=a.budget_minutes, timeout=a.timeout,
-                            sandbox_mode=a.sandbox_mode,
+                            sandbox_mode=a.sandbox_mode, gateway_db=a.gateway_db,
                             **({"arm": arm["name"], "arm_token_budget": arm_budget} if arm else {}))
                     else:
                         return run_real_one(
