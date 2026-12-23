@@ -1,0 +1,416 @@
+"""Run directory layout, atomic status.json, events.jsonl, idempotency keys, janitor.
+
+Everything on disk lives under the runs directory (default ~/.agentkit/runs,
+override --runs-dir or env AGENTKIT_RUNS_DIR):
+
+    <runs_dir>/
+      keys.json                 idempotency key -> run_id index
+      .lock                     flock guarding key index + start
+      worktrees/<run_id>/       isolated git worktree (+ marker .agentkit-run)
+      <run_id>/                 run dir (+ marker .agentkit-run)
+        brief.json  status.json  events.jsonl  trajectory.json  patch.diff
+        worker.log  supervisor.log
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_ENV = 3
+
+REASONS = (
+    "step_limit",
+    "wall_limit",
+    "model_error",
+    "crash",
+    "empty_submission",
+    "needs_input",
+    "cancelled",
+    "env_error",
+)
+
+MARKER = ".agentkit-run"
+
+STATUS_FIELDS = (
+    "run_id",
+    "state",
+    "step",
+    "elapsed_s",
+    "wall_limit_s",
+    "reason",
+    "next",
+)
+
+
+class EnvError(Exception):
+    """Environment problem: missing repo/binary, disk full, permission, ..."""
+
+    def __init__(self, message: str, reason: str = "env_error"):
+        super().__init__(message)
+        self.reason = reason
+
+
+class UsageError(Exception):
+    """Bad command line / arguments."""
+
+
+def default_runs_dir(override: str | None = None) -> Path:
+    if override:
+        return Path(override).expanduser().resolve()
+    env = os.environ.get("AGENTKIT_RUNS_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".agentkit" / "runs").resolve()
+
+
+def atomic_write_json(path: Path, obj: dict) -> None:
+    """Write JSON atomically: temp file in same dir + fsync + os.replace."""
+    path = Path(path)
+    data = json.dumps(obj, indent=2, sort_keys=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def append_event(run_dir: Path, kind: str, reason: str | None = None) -> dict:
+    """Append one event line {"seq","ts","kind","reason"} to events.jsonl."""
+    run_dir = Path(run_dir)
+    events = run_dir / "events.jsonl"
+    seq = 1
+    try:
+        with open(events, "r", encoding="utf-8") as f:
+            seq = sum(1 for line in f if line.strip()) + 1
+    except FileNotFoundError:
+        pass
+    event = {"seq": seq, "ts": round(time.time(), 3), "kind": kind, "reason": reason}
+    with open(events, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event, separators=(",", ":")) + "\n")
+        f.flush()
+    return event
+
+
+_HELD_LOCKS: dict[str, int] = {}
+
+
+@contextmanager
+def file_lock(path: Path):
+    """Exclusive flock, re-entrant within one process (e.g. exclusive start -> key index)."""
+    path = Path(path)
+    key = str(path.resolve())
+    depth = _HELD_LOCKS.get(key, 0)
+    if depth:
+        _HELD_LOCKS[key] = depth + 1
+        try:
+            yield
+        finally:
+            _HELD_LOCKS[key] -= 1
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        _HELD_LOCKS[key] = 1
+        try:
+            yield
+        finally:
+            _HELD_LOCKS.pop(key, None)
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+append_event_raw = append_event
+
+
+@contextmanager
+def run_lock(run_dir: Path):
+    with file_lock(Path(run_dir) / ".lock"):
+        yield
+
+
+def pid_alive(pid: int | None) -> bool:
+    """True if pid exists and is not a zombie."""
+    if not pid or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        # state is the field after the last ')'
+        state = stat.rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            return False
+    except (OSError, IndexError):
+        pass
+    return True
+
+
+def _descendants(root_pid: int) -> list[int]:
+    """Collect descendants of root_pid by walking /proc/*/stat ppid."""
+    children: dict[int, list[int]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(pid)
+    out: list[int] = []
+    stack = list(children.get(root_pid, []))
+    while stack:
+        pid = stack.pop()
+        out.append(pid)
+        stack.extend(children.get(pid, []))
+    return out
+
+
+def kill_tree(pid: int | None, grace: float = 0.0) -> None:
+    """SIGKILL a process, its process group and all its descendants."""
+    if not pid or pid <= 0:
+        return
+    targets = set(_descendants(pid))
+    targets.add(pid)
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == pid:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    for p in targets:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+class RunStore:
+    def __init__(self, runs_dir: Path | str | None = None):
+        self.runs_dir = default_runs_dir(str(runs_dir) if runs_dir else None)
+        self.worktrees_dir = self.runs_dir / "worktrees"
+        self.keys_file = self.runs_dir / "keys.json"
+        self.lock_file = self.runs_dir / ".lock"
+
+    # --- paths -----------------------------------------------------------
+    def ensure(self) -> None:
+        try:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise EnvError(f"cannot create runs dir {self.runs_dir}: {e}") from e
+
+    def run_dir(self, run_id: str) -> Path:
+        return self.runs_dir / run_id
+
+    def worktree_dir(self, run_id: str) -> Path:
+        return self.worktrees_dir / run_id
+
+    # --- idempotency key index -------------------------------------------
+    def get_key(self, key: str) -> str | None:
+        with file_lock(self.lock_file):
+            data = read_json(self.keys_file) or {}
+            rid = data.get(key)
+            if rid and self.run_dir(rid).is_dir():
+                return rid
+            return None
+
+    def set_key(self, key: str, run_id: str) -> None:
+        with file_lock(self.lock_file):
+            data = read_json(self.keys_file) or {}
+            data[key] = run_id
+            try:
+                atomic_write_json(self.keys_file, data)
+            except OSError as e:
+                raise EnvError(f"cannot write key index: {e}") from e
+
+    @contextmanager
+    def exclusive(self):
+        """Serialize run creation (key check + dir creation) across processes."""
+        self.ensure()
+        with file_lock(self.lock_file):
+            yield
+
+    # --- events ----------------------------------------------------------
+    def append_event(self, run_id: str, kind: str, reason: str | None = None) -> dict:
+        return append_event(self.run_dir(run_id), kind, reason)
+
+    # --- status ----------------------------------------------------------
+    def read_status(self, run_id: str) -> dict | None:
+        return read_json(self.run_dir(run_id) / "status.json")
+
+    def write_status(self, run_id: str, status: dict) -> None:
+        path = self.run_dir(run_id) / "status.json"
+        try:
+            atomic_write_json(path, status)
+        except OSError as e:
+            raise EnvError(f"cannot write status: {e}") from e
+
+    def write_marker(self, path: Path, payload: dict) -> None:
+        try:
+            Path(path).write_text(json.dumps(payload), encoding="utf-8")
+        except OSError as e:
+            raise EnvError(f"cannot write marker in {path}: {e}") from e
+
+    # --- janitor ---------------------------------------------------------
+    def janitor(self, active_run_ids: set[str] | None = None) -> list[str]:
+        """Remove orphaned tool-created worktrees/run dirs, ONLY strictly under runs_dir.
+
+        Rules (whitelist):
+          * candidate path must resolve strictly inside runs_dir (no symlink escape),
+          * candidate must carry the `.agentkit-run` marker this tool wrote,
+          * candidate must not belong to an actively running run.
+        A worktree is orphaned when its run dir is gone or terminal.
+        A run dir is orphaned when it has a marker but no readable status.json
+        (interrupted creation). Killed/crashed runs keep their run dir so the
+        manager can read failed/crash + patch.
+        """
+        active = set(active_run_ids or set())
+        removed: list[str] = []
+        root = self.runs_dir.resolve()
+        if not self.runs_dir.is_dir():
+            return removed
+
+        # 1) orphaned worktrees
+        if self.worktrees_dir.is_dir():
+            for entry in sorted(self.worktrees_dir.iterdir()):
+                try:
+                    self._maybe_remove_worktree(entry, root, active, removed)
+                except OSError:
+                    continue
+
+        # 2) orphaned run dirs (marked, no readable status)
+        for entry in sorted(self.runs_dir.iterdir()):
+            if entry.name in ("worktrees", "keys.json", ".lock") or entry.name.startswith("keys.json."):
+                continue
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if not _inside(entry, root) or not (entry / MARKER).is_file():
+                continue
+            if entry.name in active:
+                continue
+            if read_json(entry / "status.json") is None:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed.append(str(entry))
+        return removed
+
+    def _maybe_remove_worktree(self, entry: Path, root: Path, active: set[str], removed: list[str]) -> None:
+        if not entry.is_dir() or entry.is_symlink():
+            return
+        if not _inside(entry, root):
+            return
+        marker = read_json(entry / MARKER)
+        if marker is None:
+            # marker could be plain text written elsewhere; require the file exists
+            if not (entry / MARKER).is_file():
+                return
+            marker = {}
+        run_id = entry.name
+        if run_id in active:
+            return
+        rd = self.run_dir(run_id)
+        if rd.is_dir():
+            status = read_json(rd / "status.json")
+            if status and status.get("state") == "running":
+                # Still possibly live (dead pid recovery keeps the run visible).
+                return
+            if status is None:
+                return  # run dir still being created
+        # remove worktree directory + prune git admin data in its repo
+        shutil.rmtree(entry, ignore_errors=True)
+        removed.append(str(entry))
+        repo = marker.get("repo") if isinstance(marker, dict) else None
+        if repo and Path(repo).is_dir():
+            _run_quiet(["git", "-C", str(repo), "worktree", "prune"])
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        p = path.resolve(strict=True)
+        r = root.resolve(strict=True)
+    except OSError:
+        return False
+    if p == r:
+        return False
+    try:
+        p.relative_to(r)
+        return True
+    except ValueError:
+        return False
+
+
+def _run_quiet(cmd: list[str]) -> None:
+    import subprocess
+
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    except Exception:
+        pass
+
+
+def next_dir_of_package() -> Path:
+    """Directory containing the `agentkit` package (i.e. next/)."""
+    return Path(__file__).resolve().parent.parent
+
+
+def ensure_vendor_on_path() -> None:
+    """Make vendored minisweagent importable regardless of cwd/PYTHONPATH."""
+    vendor = next_dir_of_package() / "vendor"
+    vs = str(vendor)
+    if vendor.is_dir() and vs not in sys.path:
+        sys.path.insert(0, vs)
+
+
+def worker_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for supervisor/worker subprocesses: puts next/ and next/vendor first."""
+    env = dict(os.environ if base is None else base)
+    nxt = str(next_dir_of_package())
+    vendor = str(next_dir_of_package() / "vendor")
+    parts = [nxt, vendor]
+    existing = env.get("PYTHONPATH", "")
+    if existing:
+        parts.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    env["MSWEA_SILENT_STARTUP"] = "1"
+    env.setdefault("MSWEA_COST_TRACKING", "ignore_errors")
+    return env
