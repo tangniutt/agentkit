@@ -150,4 +150,7 @@ acceptance), `vendor/` (byte-identical mini + LICENSE + UPSTREAM — no edits to
 vendored files; upgrade = re-vendor + golden replay), `tests/` (39 tests,
 incl. golden replay, kill-worker terminal state, docker fake + env scrub).
 
+Docs: [philosophy](docs/PHILOSOPHY.md), [design](docs/DESIGN.md),
+[security principles](docs/SECURITY.md).
+
 License: Apache-2.0 (vendored mini-SWE-agent is MIT, see `vendor/LICENSE.md`).
