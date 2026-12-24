@@ -142,6 +142,9 @@ def test_docker_constructs_environment_with_image_and_cwd(tmp_path, repo):
     assert env_info["image"] == "swebench/instance:latest"
     assert env_info["cwd"] == "/testbed"
     assert env_info["forward_env"] == []
+    # Wrapper defaults pull_timeout generously (vendored 120s is too small
+    # for multi-GB eval images); brief spec may still override.
+    assert env_info["pull_timeout"] == 1800
     assert traj["info"]["config"]["environment_type"].endswith("DockerEnvironment")
     # Normal completion removes the container.
     assert "rm -f fake-cid-1" in log.read_text()

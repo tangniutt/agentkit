@@ -869,6 +869,9 @@ def _docker_environment_kwargs(
     for key in ("timeout", "run_args", "container_timeout", "pull_timeout", "interpreter"):
         if key in spec:
             kwargs[key] = spec[key]
+    # Vendored default is 120s; real eval images are 4-11GB and routinely
+    # exceed that on a cold pull. Default generously, spec/env may override.
+    kwargs.setdefault("pull_timeout", 1800)
     kwargs["image"] = image.strip()
     kwargs["cwd"] = str(spec.get("cwd") or env_cfg.get("cwd") or DEFAULT_DOCKER_CWD)
 
