@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Best-of-N manager driver for agentkit.
+
+Starts N independent agentkit runs for the same task, polls them to terminal
+state, judges every finished patch with the outer acceptance runner, and picks
+the lowest-index attempt whose verdict is ``pass``.
+
+Output is a single line of JSON on stdout.  Exit codes follow the main CLI:
+0 winner selected, 1 no passing patch, 2 usage error, 3 environment error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Make the checkout importable when invoked as `python examples/bestof.py`
+# without an editable install / PYTHONPATH.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if (_REPO_ROOT / "agentkit_accept" / "__init__.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from agentkit_accept.accept import verify  # noqa: E402
+
+OK = 0
+FAILED = 1
+USAGE = 2
+ENV = 3
+TERMINAL_STATES = {"done", "failed"}
+DEFAULT_POLL_SECONDS = 20.0
+
+
+class UsageError(Exception):
+    """Bad command line arguments."""
+
+
+class EnvError(Exception):
+    """Environment/CLI invocation problem."""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):  # noqa: D401 - mimic agentkit.cli._Parser
+        raise UsageError(message)
+
+    def exit(self, status=0, message=None):
+        if status:
+            raise UsageError((message or "").strip() or "invalid usage")
+        raise SystemExit(0)
+
+
+def emit(obj: dict) -> int:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def usage_fail(msg: str) -> int:
+    emit(
+        {
+            "error": f"usage: {msg}",
+            "reason": "env_error",
+            "next": "python examples/bestof.py --help",
+        }
+    )
+    return USAGE
+
+
+def env_fail(msg: str, next_cmd: str = "agentkit run list") -> int:
+    emit({"error": msg, "reason": "env_error", "next": next_cmd})
+    return ENV
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = _Parser(
+        prog="bestof",
+        description="Run N agentkit attempts, judge each patch, pick the first pass",
+    )
+    p.add_argument("--repo", required=True, help="git repository to work in")
+    p.add_argument("--task", required=True, help="task text passed to every attempt")
+    p.add_argument("--n", type=int, required=True, help="number of parallel attempts")
+    p.add_argument(
+        "--check",
+        dest="checks",
+        action="append",
+        required=True,
+        help="acceptance shell command (repeatable)",
+    )
+    p.add_argument(
+        "--protected",
+        dest="protected",
+        action="append",
+        default=[],
+        help="protected path glob for acceptance (repeatable)",
+    )
+    p.add_argument("--base", default=None, help="base commit-ish (default: repo HEAD)")
+    p.add_argument("--wall-minutes", type=float, default=None, help="per-run wall limit")
+    p.add_argument("--runs-dir", default=None, help="agentkit runs directory")
+    p.add_argument("--key-prefix", default=None, help="idempotency key prefix")
+    p.add_argument(
+        "--poll-seconds",
+        type=float,
+        default=DEFAULT_POLL_SECONDS,
+        help="seconds between status polls (default 20)",
+    )
+    p.add_argument(
+        "--environment",
+        default=None,
+        help='environment JSON passed through to run start, e.g. \'{"class":"docker","image":"..."}\'',
+    )
+    return p
+
+
+def _validate(ns) -> None:
+    if not isinstance(ns.repo, str) or not ns.repo.strip():
+        raise UsageError("--repo must be non-empty")
+    if not isinstance(ns.task, str) or not ns.task.strip():
+        raise UsageError("--task must be non-empty")
+    if ns.n < 1:
+        raise UsageError("--n must be >= 1")
+    if ns.poll_seconds <= 0:
+        raise UsageError("--poll-seconds must be > 0")
+    if ns.wall_minutes is not None and ns.wall_minutes <= 0:
+        raise UsageError("--wall-minutes must be > 0")
+    for check in ns.checks:
+        if not isinstance(check, str) or not check.strip():
+            raise UsageError("--check must be non-empty")
+    if ns.key_prefix is not None and not str(ns.key_prefix).strip():
+        raise UsageError("--key-prefix must be non-empty")
+    if ns.environment is not None:
+        try:
+            parsed = json.loads(ns.environment)
+        except ValueError as e:
+            raise UsageError(f"invalid --environment JSON: {e}") from e
+        if not isinstance(parsed, dict):
+            raise UsageError("--environment must be a JSON object")
+
+
+def _resolve_head(repo: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise EnvError(f"cannot resolve repo HEAD: {e}") from e
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:300]
+        raise EnvError(f"cannot resolve repo HEAD for {repo}: {detail}")
+    sha = proc.stdout.strip()
+    if not sha:
+        raise EnvError(f"cannot resolve repo HEAD for {repo}")
+    return sha
+
+
+def _child_env() -> dict[str, str]:
+    """Environment for agentkit subprocesses; preserves caller env (stubs/docker)."""
+    env = dict(os.environ)
+    if (_REPO_ROOT / "agentkit" / "__init__.py").is_file():
+        parts = [str(_REPO_ROOT), str(_REPO_ROOT / "vendor")]
+        existing = env.get("PYTHONPATH", "")
+        if existing:
+            parts.extend(existing.split(os.pathsep))
+        seen: set[str] = set()
+        final: list[str] = []
+        for part in parts:
+            if part and part not in seen:
+                seen.add(part)
+                final.append(part)
+        env["PYTHONPATH"] = os.pathsep.join(final)
+    return env
+
+
+def _run_json(cmd: list[str], env: dict[str, str], timeout: float = 120.0) -> tuple[dict | None, str | None]:
+    """Run a manager CLI command and parse its single JSON line."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"cannot execute agentkit CLI: {e}"
+
+    text = (proc.stdout or "").strip()
+    obj = None
+    if text:
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            lines = [line for line in text.splitlines() if line.strip()]
+            if lines:
+                try:
+                    obj = json.loads(lines[-1])
+                except ValueError:
+                    obj = None
+    if not isinstance(obj, dict):
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        return None, f"agentkit exited {proc.returncode} without JSON: {detail}"
+    return {"rc": proc.returncode, "json": obj}, None
+
+
+def _cli_prefix(runs_dir: str | None) -> list[str]:
+    cmd = [sys.executable, "-m", "agentkit"]
+    if runs_dir:
+        cmd += ["--runs-dir", str(runs_dir)]
+    return cmd
+
+
+def _default_key_prefix(task: str) -> str:
+    digest = hashlib.sha256(task.encode("utf-8")).hexdigest()[:12]
+    return f"bestof-{digest}"
+
+
+def _start_attempt(
+    i: int,
+    *,
+    base_cmd: list[str],
+    repo: str,
+    task: str,
+    key: str,
+    base: str | None,
+    wall_minutes: float | None,
+    environment: str | None,
+    env: dict[str, str],
+) -> tuple[dict, str | None]:
+    cmd = base_cmd + [
+        "run",
+        "start",
+        "--repo",
+        repo,
+        "--task",
+        task,
+        "--key",
+        key,
+    ]
+    if base:
+        cmd += ["--base", base]
+    if wall_minutes is not None:
+        cmd += ["--wall-minutes", str(wall_minutes)]
+    if environment is not None:
+        cmd += ["--environment", environment]
+
+    res, err = _run_json(cmd, env, timeout=120.0)
+    if err is not None:
+        return {
+            "i": i,
+            "run_id": None,
+            "state": "failed",
+            "reason": "env_error",
+            "verdict": None,
+            "launch_failed": True,
+            "patch": None,
+        }, err
+    data = res["json"]
+    run_id = data.get("run_id")
+    if res["rc"] != 0 or not isinstance(run_id, str) or not run_id:
+        detail = data.get("error") or data.get("reason") or f"exit {res['rc']}"
+        return {
+            "i": i,
+            "run_id": run_id if isinstance(run_id, str) and run_id else None,
+            "state": "failed",
+            "reason": data.get("reason") or "env_error",
+            "verdict": None,
+            "launch_failed": True,
+            "patch": None,
+        }, str(detail)
+    return {
+        "i": i,
+        "run_id": run_id,
+        "state": "running",
+        "reason": None,
+        "verdict": None,
+        "launch_failed": False,
+        "patch": None,
+    }, None
+
+
+def _poll_until_terminal(attempts: list[dict], base_cmd: list[str], env: dict[str, str], poll_seconds: float) -> None:
+    """Poll `run status` until every launched attempt is done or failed."""
+    pending = [a for a in attempts if a.get("run_id") and not a.get("launch_failed")]
+    while pending:
+        still_pending: list[dict] = []
+        for attempt in pending:
+            run_id = str(attempt["run_id"])
+            res, err = _run_json(base_cmd + ["run", "status", run_id], env, timeout=30.0)
+            if res is None:
+                # A status read failure is terminal for this attempt.
+                attempt["state"] = "failed"
+                attempt["reason"] = "env_error"
+                attempt["verdict"] = None
+                continue
+            data = res["json"]
+            state = data.get("state")
+            if state in TERMINAL_STATES:
+                attempt["state"] = state
+                attempt["reason"] = data.get("reason")
+            elif state == "running":
+                still_pending.append(attempt)
+            elif res["rc"] != 0:
+                attempt["state"] = "failed"
+                attempt["reason"] = data.get("reason") or "env_error"
+                attempt["verdict"] = None
+            else:
+                still_pending.append(attempt)
+        pending = still_pending
+        if pending:
+            time.sleep(poll_seconds)
+
+
+def _fetch_patch(base_cmd: list[str], run_id: str, env: dict[str, str], runs_dir: str | None) -> str | None:
+    res, _ = _run_json(base_cmd + ["run", "result", run_id], env, timeout=60.0)
+    if res is not None and res["rc"] == 0:
+        patch = res["json"].get("patch")
+        if isinstance(patch, str) and patch:
+            return patch
+    # Defensive fallback: the run result contract puts the patch at this path.
+    if runs_dir:
+        candidate = Path(runs_dir).expanduser() / run_id / "patch.diff"
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return None
+
+
+def _judge_attempts(
+    attempts: list[dict],
+    *,
+    repo: str,
+    base: str | None,
+    checks: list[str],
+    protected: list[str],
+    base_cmd: list[str],
+    env: dict[str, str],
+    runs_dir: str | None,
+) -> dict | None:
+    winner: dict | None = None
+    for attempt in attempts:
+        attempt["verdict"] = None
+        if attempt.get("state") != "done":
+            # Failed and empty runs are recorded, never judged.
+            continue
+        patch_path = _fetch_patch(base_cmd, str(attempt["run_id"]), env, runs_dir)
+        if not patch_path:
+            attempt["verdict"] = "fail"
+            continue
+        attempt["patch"] = patch_path
+        try:
+            result = verify(str(repo), base, patch_path, list(checks), list(protected))
+            verdict = result.get("verdict") if isinstance(result, dict) else None
+        except Exception:  # noqa: BLE001 - manager must still emit one JSON line
+            verdict = None
+        if verdict not in ("pass", "fail"):
+            verdict = "fail"
+        attempt["verdict"] = verdict
+        if verdict == "pass" and winner is None:
+            winner = attempt
+    return winner
+
+
+def _next_command(winner: dict | None, repo: str, runs_dir: str | None, attempts: list[dict]) -> str:
+    if winner and winner.get("patch"):
+        return f"git -C {shlex.quote(str(repo))} apply --check {shlex.quote(str(winner['patch']))}"
+    for attempt in attempts:
+        if attempt.get("run_id"):
+            cmd = f"agentkit run result {shlex.quote(str(attempt['run_id']))}"
+            if runs_dir:
+                cmd += f" --runs-dir {shlex.quote(str(runs_dir))}"
+            return cmd
+    cmd = "agentkit run list"
+    if runs_dir:
+        cmd += f" --runs-dir {shlex.quote(str(runs_dir))}"
+    return cmd
+
+
+def _run(ns) -> int:
+    base = ns.base
+    if base is None:
+        base = _resolve_head(ns.repo)
+
+    prefix = ns.key_prefix if ns.key_prefix is not None else _default_key_prefix(ns.task)
+    env = _child_env()
+    base_cmd = _cli_prefix(ns.runs_dir)
+
+    attempts: list[dict] = []
+    launch_errors: list[str] = []
+    for i in range(ns.n):
+        attempt, err = _start_attempt(
+            i,
+            base_cmd=base_cmd,
+            repo=ns.repo,
+            task=ns.task,
+            key=f"{prefix}-{i}",
+            base=base,
+            wall_minutes=ns.wall_minutes,
+            environment=ns.environment,
+            env=env,
+        )
+        attempts.append(attempt)
+        if err:
+            launch_errors.append(err)
+
+    if not any(not a.get("launch_failed") for a in attempts):
+        detail = launch_errors[0] if launch_errors else "all run start invocations failed"
+        nxt = "agentkit run list"
+        if ns.runs_dir:
+            nxt += f" --runs-dir {shlex.quote(str(ns.runs_dir))}"
+        return env_fail(f"failed to start any attempt: {detail}", next_cmd=nxt)
+
+    _poll_until_terminal(attempts, base_cmd, env, ns.poll_seconds)
+
+    winner = _judge_attempts(
+        attempts,
+        repo=ns.repo,
+        base=base,
+        checks=ns.checks,
+        protected=ns.protected,
+        base_cmd=base_cmd,
+        env=env,
+        runs_dir=ns.runs_dir,
+    )
+
+    out_attempts = [
+        {
+            "run_id": a.get("run_id"),
+            "state": a.get("state"),
+            "reason": a.get("reason"),
+            "verdict": a.get("verdict"),
+        }
+        for a in attempts
+    ]
+    emit(
+        {
+            "winner_run_id": winner.get("run_id") if winner else None,
+            "patch": winner.get("patch") if winner else None,
+            "attempts": out_attempts,
+            "next": _next_command(winner, ns.repo, ns.runs_dir, attempts),
+        }
+    )
+    return OK if winner else FAILED
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+        _validate(ns)
+    except UsageError as e:
+        return usage_fail(str(e))
+    except SystemExit as e:
+        return int(e.code or 0)
+
+    try:
+        return _run(ns)
+    except UsageError as e:
+        return usage_fail(str(e))
+    except EnvError as e:
+        return env_fail(str(e))
+    except OSError as e:
+        return env_fail(str(e))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

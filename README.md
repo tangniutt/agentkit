@@ -96,6 +96,29 @@ method, not tamper detection — then run your checks with a scrubbed env and
 per-check timeouts. Verdict is structured JSON with log paths, never inline
 log text. Keep 1–2 checks hidden from the worker; select best-of-N on those.
 
+## Best-of-N (`examples/bestof.py`)
+
+`examples/bestof.py` is the manager-side driver for the intended parallel
+pattern: it starts N independent runs of the same task, polls `run status`
+until each is terminal, judges every `done` patch with
+`agentkit_accept.accept.verify` (protected paths restored first), and returns
+the lowest-index attempt whose verdict is `pass`. Failed/empty attempts are
+recorded without being judged, and the environment spec is passed through to
+`run start` so Docker mode works unchanged.
+
+```bash
+python examples/bestof.py --repo /path/to/repo --task "fix the failing test" \
+  --n 3 --check "python -m pytest -q tests" --protected "tests/**" \
+  --runs-dir ~/.agentkit/runs --poll-seconds 2
+```
+
+It prints one line of JSON:
+`{"winner_run_id":str|null,"patch":str|null,"attempts":[{"run_id","state","reason","verdict"}],"next":str}`.
+Exit codes match the main CLI: 0 winner selected, 1 none passed, 2 usage
+error, 3 environment error (including all `run start` calls failing). Attempts
+use idempotency keys `<key-prefix>-<i>`; omit `--key-prefix` to derive a
+stable prefix from the task hash.
+
 ## Run dir (`~/.agentkit/runs/<run_id>/`, override `--runs-dir` or `AGENTKIT_RUNS_DIR`)
 
 `brief.json`, `status.json` (atomic tmp+rename), `events.jsonl` (append-only),
