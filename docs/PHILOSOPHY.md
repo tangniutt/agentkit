@@ -13,6 +13,15 @@ scheduler) each sounded sensible alone; together they scored 16/40 with
 13 empty patches against the bare loop's 33/40. The census located the
 damage precisely, and the rebuild deleted the layers.
 
+## Simple and efficient: script before model
+
+If a deterministic script can do a job reliably, a model in that loop
+is pure cost — latency, rate limits, failure modes, injection surface.
+The duty supervisor is the worked example: restarting an infra-dead
+run once, running acceptance, picking a best-of-N winner by hidden
+checks, launching a pre-queued slice are all rules, so the supervisor
+is a script. Models are spent only where judgment is actually needed.
+
 ## Help the manager, never control the worker
 
 Exploring for the worker, remembering for the worker, and nagging the
