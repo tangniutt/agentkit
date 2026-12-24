@@ -63,6 +63,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wall-minutes", type=float, default=runner.DEFAULT_WALL_MINUTES)
     s.add_argument("--model", default=None)
     s.add_argument("--target-files", default=None)
+    s.add_argument(
+        "--environment",
+        "--environment-json",
+        dest="environment",
+        default=None,
+        help='environment spec as JSON, e.g. \'{"class":"docker","image":"...","cwd":"/testbed"}\'',
+    )
+    s.add_argument("--environment-class", dest="environment_class", default=None)
+    s.add_argument("--docker-image", "--image", dest="docker_image", default=None)
+    s.add_argument("--docker-cwd", "--cwd", dest="docker_cwd", default=None)
     s.add_argument("--runs-dir", default=None)
 
     for name in ("status", "result", "cancel"):
@@ -94,6 +104,10 @@ def cmd_run_start(ns) -> int:
         wall_minutes=ns.wall_minutes,
         model=ns.model,
         target_files=target_files,
+        environment=ns.environment,
+        docker_image=ns.docker_image,
+        docker_cwd=ns.docker_cwd,
+        environment_class=ns.environment_class,
     )
     emit(out)
     return rc
@@ -114,7 +128,7 @@ def cmd_run_status(ns) -> int:
         line = runner.one_line(view)
     emit(view)
     if status.get("state") == "failed":
-        return FAILED
+        return ENV if status.get("reason") == "env_error" else FAILED
     return OK
 
 
@@ -158,6 +172,10 @@ def cmd_run_result(ns) -> int:
             extra += f" --wall-minutes {max(1, int(round(int(brief['wall_limit_s']) / 60)))}"
         if brief.get("target_files"):
             extra += " --target-files " + shlex.quote(",".join(brief["target_files"]))
+        if brief.get("environment"):
+            extra += " --environment " + shlex.quote(
+                json.dumps(brief["environment"], separators=(",", ":"), sort_keys=True)
+            )
         nxt = f"agentkit run start {extra}"
     else:
         nxt = "agentkit run list"
@@ -168,7 +186,7 @@ def cmd_run_result(ns) -> int:
     if status.get("detail"):
         out["detail"] = str(status["detail"])[:300]
     emit(out)
-    return FAILED
+    return ENV if reason == "env_error" else FAILED
 
 
 def cmd_run_cancel(ns) -> int:

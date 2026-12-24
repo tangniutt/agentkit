@@ -20,8 +20,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -47,6 +49,12 @@ DEFAULT_WALL_MINUTES = 60.0
 DEFAULT_MODEL_CLIENT = "auto"
 
 SUBMIT_MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+DEFAULT_DOCKER_CWD = "/testbed"
+DOCKER_CONFIG = "benchmarks/swebench.yaml"
+LOCAL_CONFIG = "mini.yaml"
+CONTAINER_ID_FILE = "container_id"
+CONTAINER_RECORD_FILE = "container.json"
+SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
 
 
 # ---------------------------------------------------------------------------
@@ -59,11 +67,16 @@ def now() -> float:
 
 def retry_command(repo: str, run_dir: Path, extra: str = "") -> str:
     """A directly executable shell command that re-runs the same task."""
-    brief = shlex.quote(str(Path(run_dir) / "brief.json"))
+    brief_path = Path(run_dir) / "brief.json"
+    brief = shlex.quote(str(brief_path))
     task_expr = f'"$(jq -r .task {brief})"'
     cmd = f"agentkit run start --repo {shlex.quote(str(repo))} --task {task_expr}"
     if extra:
         cmd += " " + extra
+    data = read_json(brief_path) or {}
+    if isinstance(data.get("environment"), dict):
+        env_json = json.dumps(data["environment"], separators=(",", ":"), sort_keys=True)
+        cmd += " --environment " + shlex.quote(env_json)
     return cmd
 
 
@@ -98,6 +111,209 @@ def status_view(store: RunStore, run_id: str, status: dict) -> dict:
 
 def one_line(obj: dict) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# environment specs / docker container bookkeeping
+# ---------------------------------------------------------------------------
+
+def _is_secret_env_name(name: str) -> bool:
+    upper = str(name).upper()
+    return any(upper.endswith(suffix) for suffix in SECRET_SUFFIXES)
+
+
+def _environment_class(environment: Any) -> str:
+    if isinstance(environment, str):
+        cls = environment
+    elif isinstance(environment, dict):
+        cls = environment.get("class") or environment.get("environment_class") or "local"
+    else:
+        return "local"
+    cls = str(cls).strip()
+    low = cls.lower()
+    if low in ("", "local", "localenvironment", "minisweagent.environments.local.localenvironment"):
+        return "local"
+    if low in ("docker", "dockerenvironment", "minisweagent.environments.docker.dockerenvironment"):
+        return "docker"
+    return cls
+
+
+def _is_docker_environment(environment: Any) -> bool:
+    return _environment_class(environment) == "docker"
+
+
+def _parse_environment_spec(value: Any) -> dict | None:
+    """Parse an environment spec from a dict / JSON string / simple class token."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return dict(value)
+    if not isinstance(value, str):
+        raise UsageError("environment must be a JSON object")
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith("@"):
+        try:
+            text = Path(text[1:]).read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise UsageError(f"cannot read environment spec: {e}") from e
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError as e:
+            raise UsageError(f"invalid environment JSON: {e}") from e
+        if not isinstance(parsed, dict):
+            raise UsageError("environment JSON must be an object")
+        return dict(parsed)
+    # Simple key=value pairs, e.g. class=docker,image=foo,cwd=/testbed
+    if "=" in text:
+        out: dict[str, Any] = {}
+        for item in text.split(","):
+            if "=" not in item:
+                raise UsageError(f"invalid environment spec item: {item!r}")
+            key, val = item.split("=", 1)
+            out[key.strip()] = val.strip()
+        return out
+    return {"class": text}
+
+
+def _normalize_environment(
+    environment: Any = None,
+    *,
+    docker_image: str | None = None,
+    docker_cwd: str | None = None,
+    environment_class: str | None = None,
+) -> dict | None:
+    """Combine explicit/env-var settings into the brief environment object.
+
+    Local runs stay represented by ``None`` so their brief.json is unchanged.
+    """
+    if environment is None:
+        environment = os.environ.get("AGENTKIT_ENVIRONMENT")
+    spec = _parse_environment_spec(environment)
+    image = docker_image or os.environ.get("AGENTKIT_DOCKER_IMAGE")
+    cwd = docker_cwd or os.environ.get("AGENTKIT_DOCKER_CWD")
+    env_cls = environment_class or os.environ.get("AGENTKIT_ENVIRONMENT_CLASS")
+
+    if spec is None and (image or env_cls):
+        spec = {}
+    if spec is None:
+        return None
+    spec = dict(spec)
+    if env_cls:
+        spec.setdefault("class", env_cls)
+    if image:
+        spec["image"] = image
+    if cwd:
+        spec["cwd"] = cwd
+    if "class" not in spec and "environment_class" in spec:
+        spec["class"] = spec.pop("environment_class")
+    if "class" not in spec and image:
+        spec["class"] = "docker"
+
+    cls = _environment_class(spec)
+    if cls == "local":
+        # Explicit local is still represented as absent: local briefs are unchanged.
+        return None
+    if cls != "docker":
+        raise UsageError(f"unsupported environment class: {cls}")
+    spec["class"] = "docker"
+    image_val = spec.get("image")
+    if not isinstance(image_val, str) or not image_val.strip():
+        raise UsageError("docker environment requires a non-empty image")
+    spec["image"] = image_val.strip()
+    cwd_val = spec.get("cwd") or DEFAULT_DOCKER_CWD
+    spec["cwd"] = str(cwd_val)
+    return spec
+
+
+def _docker_executable_from_spec(spec: dict | None) -> str:
+    if isinstance(spec, dict) and spec.get("executable"):
+        return str(spec["executable"])
+    return (
+        os.environ.get("MSWEA_DOCKER_EXECUTABLE")
+        or os.environ.get("AGENTKIT_DOCKER_EXECUTABLE")
+        or "docker"
+    )
+
+
+def _write_container_record(
+    run_dir: Path, *, container_id: str, executable: str, image: str, cwd: str
+) -> None:
+    """Persist enough container identity for the guardian to remove it."""
+    cid = str(container_id or "").strip()
+    record = {
+        "container_id": cid,
+        "id": cid,
+        "executable": executable,
+        "image": image,
+        "cwd": cwd,
+    }
+    try:
+        (run_dir / CONTAINER_ID_FILE).write_text(cid, encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        atomic_write_json(run_dir / CONTAINER_RECORD_FILE, record)
+    except OSError:
+        pass
+
+
+def _read_container_record(run_dir: Path) -> tuple[str | None, str | None]:
+    """Return (container_id, executable) recorded for a run, if any."""
+    record = read_json(run_dir / CONTAINER_RECORD_FILE)
+    if isinstance(record, dict):
+        cid = record.get("container_id") or record.get("id")
+        if cid:
+            return str(cid), (str(record.get("executable")) if record.get("executable") else None)
+    try:
+        cid = (run_dir / CONTAINER_ID_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        cid = ""
+    status = read_json(run_dir / "status.json") or {}
+    if not cid:
+        cid = str(status.get("container_id") or "").strip()
+    return (cid or None), None
+
+
+def _remove_recorded_container(
+    run_dir: Path,
+    *,
+    container_id: str | None = None,
+    executable: str | None = None,
+) -> bool:
+    """Force-remove the recorded Docker container (best effort, never raises)."""
+    cid, rec_exe = _read_container_record(run_dir)
+    cid = str(container_id or cid or "").strip()
+    if not cid:
+        return False
+    exe = (
+        executable
+        or rec_exe
+        or os.environ.get("MSWEA_DOCKER_EXECUTABLE")
+        or os.environ.get("AGENTKIT_DOCKER_EXECUTABLE")
+        or "docker"
+    )
+    try:
+        res = subprocess.run(
+            [str(exe), "rm", "-f", cid],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            subprocess.run(
+                [str(exe), "stop", cid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +517,17 @@ class _MinimalOpenAIModel:
     parser so observations match the vendored model classes.
     """
 
-    def __init__(self, *, model_name: str, api_base: str | None, api_key: str | None, context_window: int):
+    def __init__(
+        self,
+        *,
+        model_name: str,
+        api_base: str | None,
+        api_key: str | None,
+        context_window: int,
+        observation_template: str | None = None,
+        format_error_template: str | None = None,
+        multimodal_regex: str | None = None,
+    ):
         if not model_name:
             raise ModelError("no model configured (use --model or AGENTKIT_MODEL)")
         if not api_base:
@@ -310,11 +536,12 @@ class _MinimalOpenAIModel:
         self.api_base = api_base.rstrip("/")
         self.api_key = api_key
         self._context_window = int(context_window)
-        self._observation_template = _mini_observation_template()
-        self._format_error_template = (
+        self._observation_template = observation_template or _mini_observation_template()
+        self._format_error_template = format_error_template or (
             "Tool call error:\n\n<error>\n{{error}}\n</error>\n\n"
             "Reply with exactly one bash tool call with arguments {\"command\": \"your_command_here\"}."
         )
+        self._multimodal_regex = multimodal_regex or ""
         self.config = type("Cfg", (), {"model_name": model_name, "context_window": context_window})()
 
     @property
@@ -379,7 +606,7 @@ class _MinimalOpenAIModel:
             actions = parse_toolcall_actions(
                 _ToolCallShim.wrap(tool_calls),
                 format_error_template=self._format_error_template,
-                template_kwargs={"finish_reason": finish_reason},
+                template_kwargs={"finish_reason": finish_reason, "has_tool_calls": bool(tool_calls)},
             )
         except FormatError as e:
             e.messages[0].setdefault("extra", {}).update(
@@ -463,11 +690,21 @@ def _api_key_from(env: dict[str, str]) -> str | None:
     return env.get("AGENTKIT_API_KEY") or env.get("OPENAI_API_KEY") or None
 
 
-def _build_litellm_model(brief: dict, env: dict[str, str], model_name: str):
+def _build_litellm_model(
+    brief: dict,
+    env: dict[str, str],
+    model_name: str,
+    model_cfg: dict | None = None,
+    apply_model_config: bool = False,
+):
     import litellm  # noqa: F401  (presence check)
     from minisweagent.models.litellm_model import LitellmModel
 
-    kwargs: dict[str, Any] = {"drop_params": True}
+    if apply_model_config and model_cfg:
+        kwargs: dict[str, Any] = dict(model_cfg.get("model_kwargs") or {})
+        kwargs.setdefault("drop_params", True)
+    else:
+        kwargs = {"drop_params": True}
     api_base = env.get("AGENTKIT_API_BASE")
     api_key = _api_key_from(env)
     if api_base:
@@ -476,21 +713,36 @@ def _build_litellm_model(brief: dict, env: dict[str, str], model_name: str):
         kwargs["api_key"] = api_key
     litellm_name = model_name if "/" in model_name else f"openai/{model_name}"
     context_window = int(brief.get("context_window") or env.get("AGENTKIT_CONTEXT_WINDOW") or 200000)
+    extra: dict[str, Any] = {}
+    if apply_model_config and model_cfg:
+        for key in ("observation_template", "format_error_template", "multimodal_regex"):
+            if model_cfg.get(key) is not None:
+                extra[key] = model_cfg[key]
     return LitellmModel(
         model_name=litellm_name,
         model_kwargs=kwargs,
         cost_tracking="ignore_errors",
         context_window=context_window,
+        **extra,
     )
 
 
-def build_model(brief: dict, env: dict[str, str]):
+def build_model(
+    brief: dict,
+    env: dict[str, str],
+    *,
+    model_cfg: dict | None = None,
+    apply_model_config: bool = False,
+):
     stub = env.get("AGENTKIT_STUB_TRANSCRIPT") or brief.get("stub_transcript")
     if stub:
         from minisweagent.models.test_models import DeterministicModel
 
         outputs = _load_stub_outputs(stub)
-        return DeterministicModel(outputs=outputs)
+        model_kwargs: dict[str, Any] = {"outputs": outputs}
+        if apply_model_config and model_cfg and model_cfg.get("observation_template") is not None:
+            model_kwargs["observation_template"] = model_cfg["observation_template"]
+        return DeterministicModel(**model_kwargs)
     model_name = brief.get("model") or env.get("AGENTKIT_MODEL") or ""
     client = (env.get("AGENTKIT_MODEL_CLIENT") or DEFAULT_MODEL_CLIENT).lower()
     if not model_name:
@@ -499,19 +751,24 @@ def build_model(brief: dict, env: dict[str, str]):
         raise ModelError(f"unknown AGENTKIT_MODEL_CLIENT: {client}")
     if client != "minimal":
         try:
-            return _build_litellm_model(brief, env, model_name)
+            return _build_litellm_model(brief, env, model_name, model_cfg, apply_model_config)
         except ImportError:
             if client == "litellm":
                 raise ModelError("litellm is not installed")
         except Exception as e:  # noqa: BLE001
             raise ModelError(f"cannot initialise litellm model: {e}") from e
     context_window = int(brief.get("context_window") or env.get("AGENTKIT_CONTEXT_WINDOW") or 200000)
-    return _MinimalOpenAIModel(
-        model_name=model_name,
-        api_base=env.get("AGENTKIT_API_BASE"),
-        api_key=_api_key_from(env),
-        context_window=context_window,
-    )
+    minimal_kwargs: dict[str, Any] = {
+        "model_name": model_name,
+        "api_base": env.get("AGENTKIT_API_BASE"),
+        "api_key": _api_key_from(env),
+        "context_window": context_window,
+    }
+    if apply_model_config and model_cfg:
+        for key in ("observation_template", "format_error_template", "multimodal_regex"):
+            if model_cfg.get(key) is not None:
+                minimal_kwargs[key] = model_cfg[key]
+    return _MinimalOpenAIModel(**minimal_kwargs)
 
 
 def scrub_env(env: dict[str, str] | None = None) -> list[str]:
@@ -530,21 +787,32 @@ def scrub_env(env: dict[str, str] | None = None) -> list[str]:
 # worker
 # ---------------------------------------------------------------------------
 
-def _load_mini_agent_config() -> dict:
+def _load_mini_agent_config(environment: dict | None = None) -> dict:
     st.ensure_vendor_on_path()
     import yaml
+    import minisweagent
 
-    config_dir = Path(sys.modules["minisweagent"].__file__).resolve().parent / "config"
-    data = yaml.safe_load((config_dir / "mini.yaml").read_text(encoding="utf-8"))
+    config_dir = Path(minisweagent.__file__).resolve().parent / "config"
+    rel = DOCKER_CONFIG if _is_docker_environment(environment) else LOCAL_CONFIG
+    data = yaml.safe_load((config_dir / rel).read_text(encoding="utf-8"))
     return data or {}
 
 
-def _make_supervised_agent(store: RunStore, run_id: str, model, env, task: str, scan_stub: bool):
+def _make_supervised_agent(
+    store: RunStore,
+    run_id: str,
+    model,
+    env,
+    task: str,
+    scan_stub: bool,
+    *,
+    configuration: dict | None = None,
+):
     """Build a DefaultAgent subclass that only hooks step() for status/events."""
     st.ensure_vendor_on_path()
     from minisweagent.agents.default import DefaultAgent
 
-    cfg = _load_mini_agent_config()
+    cfg = configuration if configuration is not None else _load_mini_agent_config()
     agent_cfg = dict(cfg.get("agent") or {})
     model_cfg = dict(cfg.get("model") or {})
     env_cfg = dict(cfg.get("environment") or {})
@@ -573,6 +841,120 @@ def _make_supervised_agent(store: RunStore, run_id: str, model, env, task: str, 
     return agent, model_cfg, env_cfg
 
 
+def _docker_environment_kwargs(
+    spec: dict,
+    env_cfg: dict,
+    env_snapshot: dict[str, str],
+    brief: dict | None = None,
+) -> dict:
+    """Build DockerEnvironment kwargs from the brief environment + swebench template."""
+    if not isinstance(spec, dict):
+        raise EnvError("docker environment spec is missing")
+    image = spec.get("image")
+    if not isinstance(image, str) or not image.strip():
+        raise EnvError("docker environment requires a non-empty image")
+    kwargs: dict[str, Any] = {}
+    for key in ("timeout", "run_args", "container_timeout", "pull_timeout", "interpreter"):
+        if key in env_cfg:
+            kwargs[key] = env_cfg[key]
+    # Static in-container env starts from swebench.yaml. Host secrets are never
+    # merged here and secret-looking keys from the brief are dropped.
+    env_map: dict[str, str] = {}
+    for src in (env_cfg.get("env"), spec.get("env")):
+        if isinstance(src, dict):
+            for key, value in src.items():
+                if not _is_secret_env_name(str(key)):
+                    env_map[str(key)] = str(value)
+    kwargs["env"] = env_map
+    for key in ("timeout", "run_args", "container_timeout", "pull_timeout", "interpreter"):
+        if key in spec:
+            kwargs[key] = spec[key]
+    kwargs["image"] = image.strip()
+    kwargs["cwd"] = str(spec.get("cwd") or env_cfg.get("cwd") or DEFAULT_DOCKER_CWD)
+
+    # Never forward host secrets implicitly. Explicit names are allowed, but a
+    # secret-suffixed name is still filtered out (and worker scrub removes its
+    # value from os.environ before DockerEnvironment.execute can read it).
+    explicit_forward = spec.get("forward_env")
+    if explicit_forward is None and isinstance(brief, dict):
+        explicit_forward = brief.get("forward_env")
+    if explicit_forward is None:
+        forward: list[str] = []
+    elif isinstance(explicit_forward, (list, tuple)):
+        forward = [str(x) for x in explicit_forward if not _is_secret_env_name(str(x))]
+    else:
+        raise EnvError("docker forward_env must be a list of variable names")
+    kwargs["forward_env"] = forward
+
+    exe = (
+        spec.get("executable")
+        or env_snapshot.get("MSWEA_DOCKER_EXECUTABLE")
+        or env_snapshot.get("AGENTKIT_DOCKER_EXECUTABLE")
+    )
+    if exe:
+        kwargs["executable"] = str(exe)
+    return kwargs
+
+
+def _docker_error_detail(e: BaseException) -> str:
+    if isinstance(e, subprocess.CalledProcessError):
+        output = e.stderr if e.stderr is not None else e.stdout
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        output = str(output or "").strip()
+        detail = f"docker command failed (rc={e.returncode})"
+        return f"{detail}: {output[:1000]}" if output else detail
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f"docker command timed out: {e}"
+    if isinstance(e, OSError):
+        return f"docker executable error: {e}"
+    return f"{type(e).__name__}: {e}"
+
+
+def _patch_metadata_from_text(patch_text: str) -> dict:
+    """Derive files/diffstat metadata for a submission patch (no worktree needed)."""
+    files: list[str] = []
+
+    def add(path: str) -> None:
+        path = str(path).strip().split("\t", 1)[0].strip()
+        if path.startswith(("a/", "b/")):
+            path = path[2:]
+        if path and path != "/dev/null" and path not in files:
+            files.append(path)
+
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git "):]
+            try:
+                parts = shlex.split(rest)
+            except ValueError:
+                parts = rest.split()
+            for part in parts[:2]:
+                add(part)
+        elif line.startswith("--- ") or line.startswith("+++ "):
+            add(line[4:])
+
+    diffstat = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="agentkit-patch-") as tmp:
+            res = subprocess.run(
+                ["git", "apply", "--stat", "-"],
+                input=patch_text,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                cwd=tmp,
+            )
+        if res.returncode == 0 and res.stdout.strip():
+            diffstat = res.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if not diffstat or (files and not any(name in diffstat for name in files)):
+        diffstat = "\n".join(files)
+    return {"files": files, "diffstat": diffstat}
+
+
 def worker_main(runs_dir: Path, run_id: str) -> int:
     st.ensure_vendor_on_path()
     store = RunStore(runs_dir)
@@ -586,8 +968,22 @@ def worker_main(runs_dir: Path, run_id: str) -> int:
     env_snapshot = dict(os.environ)
     if brief.get("model"):
         os.environ.setdefault("AGENTKIT_MODEL", brief["model"])
+
+    environment = brief.get("environment")
+    if not isinstance(environment, dict):
+        environment = None
+    docker_mode = _is_docker_environment(environment)
+    cfg = _load_mini_agent_config(environment)
+    model_cfg = dict(cfg.get("model") or {})
+    env_cfg = dict(cfg.get("environment") or {})
+
     try:
-        model = build_model(brief, env_snapshot)
+        model = build_model(
+            brief,
+            env_snapshot,
+            model_cfg=model_cfg if docker_mode else None,
+            apply_model_config=docker_mode,
+        )
     except ModelError as e:
         traceback.print_exc()
         _fail(store, run_id, "model_error", str(e))
@@ -598,100 +994,210 @@ def worker_main(runs_dir: Path, run_id: str) -> int:
         return 0
 
     # Scrub secrets from the worker's own environment BEFORE any bash child runs.
-    # LocalEnvironment merges os.environ at execute time; the model client has
-    # already captured its credentials.
+    # LocalEnvironment merges os.environ at execute time; DockerEnvironment
+    # forwards named variables from os.environ at execute time. The model client
+    # has already captured its credentials.
     scrub_env()
 
-    from minisweagent.environments.local import LocalEnvironment
+    docker_env = None
+    docker_cleaned = False
 
-    agent, model_cfg, env_cfg = _make_supervised_agent(
-        store, run_id, model, None, brief.get("task", ""), True
-    )
-    agent._ak_started_at = float(read_json(run_dir / "status.json").get("started_at", started_at))
-    worktree = brief["worktree"]
-    local_env = LocalEnvironment(
-        cwd=worktree,
-        env=dict(env_cfg.get("env") or {}),
-        timeout=int(env_cfg.get("timeout", 30)),
-    )
-    agent.env = local_env
-
-    task = brief.get("task", "")
-    if brief.get("target_files"):
-        task = f"{task}\n\nHint: focus on these files: {', '.join(brief['target_files'])}"
-    agent.extra_template_vars |= {"task": task}
+    def cleanup_docker() -> None:
+        nonlocal docker_cleaned
+        if docker_env is None or docker_cleaned:
+            return
+        docker_cleaned = True
+        cid = getattr(docker_env, "container_id", None)
+        exe = None
+        try:
+            exe = docker_env.config.executable
+        except Exception:  # noqa: BLE001
+            pass
+        _remove_recorded_container(
+            run_dir,
+            container_id=str(cid) if cid else None,
+            executable=str(exe) if exe else _docker_executable_from_spec(environment),
+        )
+        # We did the synchronous removal ourselves; clear the vendor object's
+        # id so DockerEnvironment.__del__ does not launch a second async cleanup.
+        try:
+            docker_env.container_id = None
+        except Exception:  # noqa: BLE001
+            pass
 
     try:
-        info = agent.run(task)
-    except Exception as e:  # noqa: BLE001
-        traceback.print_exc()
-        reason = "model_error" if _is_model_exception(e) else "crash"
-        _fail(store, run_id, reason, f"{type(e).__name__}: {e}")
-        _safe_save_trajectory(agent, run_dir)
-        return 0
-    _safe_save_trajectory(agent, run_dir)
+        if docker_mode:
+            from minisweagent.environments.docker import DockerEnvironment
 
-    exit_status = info.get("exit_status", "") if isinstance(info, dict) else ""
-    submission = info.get("submission", "") if isinstance(info, dict) else ""
-    step = agent.n_calls
+            try:
+                docker_kwargs = _docker_environment_kwargs(environment, env_cfg, env_snapshot, brief=brief)
+                docker_env = DockerEnvironment(**docker_kwargs)
+            except EnvError as e:
+                traceback.print_exc()
+                _fail(store, run_id, "env_error", str(e))
+                return 3
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                _fail(store, run_id, "env_error", _docker_error_detail(e))
+                return 3
 
-    if exit_status == "Submitted":
-        append_event_raw(run_dir, "submitted", None)
-        try:
-            extracted = extract_patch(Path(worktree), brief["base_sha"])
-        except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
-            detail = f"patch extraction failed: {e}"
-            (run_dir / "extract_error.txt").write_text(detail + "\n", encoding="utf-8")
-            _fail(store, run_id, "crash", detail, step=step)
-            return 0
-        patch_text = extracted["patch"]
-        try:
-            patch_path = run_dir / "patch.diff"
-            patch_path.write_text(patch_text, encoding="utf-8")
-        except OSError as e:
-            _fail(store, run_id, "crash", f"cannot write patch.diff: {e}", step=step)
-            return 0
-        if not patch_text.strip():
-            _fail(
-                store,
-                run_id,
-                "empty_submission",
-                "agent submitted but worktree diff is empty",
-                step=step,
-                files=[],
-                diffstat="",
+            cid = str(getattr(docker_env, "container_id", "") or "").strip()
+            exe = None
+            try:
+                exe = docker_env.config.executable
+            except Exception:  # noqa: BLE001
+                pass
+            exe = str(exe or _docker_executable_from_spec(environment))
+            _write_container_record(
+                run_dir,
+                container_id=cid,
+                executable=exe,
+                image=environment["image"],
+                cwd=environment.get("cwd") or DEFAULT_DOCKER_CWD,
             )
-            return 0
-        _finalize(
+            _update_running(store, run_id, container_id=cid, environment="docker")
+            env_obj = docker_env
+        else:
+            from minisweagent.environments.local import LocalEnvironment
+
+            worktree = brief["worktree"]
+            env_obj = LocalEnvironment(
+                cwd=worktree,
+                env=dict(env_cfg.get("env") or {}),
+                timeout=int(env_cfg.get("timeout", 30)),
+            )
+
+        agent, _model_cfg, _env_cfg = _make_supervised_agent(
             store,
             run_id,
-            "done",
+            model,
             None,
-            "done",
-            None,
-            step=step,
-            patch=str(patch_path.resolve()),
-            files=extracted["files"],
-            diffstat=extracted["diffstat"],
-            submission_len=len(submission or ""),
+            brief.get("task", ""),
+            True,
+            configuration=cfg,
         )
-        return 0
+        agent._ak_started_at = float(read_json(run_dir / "status.json").get("started_at", started_at))
+        agent.env = env_obj
 
-    # Non-submitted terminal conditions from mini's loop.
-    if exit_status == "LimitsExceeded":
-        _fail(store, run_id, "step_limit", f"step limit reached ({DEFAULT_STEP_LIMIT})", step=step)
-    elif exit_status == "TimeExceeded":
-        _fail(store, run_id, "wall_limit", "wall time limit reached", step=step)
-    elif exit_status == "RepeatedFormatError":
-        _fail(store, run_id, "model_error", "repeated format errors from model", step=step)
-    elif exit_status in ("UserInterruption", "NeedsInput"):
-        _fail(store, run_id, "needs_input", f"agent stopped: {exit_status}", step=step)
-    elif exit_status == "Submitted":
-        pass
-    else:
-        _fail(store, run_id, "crash", f"agent exited with status {exit_status!r}", step=step)
-    return 0
+        task = brief.get("task", "")
+        if brief.get("target_files"):
+            task = f"{task}\n\nHint: focus on these files: {', '.join(brief['target_files'])}"
+        agent.extra_template_vars |= {"task": task}
+
+        try:
+            info = agent.run(task)
+        except Exception as e:  # noqa: BLE001
+            cleanup_docker()
+            traceback.print_exc()
+            reason = "model_error" if _is_model_exception(e) else "crash"
+            _fail(store, run_id, reason, f"{type(e).__name__}: {e}")
+            _safe_save_trajectory(agent, run_dir)
+            return 0
+
+        # Clean up before the terminal status becomes visible so a reader that
+        # sees done/failed can rely on the container already being gone.
+        cleanup_docker()
+        _safe_save_trajectory(agent, run_dir)
+
+        exit_status = info.get("exit_status", "") if isinstance(info, dict) else ""
+        submission = info.get("submission", "") if isinstance(info, dict) else ""
+        step = agent.n_calls
+
+        if exit_status == "Submitted":
+            append_event_raw(run_dir, "submitted", None)
+            if docker_mode:
+                patch_text = "" if submission is None else str(submission)
+                try:
+                    patch_path = run_dir / "patch.diff"
+                    patch_path.write_text(patch_text, encoding="utf-8")
+                except OSError as e:
+                    _fail(store, run_id, "crash", f"cannot write patch.diff: {e}", step=step)
+                    return 0
+                if not patch_text.strip():
+                    _fail(
+                        store,
+                        run_id,
+                        "empty_submission",
+                        "agent submitted but submission is empty",
+                        step=step,
+                        files=[],
+                        diffstat="",
+                    )
+                    return 0
+                metadata = _patch_metadata_from_text(patch_text)
+                _finalize(
+                    store,
+                    run_id,
+                    "done",
+                    None,
+                    "done",
+                    None,
+                    step=step,
+                    patch=str(patch_path.resolve()),
+                    files=metadata["files"],
+                    diffstat=metadata["diffstat"],
+                    submission_len=len(patch_text),
+                )
+                return 0
+
+            worktree = brief["worktree"]
+            try:
+                extracted = extract_patch(Path(worktree), brief["base_sha"])
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                detail = f"patch extraction failed: {e}"
+                (run_dir / "extract_error.txt").write_text(detail + "\n", encoding="utf-8")
+                _fail(store, run_id, "crash", detail, step=step)
+                return 0
+            patch_text = extracted["patch"]
+            try:
+                patch_path = run_dir / "patch.diff"
+                patch_path.write_text(patch_text, encoding="utf-8")
+            except OSError as e:
+                _fail(store, run_id, "crash", f"cannot write patch.diff: {e}", step=step)
+                return 0
+            if not patch_text.strip():
+                _fail(
+                    store,
+                    run_id,
+                    "empty_submission",
+                    "agent submitted but worktree diff is empty",
+                    step=step,
+                    files=[],
+                    diffstat="",
+                )
+                return 0
+            _finalize(
+                store,
+                run_id,
+                "done",
+                None,
+                "done",
+                None,
+                step=step,
+                patch=str(patch_path.resolve()),
+                files=extracted["files"],
+                diffstat=extracted["diffstat"],
+                submission_len=len(submission or ""),
+            )
+            return 0
+
+        # Non-submitted terminal conditions from mini's loop.
+        if exit_status == "LimitsExceeded":
+            _fail(store, run_id, "step_limit", f"step limit reached ({DEFAULT_STEP_LIMIT})", step=step)
+        elif exit_status == "TimeExceeded":
+            _fail(store, run_id, "wall_limit", "wall time limit reached", step=step)
+        elif exit_status == "RepeatedFormatError":
+            _fail(store, run_id, "model_error", "repeated format errors from model", step=step)
+        elif exit_status in ("UserInterruption", "NeedsInput"):
+            _fail(store, run_id, "needs_input", f"agent stopped: {exit_status}", step=step)
+        elif exit_status == "Submitted":
+            pass
+        else:
+            _fail(store, run_id, "crash", f"agent exited with status {exit_status!r}", step=step)
+        return 0
+    finally:
+        cleanup_docker()
 
 
 def _is_model_exception(e: BaseException) -> bool:
@@ -733,9 +1239,10 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     elapsed_s=int(max(0.0, t - started)),
                     detail=f"wall limit {wall}s exceeded; worker killed",
                 )
+                _kill_worker(pid)
+                _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
                 append_event_raw(run_dir, "failed", "wall_limit")
-                _kill_worker(pid)
                 return 0
             if pid is not None and not pid_alive(pid):
                 # double-check: maybe worker finalised just before dying
@@ -748,9 +1255,10 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         elapsed_s=int(max(0.0, t - started)),
                         detail="worker process died without writing terminal status",
                     )
+                    _kill_worker(pid)
+                    _remove_recorded_container(run_dir)
                     atomic_write_json(run_dir / "status.json", status2)
                     append_event_raw(run_dir, "failed", "crash")
-                    _kill_worker(pid)
                 return 0
             if pid is None and t - started > 5:
                 status.update(
@@ -760,6 +1268,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     elapsed_s=int(max(0.0, t - started)),
                     detail="worker was never launched",
                 )
+                _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
                 append_event_raw(run_dir, "failed", "crash")
                 return 0
@@ -809,9 +1318,10 @@ def recover_status(store: RunStore, run_id: str) -> dict | None:
                 elapsed_s=int(max(0.0, t - started)),
                 detail="wall limit exceeded (detected on status read)",
             )
+            _kill_worker(pid)
+            _remove_recorded_container(run_dir)
             atomic_write_json(run_dir / "status.json", status)
             append_event_raw(run_dir, "failed", "wall_limit")
-            _kill_worker(pid)
         elif pid is not None and not pid_alive(pid):
             status.update(
                 state="failed",
@@ -820,9 +1330,10 @@ def recover_status(store: RunStore, run_id: str) -> dict | None:
                 elapsed_s=int(max(0.0, t - started)),
                 detail="worker process is gone (detected on status read)",
             )
+            _kill_worker(pid)
+            _remove_recorded_container(run_dir)
             atomic_write_json(run_dir / "status.json", status)
             append_event_raw(run_dir, "failed", "crash")
-            _kill_worker(pid)
         elif pid is None and t - started > 5:
             status.update(
                 state="failed",
@@ -831,6 +1342,7 @@ def recover_status(store: RunStore, run_id: str) -> dict | None:
                 elapsed_s=int(max(0.0, t - started)),
                 detail="worker pid missing (detected on status read)",
             )
+            _remove_recorded_container(run_dir)
             atomic_write_json(run_dir / "status.json", status)
             append_event_raw(run_dir, "failed", "crash")
         return status
@@ -877,6 +1389,10 @@ def start_run(
     wall_minutes: float = DEFAULT_WALL_MINUTES,
     model: str | None = None,
     target_files: list[str] | None = None,
+    environment: dict | str | None = None,
+    docker_image: str | None = None,
+    docker_cwd: str | None = None,
+    environment_class: str | None = None,
 ) -> tuple[dict, int]:
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code)."""
     if not task or not task.strip():
@@ -902,6 +1418,16 @@ def start_run(
 
         repo_root, _ = resolve_repo(repo)
         base_sha = resolve_base(repo_root, base)
+        env_spec = _normalize_environment(
+            environment,
+            docker_image=docker_image,
+            docker_cwd=docker_cwd,
+            environment_class=environment_class,
+        )
+        if env_spec:
+            exe = _docker_executable_from_spec(env_spec)
+            if shutil.which(exe) is None:
+                raise EnvError(f"docker executable not found: {exe}", reason="env_error")
         run_id = _new_run_id(store)
         run_dir = store.run_dir(run_id)
         worktree = store.worktree_dir(run_id)
@@ -934,6 +1460,8 @@ def start_run(
                 "created_at": started_at,
                 "stub_transcript": os.environ.get("AGENTKIT_STUB_TRANSCRIPT") or None,
             }
+            if env_spec:
+                brief["environment"] = env_spec
             atomic_write_json(run_dir / "brief.json", brief)
             (run_dir / "events.jsonl").write_text("", encoding="utf-8")
             status = {
@@ -1020,10 +1548,11 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                     elapsed_s=int(max(0.0, t - started)),
                     detail="cancelled by manager",
                 )
+                pid = status.get("pid")
+                _kill_worker(pid)
+                _remove_recorded_container(store.run_dir(run_id))
                 atomic_write_json(store.run_dir(run_id) / "status.json", status)
                 append_event_raw(store.run_dir(run_id), "cancelled", "cancelled")
-                pid = status.get("pid")
-        _kill_worker(pid)
         status = read_json(store.run_dir(run_id) / "status.json") or status
     view = status_view(store, run_id, status)
     return view, 0
