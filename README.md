@@ -32,6 +32,12 @@ the manager side (brief, status, outer acceptance) and leaves the worker loop
 alone. n=40, so 35 vs 33 is within noise; the claim is *no regression vs the
 bare loop, empty patches cured*, plus a manager interface the bare loop lacks.
 
+Best-of-3 follow-up on the 5 unresolved instances (2 extra attempts each,
+oracle selection): 36/40. Same-prompt resampling had near-zero diversity —
+2 instances produced byte-identical patches all 3 attempts — so best-of-N
+needs deliberate diversity (temperature, brief angle, or model), not just
+more attempts.
+
 ## Migration note (v0.3.x → 0.4)
 
 0.4 is a ground-up rebuild in the same repo. The old CLI, task format, memory
