@@ -1,5 +1,3 @@
-# Copyright 2026 tangniutt and contributors
-# SPDX-License-Identifier: Apache-2.0
-"""AgentKit: a token-frugal coding toolkit for AI agents."""
+"""AgentKit rebuild slice 1: thin manager wrapper over vendored mini-SWE-agent."""
 
-__version__ = "0.3.85"
+__version__ = "0.1.0"

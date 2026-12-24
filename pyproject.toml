@@ -4,47 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentkit"
-version = "0.3.85"
-description = "A lightweight, token-frugal coding toolkit for AI agents (M2 Python prototype)"
-readme = "README.md"
-license = {text = "Apache-2.0"}
+version = "0.4.0"
+description = "Coding tool for agents: thin manager wrapper over vendored mini-SWE-agent"
 requires-python = ">=3.10"
-authors = [{name = "tangniutt and contributors"}]
 dependencies = [
-  "tomli>=1.1; python_version < '3.11'",
-  "tree-sitter-language-pack>=0.7,<2",  # 2.0.0 removed get_parser (codeintel, read #Symbol, edit syntax gate)
+  # Required to import the vendored minisweagent core (DefaultAgent,
+  # LocalEnvironment, DeterministicModel, config): see vendor/UPSTREAM.md.
+  "pydantic>=2.0",
+  "jinja2",
+  "pyyaml",
+  "python-dotenv",
+  "platformdirs",
+  "rich",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "pyyaml>=6", "build>=1.2"]
-cursor = ["cursor-sdk>=1.5.2"]  # optional proprietary official SDK; not vendored
+litellm = ["litellm>=1.75.5"]
+dev = ["pytest>=7"]
 
 [project.scripts]
 agentkit = "agentkit.cli:main"
 
-[project.urls]
-Homepage = "https://github.com/tangniutt/agentkit"
-
 [tool.setuptools.packages.find]
-include = ["agentkit*"]
-
-[tool.setuptools.package-data]
-agentkit = [
-  "filters/*.json",
-  "skills/cost-efficient-ai-development/SKILL.md",
-  "skills/cost-efficient-ai-development/references/*.md",
-  "skills/cost-efficient-ai-development/templates/*.md",
-  "skills/cost-efficient-ai-development/scripts/*.py",
-  "skills/ai-dev-team/SKILL.md",
-  "skills/ai-dev-team/templates/*.md",
-  "skills/chief-architect/SKILL.md",
-  "skills/code-reviewer/SKILL.md",
-  "skills/acceptance/SKILL.md",
-  "skills/domain-architect/SKILL.md",
-  "skills/tech-lead-integration/SKILL.md",
-  "skills/qa-engineer/SKILL.md",
-]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-markers = ["requires_bwrap: test exercises real bubblewrap process isolation"]
+where = [".", "vendor"]
+include = ["agentkit*", "minisweagent*"]

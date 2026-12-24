@@ -389,7 +389,7 @@ def _run_quiet(cmd: list[str]) -> None:
 
 
 def next_dir_of_package() -> Path:
-    """Directory containing the `agentkit` package (i.e. next/)."""
+    """Directory containing the `agentkit` package (repo root in a checkout)."""
     return Path(__file__).resolve().parent.parent
 
 
@@ -402,7 +402,7 @@ def ensure_vendor_on_path() -> None:
 
 
 def worker_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for supervisor/worker subprocesses: puts next/ and next/vendor first."""
+    """Environment for supervisor/worker subprocesses: puts the package root and vendor/ first."""
     env = dict(os.environ if base is None else base)
     nxt = str(next_dir_of_package())
     vendor = str(next_dir_of_package() / "vendor")

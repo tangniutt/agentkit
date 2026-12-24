@@ -1,124 +1,124 @@
-# Copyright 2026 tangniutt and contributors
-# SPDX-License-Identifier: Apache-2.0
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-KEYS = {"ok", "data", "error", "truncated", "next"}
+NEXT = Path(__file__).resolve().parent.parent
+VENDOR = NEXT / "vendor"
 
-# the checkout this test file belongs to; subprocesses must import THIS code
-WORKTREE_ROOT = Path(__file__).resolve().parent.parent
-
-# tests (and in-process eval runs) must never write the uninstall registry into the real home
-import tempfile as _tempfile  # noqa: E402
-
-os.environ["XDG_DATA_HOME"] = _tempfile.mkdtemp(prefix="ak-test-data-")
-
-
-class AK:
-    def __init__(self, cwd: Path):
-        self.cwd = Path(cwd)
-        self.env = dict(os.environ)
-
-    def __call__(self, *args, stdin=None, budget=None, cwd=None, check_schema=True, env=None):
-        argv = [sys.executable, "-m", "agentkit", *map(str, args)]
-        if budget is not None:
-            argv += ["--budget", str(budget)]
-        e = dict(self.env)
-        # The subprocess runs with cwd in a tmp dir, so an editable install would resolve
-        # to whichever checkout registered it. Force it to import this checkout instead
-        # (both by prepending PYTHONPATH and, for python -m, by running from the root).
-        e["PYTHONPATH"] = os.pathsep.join(p for p in (str(WORKTREE_ROOT), e.get("PYTHONPATH")) if p)
-        if env:
-            e.update(env)
-        p = subprocess.run(argv, cwd=str(cwd or self.cwd), input=stdin, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=e, timeout=300)
-        out = p.stdout.strip()
-        assert out.count("\n") == 0, f"stdout must be one JSON line: {p.stdout[:500]} / {p.stderr[-500:]}"
-        res = json.loads(out)
-        res["_raw"] = out
-        res["_code"] = p.returncode
-        if check_schema:
-            assert set(k for k in res if not k.startswith("_")) == KEYS, res
-            if not res["ok"]:
-                # C-03: every error carries a stable code and the run id
-                assert set(res["error"]) == {"what", "why", "next", "code", "run"}, res
-                assert res["error"]["code"].startswith("AK-"), res
-            if res["truncated"]:
-                assert res["next"], f"truncated output must carry next: {out[:300]}"
-            b = budget if budget is not None else 2000
-            assert len(out) <= b * 4, f"budget exceeded: {len(out)} > {b * 4}"
-        return res
-
-    def next(self, res, budget=None):
-        """Follow a `next` command string."""
-        import shlex
-
-        parts = shlex.split(res["next"])
-        assert parts[0] == "agentkit"
-        parts = parts[1:]
-        if "--budget" in parts:
-            i = parts.index("--budget")
-            budget = int(parts[i + 1])
-            del parts[i:i + 2]
-        return self(*parts, budget=budget)
+# Make the in-process tests import this slice's `agentkit` + vendored mini even
+# when pytest is invoked from the repo root (where an older `agentkit` exists).
+for _p in (str(NEXT), str(VENDOR)):
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
 
 
-def git(cwd, *args):
-    # A worker shell (this suite run inside a task) exports GIT_CONFIG_* pointing at the
-    # guard-hooks dir whose pre-commit always refuses; those are for the product's worker
-    # processes, not for the fixtures that build the test repo. Drop them so `git commit`
-    # works wherever the suite runs.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
-    env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=env)
+def base_env(extra: dict | None = None) -> dict:
+    env = dict(os.environ)
+    parts = [str(NEXT), str(VENDOR)]
+    if env.get("PYTHONPATH"):
+        parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    env["MSWEA_SILENT_STARTUP"] = "1"
+    env["MSWEA_COST_TRACKING"] = "ignore_errors"
+    env.pop("AGENTKIT_RUNS_DIR", None)
+    env.pop("AGENTKIT_STUB_TRANSCRIPT", None)
+    if extra:
+        env.update(extra)
+    return env
 
 
-def pytest_collection_modifyitems(items):
-    if not any(item.get_closest_marker("requires_bwrap") for item in items):
-        return
-    from agentkit import sandbox
+def run_cli(args: list[str], env: dict | None = None, cwd: str | Path | None = None, timeout: float = 30):
+    """Run `python -m agentkit ...`; returns (rc, parsed_json_or_None, raw_stdout, stderr)."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "agentkit", *args],
+        capture_output=True,
+        text=True,
+        env=env or base_env(),
+        cwd=str(cwd) if cwd else str(NEXT),
+        timeout=timeout,
+    )
+    out = proc.stdout.strip()
+    parsed = None
+    if out:
+        # contract: single-line JSON on stdout
+        assert len(out.splitlines()) == 1, f"expected single-line JSON, got: {out!r}"
+        parsed = json.loads(out)
+    return proc.returncode, parsed, proc.stdout, proc.stderr
 
-    if not sandbox.available():
-        skip = pytest.mark.skip(reason="bubblewrap unavailable")
-        for item in items:
-            if item.get_closest_marker("requires_bwrap"):
-                item.add_marker(skip)
+
+def make_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+    )
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, env=env)
+    (path / "hello.txt").write_text("hello\n", encoding="utf-8")
+    (path / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True, env=env)
+    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True, env=env)
+    return path
+
+
+def stub_outputs(commands: list[str]) -> list[dict]:
+    """DeterministicModel output messages: one canned bash command each."""
+    return [
+        {"role": "assistant", "content": "", "extra": {"actions": [{"command": c}], "cost": 0.0}}
+        for c in commands
+    ]
+
+
+def write_stub(tmp_path: Path, commands: list[str], name: str = "stub.json") -> Path:
+    p = tmp_path / name
+    p.write_text(json.dumps(stub_outputs(commands)), encoding="utf-8")
+    return p
+
+
+def start_with_stub(tmp_path: Path, repo: Path, commands: list[str], extra_args: list[str] | None = None):
+    runs_dir = tmp_path / "runs"
+    stub = write_stub(tmp_path, commands)
+    env = base_env({"AGENTKIT_STUB_TRANSCRIPT": str(stub)})
+    args = [
+        "run",
+        "start",
+        "--repo",
+        str(repo),
+        "--task",
+        "make the change",
+        "--runs-dir",
+        str(runs_dir),
+        *(extra_args or []),
+    ]
+    rc, out, _, err = run_cli(args, env=env)
+    assert rc == 0, (out, err)
+    return out["run_id"], runs_dir, env
+
+
+def wait_terminal(runs_dir: Path, run_id: str, env: dict, timeout: float = 30.0) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        rc, out, _, _ = run_cli(
+            ["run", "status", run_id, "--runs-dir", str(runs_dir)], env=env, timeout=15
+        )
+        last = out
+        if out and out.get("state") in ("done", "failed"):
+            return out
+        time.sleep(0.15)
+    raise AssertionError(f"run {run_id} did not finish within {timeout}s; last={last}")
 
 
 @pytest.fixture
 def repo(tmp_path):
-    r = tmp_path / "repo"
-    r.mkdir()
-    return r
-
-
-@pytest.fixture
-def ak(repo):
-    a = AK(repo)
-    # never write the uninstall repo registry into the real home during tests
-    a.env["XDG_DATA_HOME"] = str(repo.parent / "xdg-data")
-    return a
-
-
-@pytest.fixture
-def gitrepo(repo):
-    git(repo, "init", "-q", "-b", "main")
-    return repo
-
-
-# ---------------------------------------------------------------- M2: fake model server
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-
-@pytest.fixture
-def fake():
-    from eval.fake_openai import FakeOpenAI
-
-    s = FakeOpenAI().start()
-    yield s
-    s.stop()
+    return make_repo(tmp_path / "repo")
