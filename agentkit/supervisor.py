@@ -11,7 +11,9 @@ records per-run duty state in ``supervisor-state.json``, and exits.
 
 Rules:
   * failed with reason in {env_error, model_error}: restart the same brief
-    once as a new run with key ``<key>-retry1``;
+    once as a new run with key ``<key>-retry1``; a ``model_error`` whose
+    recorded error text indicates rate-limit/quota exhaustion escalates by
+    card instead of retrying into a cap;
   * done: launch the lexicographically first ``<runs_dir>/queue/*.json``
     brief, consuming it once; when the run's queue item carries manager
     ``sealed_checks``, run that check first and emit a ``sealed_pass`` /
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -55,6 +58,15 @@ ACTION_RESTART = "restart"
 ACTION_LAUNCH_NEXT = "launch_next"
 ACTION_ESCALATE = "escalate"
 ACTION_SEALED_CHECK = "sealed_check"
+
+# A model_error caused by rate-limit/quota exhaustion must not be retried
+# into a daily cap.  This is detected only from the run's recorded error
+# text; the text itself is never copied into events or cards.
+_QUOTA_ERROR_RE = re.compile(
+    r"rate[\s_-]*limit|quota|too[\s_-]*many[\s_-]*requests"
+    r"|resource[\s_-]*exhausted|throttl|(?<!\d)429(?!\d)",
+    re.IGNORECASE,
+)
 
 SEALED_PASS_KIND = "sealed_pass"
 SEALED_FAIL_KIND = "sealed_fail"
@@ -233,7 +245,27 @@ def append_terminal_event(
         return _do()
 
 
-def invoke_supervisor(store: RunStore) -> None:
+def _supervisor_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build the supervisor subprocess env, overlaying captured model env.
+
+    The worker scrubs secrets from its own ``os.environ`` before running bash
+    children.  It therefore hands the pre-scrub model environment to the
+    supervisor explicitly so an auto-restart can inherit credentials without
+    ever writing them to disk.  Only model-related variables are overlaid;
+    everything else comes from the current process environment.
+    """
+    base = dict(os.environ)
+    if env:
+        for key, value in env.items():
+            upper = str(key).upper()
+            if upper.startswith("AGENTKIT_") or upper == "OPENAI_API_KEY":
+                base[key] = value
+    return st.worker_env(base)
+
+
+def invoke_supervisor(
+    store: RunStore, env: dict[str, str] | None = None
+) -> None:
     """Best-effort hook: never fail the worker/guardian/recovery that called it.
 
     Failure is swallowed; the durable terminal event remains for a later
@@ -252,7 +284,7 @@ def invoke_supervisor(store: RunStore) -> None:
         subprocess.run(
             cmd,
             cwd=str(st.next_dir_of_package()),
-            env=st.worker_env(),
+            env=_supervisor_subprocess_env(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1274,6 +1306,29 @@ def _group_ids_in_run(store: RunStore) -> list[str]:
     return sorted(gids)
 
 
+def _is_quota_error(status: dict, event: dict | None = None) -> bool:
+    """True when the run's recorded error text indicates quota/rate limiting.
+
+    Only in-memory status/event fields are inspected; the free text is never
+    copied to a terminal event or escalation card.
+    """
+    parts: list[str] = []
+    for record in (status, event or {}):
+        for key in ("detail", "error", "message"):
+            value = record.get(key)
+            if value is None:
+                continue
+            if isinstance(value, str):
+                if value:
+                    parts.append(value)
+                continue
+            try:
+                parts.append(json.dumps(value, ensure_ascii=False))
+            except (TypeError, ValueError):
+                parts.append(str(value))
+    return bool(_QUOTA_ERROR_RE.search("\n".join(parts)))
+
+
 def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     run_id = run_dir.name
 
@@ -1483,7 +1538,8 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             "next_run_id": next_run_id,
         }
 
-    if reason in INFRA_REASONS and not is_retry:
+    quota_no_restart = reason == "model_error" and _is_quota_error(status, event)
+    if reason in INFRA_REASONS and not is_retry and not quota_no_restart:
         try:
             next_run_id = _start_restart(store, brief, state)
         except Exception as e:  # noqa: BLE001
@@ -1541,7 +1597,8 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             "next_run_id": next_run_id,
         }
 
-    # Non-infra failure, or an infra failure after the one allowed retry.
+    # Non-infra failure, an infra failure after the one allowed retry, or a
+    # quota/rate-limit model_error that must not be retried into a cap.
     actions.append(ACTION_ESCALATE)
     card_retry_count = retry_count
     if is_retry and card_retry_count == 0:

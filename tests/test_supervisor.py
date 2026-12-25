@@ -1,7 +1,9 @@
 """Tests for terminal events and the deterministic one-shot supervisor."""
 
 import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from conftest import base_env, run_cli, write_stub
@@ -263,3 +265,135 @@ def test_done_launches_queued_brief_once(tmp_path, repo):
     )
     assert rc2 == 0 and out2["drained"] == 0
     assert (queue_dir / "002.json").exists()
+
+
+def test_quota_model_errors_escalate_without_restart(tmp_path, repo):
+    runs_dir = tmp_path / "runs"
+    cases = [
+        ("r-quota-ratelimit", "RateLimitError: request throttled"),
+        ("r-quota-rate-limit", "rate limit exceeded"),
+        ("r-quota-quota", "insufficient QUOTA for this billing period"),
+        ("r-quota-http", "model HTTP 429: too many requests"),
+    ]
+    for run_id, detail in cases:
+        _synthetic_terminal_run(
+            runs_dir,
+            repo,
+            run_id,
+            state="failed",
+            reason="model_error",
+            key=f"key-{run_id}",
+            detail=detail,
+        )
+
+    rc, out, raw, err = run_cli(
+        ["supervise", "--once", "--runs-dir", str(runs_dir)],
+        env=base_env(),
+    )
+    assert rc == 0, (out, raw, err)
+    assert out["drained"] == len(cases), out
+    assert out["restarts"] == [], out
+    assert out["actions"] == ["escalate"], out
+    assert len(_run_dirs(runs_dir)) == len(cases)
+
+    for run_id, _detail in cases:
+        card_path = runs_dir / "inbox" / f"{run_id}.json"
+        assert card_path.is_file()
+        card = json.loads(card_path.read_text())
+        assert card["reason"] == "model_error"
+        assert card["duty_actions"] == ["escalate"]
+        assert card["retry_count"] == 0
+        # Worker free text (including the rate-limit message) never enters cards.
+        text = card_path.read_text()
+        assert "RateLimit" not in text
+        assert "rate limit" not in text.lower()
+        assert "429" not in text
+        state = json.loads(
+            (runs_dir / run_id / "supervisor-state.json").read_text()
+        )
+        assert state["restart_used"] is False
+        assert state["retry_count"] == 0
+        assert state["acked_id"]
+
+
+def _failing_model_server():
+    calls: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 (stdlib naming)
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            calls.append(
+                {
+                    "authorization": self.headers.get("Authorization"),
+                    "model": body.get("model"),
+                }
+            )
+            payload = b'{"error":{"message":"simulated upstream failure"}}'
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, calls
+
+
+def test_restart_child_inherits_supervisor_agentkit_env(tmp_path, repo):
+    server, calls = _failing_model_server()
+    secret = "sk-restart-secret-value"
+    try:
+        runs_dir = tmp_path / "runs"
+        env = base_env(
+            {
+                "AGENTKIT_MODEL": "restart-model",
+                "AGENTKIT_API_BASE": f"http://127.0.0.1:{server.server_address[1]}/v1",
+                "AGENTKIT_API_KEY": secret,
+                "AGENTKIT_MODEL_CLIENT": "minimal",
+            }
+        )
+        rc, out, raw, err = run_cli(
+            [
+                "run",
+                "start",
+                "--repo",
+                str(repo),
+                "--task",
+                "t",
+                "--key",
+                "job-env-restart",
+                "--runs-dir",
+                str(runs_dir),
+            ],
+            env=env,
+        )
+        assert rc == 0, (out, raw, err)
+        original_id = out["run_id"]
+
+        # The first attempt fails model_error -> supervisor auto-restarts; the
+        # retry worker must reach the endpoint with the inherited credentials.
+        _wait_for(lambda: len(calls) >= 2, timeout=25.0)
+        retry_dirs = [d for d in _run_dirs(runs_dir) if d.name != original_id]
+        assert len(retry_dirs) == 1, [d.name for d in _run_dirs(runs_dir)]
+        retry_dir = retry_dirs[0]
+        card_path = runs_dir / "inbox" / f"{retry_dir.name}.json"
+        _wait_for(lambda: card_path.is_file(), timeout=20.0)
+        assert len(calls) == 2, calls
+
+        assert calls[0]["authorization"] == f"Bearer {secret}"
+        assert calls[1]["authorization"] == f"Bearer {secret}"
+        assert calls[1]["model"] == "restart-model"
+
+        # The key must live only in process environment, never on disk.
+        for path in runs_dir.rglob("*"):
+            if path.is_file():
+                assert secret not in path.read_text(encoding="utf-8", errors="ignore")
+    finally:
+        server.shutdown()
+        server.server_close()

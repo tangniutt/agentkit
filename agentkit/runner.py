@@ -57,6 +57,10 @@ CONTAINER_ID_FILE = "container_id"
 CONTAINER_RECORD_FILE = "container.json"
 SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
 
+# Pre-scrub model environment preserved in memory for the supervisor hook.
+# It is passed to the supervisor subprocess only, never written to disk.
+_DUTY_SUBPROCESS_ENV: dict[str, str] | None = None
+
 
 # ---------------------------------------------------------------------------
 # small helpers
@@ -345,6 +349,11 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
             append_event_raw(run_dir, "step", None)
 
 
+def _invoke_supervisor(store: RunStore) -> None:
+    """Invoke the duty hook with the worker's pre-scrub model env (if any)."""
+    duty.invoke_supervisor(store, env=_DUTY_SUBPROCESS_ENV)
+
+
 def _finalize(
     store: RunStore,
     run_id: str,
@@ -380,7 +389,7 @@ def _finalize(
         except Exception:  # journal failure must never fail the run
             pass
         append_event_raw(run_dir, event_kind, event_reason)
-        duty.invoke_supervisor(store)
+        _invoke_supervisor(store)
         return True
 
 
@@ -984,6 +993,11 @@ def worker_main(runs_dir: Path, run_id: str) -> int:
     env_snapshot = dict(os.environ)
     if brief.get("model"):
         os.environ.setdefault("AGENTKIT_MODEL", brief["model"])
+    # Preserve the model env in memory for the supervisor subprocess.  It must
+    # survive scrub_env() so auto-restarts inherit AGENTKIT_* credentials, while
+    # still never being exposed to worker bash children or written to disk.
+    global _DUTY_SUBPROCESS_ENV
+    _DUTY_SUBPROCESS_ENV = dict(os.environ)
 
     environment = brief.get("environment")
     if not isinstance(environment, dict):
@@ -1264,7 +1278,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "wall_limit")
-                duty.invoke_supervisor(store)
+                _invoke_supervisor(store)
                 return 0
             if pid is not None and not pid_alive(pid):
                 # double-check: maybe worker finalised just before dying
@@ -1285,7 +1299,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     except Exception:
                         pass
                     append_event_raw(run_dir, "failed", "crash")
-                    duty.invoke_supervisor(store)
+                    _invoke_supervisor(store)
                 return 0
             if pid is None and t - started > 5:
                 status.update(
@@ -1302,7 +1316,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "crash")
-                duty.invoke_supervisor(store)
+                _invoke_supervisor(store)
                 return 0
             if wall > 0:
                 sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
@@ -1393,7 +1407,7 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
             append_event_raw(run_dir, "failed", "crash")
             healed = True
         if healed and notify:
-            duty.invoke_supervisor(store)
+            _invoke_supervisor(store)
         return status
 
 
@@ -1616,7 +1630,7 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                 except Exception:
                     pass
                 append_event_raw(store.run_dir(run_id), "cancelled", "cancelled")
-                duty.invoke_supervisor(store)
+                _invoke_supervisor(store)
     status = read_json(store.run_dir(run_id) / "status.json") or status
     view = status_view(store, run_id, status)
     return view, 0
