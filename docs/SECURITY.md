@@ -27,6 +27,15 @@ tests to pass gains nothing — the edits are reverted, not detected and
 argued about. The audit cheating samples (issue #56) are the gate for
 this behavior.
 
+In addition, `agentkit_accept.cheat` audits the diff against the baseline
+and flags test-file edits, assertion deletions/weakenings, brief values
+hardcoded as answers, and protected-path touches. `verify` attaches those
+`flags` and rejects a gamed patch with reason `cheat_detected` even when
+the check itself passes. Managers can run the gate alone:
+`python -m agentkit_accept.cheat --baseline DIR --patch FILE` (or
+`agentkit accept-gate ...`) prints one line of JSON
+`{"ok":bool,"flags":[...]}` and exits 0 clean / 1 flagged.
+
 ## Supply chain
 
 - Only MIT / Apache-2.0 / BSD code is copied, with attribution in

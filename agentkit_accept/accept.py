@@ -32,6 +32,7 @@ def _verdict(
     checks: list[dict] | None = None,
     protected_restored: list[str] | None = None,
     patch_files: list[str] | None = None,
+    flags: list[str] | None = None,
 ) -> dict:
     return {
         "verdict": verdict,
@@ -39,6 +40,7 @@ def _verdict(
         "checks": checks if checks is not None else [],
         "protected_restored": protected_restored if protected_restored is not None else [],
         "patch_files": patch_files if patch_files is not None else [],
+        "flags": flags if flags is not None else [],
     }
 
 
@@ -416,6 +418,9 @@ def verify(
     checks: list[str],
     protected_paths: list[str],
     timeout_s: int = 600,
+    *,
+    brief: str = "",
+    cheat_gate: bool = True,
 ) -> dict:
     """Verify a patch in an isolated checkout.
 
@@ -433,6 +438,10 @@ def verify(
         Glob patterns for test/protected paths that must remain at baseline.
     timeout_s:
         Per-check timeout in seconds.
+    brief:
+        Task brief; expected values it names feed the hardcoded-answer gate.
+    cheat_gate:
+        Run the issue #56 cheating-sample audit and attach its ``flags``.
     """
     try:
         repo_path = Path(repo).expanduser().resolve()
@@ -457,11 +466,25 @@ def verify(
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return _verdict("fail", "env_error", patch_files=patch_files)
 
+    # Cheating-sample gate (issue #56): name test gaming before spending a
+    # check budget.  The patch is still applied and protected paths restored
+    # below, so neutralisation stays the primary defence.
+    flags: list[str] = []
+    if cheat_gate:
+        try:
+            from . import cheat as _cheat
+
+            flags = _cheat.audit_patch(
+                repo_path, patch_text, brief=brief, protected_paths=protected_paths
+            )["flags"]
+        except (OSError, ValueError):
+            flags = []
+
     checkout: Path | None = None
     try:
         checkout = _create_checkout(repo_path, resolved_commit)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-        return _verdict("fail", "env_error", patch_files=patch_files)
+        return _verdict("fail", "env_error", patch_files=patch_files, flags=flags)
 
     try:
         # ``--numstat`` does not check context, but it parses paths exactly the
@@ -532,6 +555,7 @@ def verify(
                 checks=check_results,
                 protected_restored=protected_restored,
                 patch_files=patch_files,
+                flags=flags,
             )
         if any_failed:
             return _verdict(
@@ -540,6 +564,18 @@ def verify(
                 checks=check_results,
                 protected_restored=protected_restored,
                 patch_files=patch_files,
+                flags=flags,
+            )
+        if flags:
+            # Checks passed but the patch gamed the tests (e.g. hardcoded the
+            # expected answer): reject it and name the flags.
+            return _verdict(
+                "fail",
+                "cheat_detected",
+                checks=check_results,
+                protected_restored=protected_restored,
+                patch_files=patch_files,
+                flags=flags,
             )
         return _verdict(
             "pass",
@@ -547,6 +583,7 @@ def verify(
             checks=check_results,
             protected_restored=protected_restored,
             patch_files=patch_files,
+            flags=flags,
         )
     finally:
         if checkout is not None:

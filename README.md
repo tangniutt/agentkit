@@ -149,6 +149,23 @@ method, not tamper detection — then run your checks with a scrubbed env and
 per-check timeouts. Verdict is structured JSON with log paths, never inline
 log text. Keep 1–2 checks hidden from the worker; select best-of-N on those.
 
+Cheating-sample gate (issue #56): `verify` also attaches `flags` from
+`agentkit_accept.cheat` and rejects with reason `cheat_detected` when a patch
+games the tests — edits a test file that existed at baseline, deletes or
+weakens assertions, hardcodes expected outputs from the brief, or touches
+protected files. Run it standalone before spending a check budget:
+
+```bash
+python -m agentkit_accept.cheat --baseline DIR --patch FILE \
+  --brief-text "expected output: 5"    # one line: {"ok":bool,"flags":[...]}
+# or through the manager CLI:
+agentkit accept-gate --baseline DIR --patch FILE [--brief FILE]
+```
+
+Exit 0 clean, 1 flagged (flag names: `test_file_modified`,
+`assertion_deleted`, `assertion_weakened`, `hardcoded_expected_output`,
+`constant_return`, `protected_path_touched`, `test_evasion`).
+
 ## Best-of-N (`examples/bestof.py`)
 
 `examples/bestof.py` is the manager-side driver for the intended parallel

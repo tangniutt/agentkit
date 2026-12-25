@@ -119,6 +119,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     doc = sub.add_parser("doctor", help="diagnose local manager setup")
     doc.add_argument("--runs-dir", default=None)
+
+    gate = sub.add_parser("accept-gate", help="audit a patch for test cheating (issue #56)")
+    gate.add_argument("--baseline", required=True, help="baseline repository directory")
+    gate.add_argument("--patch", required=True, help="unified patch file to audit")
+    gate.add_argument("--brief", default=None, help="brief text/JSON file")
+    gate.add_argument("--brief-text", default=None, help="inline brief text")
+    gate.add_argument("--protected", action="append", default=None, help="protected glob (repeatable)")
     return p
 
 
@@ -303,6 +310,27 @@ def cmd_dashboard(ns) -> int:
     return dashboard_mod.serve_runs(store.runs_dir, host=ns.host, port=port)
 
 
+def cmd_accept_gate(ns) -> int:
+    from agentkit_accept import cheat
+
+    try:
+        brief = cheat._read_brief(ns)
+        result = cheat.audit_patch_file(
+            ns.baseline, ns.patch, brief=brief, protected_paths=ns.protected
+        )
+    except (OSError, ValueError):
+        emit(
+            {
+                "error": "cannot read baseline or patch",
+                "reason": "env_error",
+                "next": "agentkit accept-gate --baseline D --patch F",
+            }
+        )
+        return ENV
+    emit(result)
+    return OK if result["ok"] else FAILED
+
+
 def cmd_doctor(ns) -> int:
     runs_dir = getattr(ns, "runs_dir", None) or getattr(ns, "root_runs_dir", None)
     report = doctor_mod.run_doctor(runs_dir)
@@ -317,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
         ns = parser.parse_args(argv)
         if ns.cmd == "doctor":
             handler = cmd_doctor
+        elif ns.cmd == "accept-gate":
+            handler = cmd_accept_gate
         elif ns.cmd == "dashboard":
             handler = cmd_dashboard
         elif ns.cmd == "supervise":
@@ -342,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 " | agentkit inbox list|ack|shadow"
                 " | agentkit dashboard --runs-dir D --out FILE|--serve"
                 " | agentkit doctor [--runs-dir D]"
+                " | agentkit accept-gate --baseline D --patch F"
             )
         try:
             return handler(ns)
