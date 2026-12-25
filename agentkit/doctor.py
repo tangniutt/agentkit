@@ -1,0 +1,125 @@
+"""Local environment diagnostics for ``agentkit doctor``.
+
+The command is read-only except that it may create the configured runs directory
+to verify that it is creatable.  It never contacts the network, never runs a
+model, and never prints environment variable values (in particular API keys).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import sys
+from typing import Callable
+
+from .store import default_runs_dir
+
+MIN_PYTHON = (3, 10)
+
+
+def _one_line(text: object, limit: int = 240) -> str:
+    """Collapse whitespace so a detail string stays manager-readable."""
+    flat = " ".join(str(text).split())
+    if len(flat) > limit:
+        flat = flat[: limit - 3] + "..."
+    return flat or "unknown error"
+
+
+def _check_python() -> tuple[bool, str]:
+    version_info = sys.version_info
+    major = int(version_info[0])
+    minor = int(version_info[1])
+    micro = int(version_info[2]) if len(version_info) > 2 else 0
+    actual = f"{major}.{minor}.{micro}"
+    if (major, minor) >= MIN_PYTHON:
+        return True, f"Python {actual} satisfies >=3.10"
+    return False, f"Python {actual} is below required 3.10; install and use Python 3.10+"
+
+
+def _check_runs_dir(override: str | None) -> tuple[bool, str]:
+    try:
+        path = default_runs_dir(override)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return (
+            False,
+            "invalid runs_dir path: "
+            + _one_line(exc)
+            + "; set a writable directory with --runs-dir or AGENTKIT_RUNS_DIR",
+        )
+
+    created = False
+    try:
+        if path.exists():
+            if not path.is_dir():
+                return (
+                    False,
+                    f"{path} exists but is not a directory; "
+                    "choose a directory with --runs-dir or AGENTKIT_RUNS_DIR",
+                )
+        else:
+            path.mkdir(parents=True, exist_ok=True)
+            created = True
+    except (OSError, ValueError) as exc:
+        return (
+            False,
+            f"cannot create runs_dir {path}: {_one_line(exc)}; "
+            "choose a writable directory with --runs-dir or AGENTKIT_RUNS_DIR",
+        )
+
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError as exc:
+        return (
+            False,
+            f"cannot inspect runs_dir {path}: {_one_line(exc)}; "
+            "choose another directory with --runs-dir or AGENTKIT_RUNS_DIR",
+        )
+    # Check mode bits as well as os.access so a root-run doctor still flags a
+    # directory deliberately chmod'ed read-only (root can bypass os.access).
+    if not os.access(path, os.W_OK | os.X_OK) or not (mode & 0o222) or not (mode & 0o111):
+        return (
+            False,
+            f"{path} is not writable; make it writable (chmod u+wx) or "
+            "choose another directory with --runs-dir or AGENTKIT_RUNS_DIR",
+        )
+    if created:
+        return True, f"created {path} (writable)"
+    return True, f"{path} exists and is writable"
+
+
+def _check_model_env() -> tuple[bool, str]:
+    required = ("AGENTKIT_MODEL", "AGENTKIT_API_BASE", "AGENTKIT_API_KEY")
+    missing = [name for name in required if not (os.environ.get(name) or "").strip()]
+    if missing:
+        names = ", ".join(missing)
+        pronoun = "it" if len(missing) == 1 else "them"
+        return False, f"missing {names}; set {pronoun} in the manager environment"
+    # Deliberately report names only; never echo values (API keys are secrets).
+    return True, "AGENTKIT_MODEL, AGENTKIT_API_BASE, AGENTKIT_API_KEY are set"
+
+
+def _check_git() -> tuple[bool, str]:
+    git_path = shutil.which("git")
+    if not git_path:
+        return False, "git executable not found on PATH; install git or add it to PATH"
+    return True, f"git executable found at {git_path}"
+
+
+def _run_check(name: str, fn: Callable[[], tuple[bool, str]]) -> dict:
+    try:
+        ok, detail = fn()
+    except Exception as exc:  # diagnostics must degrade gracefully, never crash
+        ok, detail = False, f"check failed: {_one_line(exc)}"
+    return {"name": name, "ok": bool(ok), "detail": _one_line(detail)}
+
+
+def run_doctor(runs_dir: str | None = None) -> dict:
+    """Return the doctor report: ``{"ok": bool, "checks": [...]}``."""
+    checks = [
+        _run_check("python", _check_python),
+        _run_check("runs_dir", lambda: _check_runs_dir(runs_dir)),
+        _run_check("model_env", _check_model_env),
+        _run_check("git", _check_git),
+    ]
+    return {"ok": all(check["ok"] for check in checks), "checks": checks}

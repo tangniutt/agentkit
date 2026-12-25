@@ -12,6 +12,7 @@ import shlex
 import sys
 
 from . import dashboard as dashboard_mod
+from . import doctor as doctor_mod
 from . import inbox as inbox_mod
 from . import runner
 from . import store as st
@@ -115,6 +116,9 @@ def build_parser() -> argparse.ArgumentParser:
     db.add_argument("--serve", action="store_true", help="serve the dashboard over localhost")
     db.add_argument("--port", type=int, default=None, help="port for --serve (default 8765; 0 picks a free port)")
     db.add_argument("--host", default="127.0.0.1")
+
+    doc = sub.add_parser("doctor", help="diagnose local manager setup")
+    doc.add_argument("--runs-dir", default=None)
     return p
 
 
@@ -299,12 +303,21 @@ def cmd_dashboard(ns) -> int:
     return dashboard_mod.serve_runs(store.runs_dir, host=ns.host, port=port)
 
 
+def cmd_doctor(ns) -> int:
+    runs_dir = getattr(ns, "runs_dir", None) or getattr(ns, "root_runs_dir", None)
+    report = doctor_mod.run_doctor(runs_dir)
+    emit(report)
+    return OK if report.get("ok") else FAILED
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)
-        if ns.cmd == "dashboard":
+        if ns.cmd == "doctor":
+            handler = cmd_doctor
+        elif ns.cmd == "dashboard":
             handler = cmd_dashboard
         elif ns.cmd == "supervise":
             handler = cmd_supervise
@@ -328,6 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                 " | agentkit supervise --once"
                 " | agentkit inbox list|ack|shadow"
                 " | agentkit dashboard --runs-dir D --out FILE|--serve"
+                " | agentkit doctor [--runs-dir D]"
             )
         try:
             return handler(ns)
