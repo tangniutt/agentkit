@@ -120,7 +120,7 @@ def _terminal_runs_in_dir(store: RunStore) -> set[str]:
     out: set[str] = set()
     if not store.runs_dir.is_dir():
         return out
-    ignored = {"worktrees", duty.QUEUE_DIRNAME, duty.INBOX_DIRNAME}
+    ignored = {"worktrees", duty.QUEUE_DIRNAME, duty.INBOX_DIRNAME, duty.GROUPS_DIRNAME}
     for entry in store.runs_dir.iterdir():
         if not entry.is_dir() or entry.is_symlink():
             continue

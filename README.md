@@ -62,7 +62,7 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 
 | Command | Exit | JSON |
 | --- | --- | --- |
-| `run start --repo P --task T [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
+| `run start --repo P --task T [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--group G] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
 | `run status <id>` | 0 running/done, 1 failed, 3 env | `{"run_id","state","step","elapsed_s","wall_limit_s","reason","next"}` (≤800 chars) |
 | `run result <id>` | 0 done, 1 failed, 3 env | done: `{"run_id","state":"done","patch":"/abs/patch.diff","files":[...],"diffstat":"...","next"}`; failed: status shape with `reason` + retry `next` |
 | `run cancel <id>` | 0 | status shape, `state:"failed"`, `reason:"cancelled"` |
@@ -119,6 +119,18 @@ the next queue brief; nonzero or timeout records a `sealed_fail` card with
 `sealed_check_failed` / `sealed_check_timeout` and does not chain. Cards carry
 codes and paths only, and a re-run is a no-op once the event is acked.
 
+Best-of-N grouping: a queue item (and `run start --group <id>`) may carry an
+optional `group`; runs launched from it carry `group` in `status.json`. In
+`supervise --once`, grouped `done` runs are settled together after their
+sealed checks: the first grouped run whose check passes becomes the immutable
+winner — `<runs_dir>/groups/<group_id>.json`
+(`{"group","winner_run_id","sealed":"pass","ts"}`) plus a `group_winner` card.
+Every other grouped run (pass or fail) gets a `group_loser` card with reason
+`superseded` and never replaces the winner or chains the queue. If every
+grouped run is terminal and none passed, one `group_failed` card is emitted
+and no winner file is written. A re-run under the supervisor flock never
+changes the winner or double-cards; ungrouped runs keep the S1-S3 behavior.
+
 ## Docker environment
 
 `--environment '{"class":"docker","image":"...","cwd":"/testbed"}'` runs the
@@ -161,9 +173,12 @@ stable prefix from the task hash.
 ## Run dir (`~/.agentkit/runs/<run_id>/`, override `--runs-dir` or `AGENTKIT_RUNS_DIR`)
 
 `brief.json`, `status.json` (atomic tmp+rename), `events.jsonl` (append-only),
-`trajectory.json`, `patch.diff`, `worker.log`. Worktrees under
-`<runs_dir>/worktrees/<run_id>/`. A janitor removes only marker-carrying paths
-strictly inside the runs dir; symlinks and anything outside are never touched.
+`trajectory.json`, `patch.diff`, `worker.log`, `sealed-check.log`,
+`supervisor-state.json`. Worktrees under `<runs_dir>/worktrees/<run_id>/`,
+queue items under `<runs_dir>/queue/`, cards under `<runs_dir>/inbox/`, and
+best-of-N winner pointers under `<runs_dir>/groups/<group_id>.json`. A janitor
+removes only marker-carrying paths strictly inside the runs dir; symlinks and
+anything outside are never touched.
 
 ## Environment & secrets
 

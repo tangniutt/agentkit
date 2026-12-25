@@ -16,6 +16,12 @@ Rules:
     brief, consuming it once; when the run's queue item carries manager
     ``sealed_checks``, run that check first and emit a ``sealed_pass`` /
     ``sealed_fail`` verdict card (chaining the next brief only on pass);
+  * grouped (best-of-N) done runs: the first whose sealed checks pass becomes
+    the immutable winner (``<runs_dir>/groups/<group>.json`` + a
+    ``group_winner`` card); later grouped runs (pass or fail) get a
+    ``group_loser`` card (reason ``superseded``) and never chain-next; when
+    every grouped run is terminal and none passed, emit one ``group_failed``
+    card and no winner file;
   * anything else: write an escalation card to ``<inbox>/<run_id>.json``.
 
 Terminal events and cards are built from codes and paths only.  Worker free
@@ -43,6 +49,7 @@ SUPERVISOR_STATE_FILE = "supervisor-state.json"
 SUPERVISOR_LOCK_FILE = ".supervise.lock"
 QUEUE_DIRNAME = "queue"
 INBOX_DIRNAME = "inbox"
+GROUPS_DIRNAME = "groups"
 
 ACTION_RESTART = "restart"
 ACTION_LAUNCH_NEXT = "launch_next"
@@ -55,6 +62,15 @@ SEALED_CHECK_FAILED_REASON = "sealed_check_failed"
 SEALED_CHECK_TIMEOUT_REASON = "sealed_check_timeout"
 SEALED_LOG_NAME = "sealed-check.log"
 SEALED_LOG_TAIL_CHARS = 2000
+
+GROUP_WINNER_KIND = "group_winner"
+GROUP_LOSER_KIND = "group_loser"
+GROUP_FAILED_KIND = "group_failed"
+GROUP_SUPERSEDED_REASON = "superseded"
+GROUP_FAILED_REASON = "sealed_check_failed"
+ACTION_GROUP_WINNER = "group_winner"
+ACTION_GROUP_LOSER = "group_loser"
+ACTION_GROUP_FAILED = "group_failed"
 
 # Called immediately after ``run start``, a fresh runs dir may contain only a
 # still-running worker.  Give the first terminal transition a bounded window to
@@ -255,7 +271,7 @@ def invoke_supervisor(store: RunStore) -> None:
 def _iter_run_dirs(store: RunStore) -> list[Path]:
     if not store.runs_dir.is_dir():
         return []
-    ignored = {"worktrees", QUEUE_DIRNAME, INBOX_DIRNAME}
+    ignored = {"worktrees", QUEUE_DIRNAME, INBOX_DIRNAME, GROUPS_DIRNAME}
     out: list[Path] = []
     for entry in sorted(store.runs_dir.iterdir(), key=lambda p: p.name):
         if not entry.is_dir() or entry.is_symlink():
@@ -489,6 +505,13 @@ def _load_queue_brief(
     sealed = data.get("sealed_checks")
     if sealed is not None and not isinstance(sealed, dict):
         raise ValueError(f"queue brief has invalid sealed_checks: {path.name}")
+    group = data.get("group")
+    if group is not None:
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError(f"queue brief has invalid group: {path.name}")
+        group = group.strip()
+        if _safe_group_id(group) is None:
+            raise ValueError(f"queue brief has invalid group: {path.name}")
     return {
         "key": key,
         "repo": repo,
@@ -497,6 +520,7 @@ def _load_queue_brief(
         "wall_minutes": wall,
         "run_id": q_run_id,
         "sealed_checks": sealed,
+        "group": group,
         "file": path,
     }
 
@@ -681,6 +705,7 @@ def _launch_queue_head(store: RunStore) -> tuple[str, Path] | None:
         key=brief["key"],
         base=brief["base"],
         wall_minutes=float(wall_minutes),
+        group=brief.get("group"),
     )
     new_run_id = out.get("run_id") if isinstance(out, dict) else None
     if rc != 0 or not new_run_id:
@@ -732,11 +757,535 @@ def _await_first_terminal(store: RunStore, timeout_s: float = FIRST_TERMINAL_WAI
         time.sleep(0.05)
 
 
+# ---------------------------------------------------------------------------
+# best-of-N group winner pointer (slice 4)
+# ---------------------------------------------------------------------------
+
+
+def _safe_group_id(group_id: object) -> str | None:
+    """Return a filesystem-safe group id, or None when invalid.
+
+    Group ids name ``<runs_dir>/groups/<group_id>.json``, so anything that
+    could escape the groups dir (separators, ``..``) is rejected.
+    """
+    if not isinstance(group_id, str):
+        return None
+    gid = group_id.strip()
+    if not gid or gid in (".", ".."):
+        return None
+    if "/" in gid or "\\" in gid or "\x00" in gid:
+        return None
+    if gid.startswith("."):
+        return None
+    return gid
+
+
+def _run_group(store: RunStore, run_dir: Path, status: dict | None = None) -> str | None:
+    """The group a run belongs to: status.json first (runs carry it), then brief."""
+    if not isinstance(status, dict):
+        status = read_json(run_dir / "status.json")
+    if isinstance(status, dict) and "group" in status:
+        gid = _safe_group_id(status.get("group"))
+        if gid:
+            return gid
+    brief = read_json(run_dir / "brief.json")
+    if isinstance(brief, dict):
+        return _safe_group_id(brief.get("group"))
+    return None
+
+
+def _queue_group(store: RunStore, run_id: str) -> str | None:
+    """Group id declared by the queue item a run came from (if any)."""
+    qfile = _queue_item(store, run_id)
+    if qfile is None:
+        return None
+    data = read_json(qfile)
+    if not isinstance(data, dict):
+        return None
+    return _safe_group_id(data.get("group"))
+
+
+def _group_for_run(store: RunStore, run_dir: Path, status: dict | None = None) -> str | None:
+    """Resolve a run's group: status.json/brief first, then its queue item.
+
+    status.json is what the run was launched with (a run launched from a
+    grouped queue item carries ``group``).  A synthetic/older run dir without
+    the field still resolves through its queue association.
+    """
+    gid = _run_group(store, run_dir, status)
+    if gid:
+        return gid
+    return _queue_group(store, run_dir.name)
+
+
+def _backfill_run_group(store: RunStore, run_dir: Path, group_id: str) -> None:
+    """Ensure a grouped run's status.json/brief.json carry its group.
+
+    Runs launched from a grouped queue item already get ``group`` in
+    status.json; older/synthetic runs may only carry it on the queue item.
+    Backfill under the per-run lock so status.json always records membership.
+    """
+    gid = _safe_group_id(group_id)
+    if not gid:
+        return
+    with run_lock(run_dir):
+        status = read_json(run_dir / "status.json")
+        if isinstance(status, dict) and status.get("group") != gid:
+            status["group"] = gid
+            atomic_write_json(run_dir / "status.json", status)
+        brief = read_json(run_dir / "brief.json")
+        if isinstance(brief, dict) and brief.get("group") != gid:
+            brief["group"] = gid
+            atomic_write_json(run_dir / "brief.json", brief)
+
+
+def _group_dir(store: RunStore) -> Path:
+    return store.runs_dir / GROUPS_DIRNAME
+
+
+def _group_winner_path(store: RunStore, group_id: str) -> Path:
+    return _group_dir(store) / f"{group_id}.json"
+
+
+def _read_group_winner(store: RunStore, group_id: str) -> dict | None:
+    gid = _safe_group_id(group_id)
+    if not gid:
+        return None
+    data = read_json(_group_winner_path(store, gid))
+    return data if isinstance(data, dict) else None
+
+
+def _write_group_winner(store: RunStore, group_id: str, run_id: str) -> Path:
+    """Write the immutable winner pointer for a group (first pass wins)."""
+    gid = _safe_group_id(group_id)
+    if not gid:
+        raise ValueError("invalid group id")
+    gdir = _group_dir(store)
+    gdir.mkdir(parents=True, exist_ok=True)
+    path = _group_winner_path(store, gid)
+    payload = {
+        "group": gid,
+        "winner_run_id": run_id,
+        "sealed": "pass",
+        "ts": round(_now(), 3),
+    }
+    atomic_write_json(path, payload)
+    return path
+
+
+def _group_members(store: RunStore, group_id: str) -> list[str]:
+    """All run ids in a group (terminal or not), sorted deterministically."""
+    gid = _safe_group_id(group_id)
+    if not gid:
+        return []
+    out: list[str] = []
+    for run_dir in _iter_run_dirs(store):
+        status = read_json(run_dir / "status.json")
+        if _group_for_run(store, run_dir, status) == gid:
+            out.append(run_dir.name)
+    return sorted(out)
+
+
+def _group_all_terminal(store: RunStore, group_id: str) -> bool:
+    """True when every run in the group is terminal (done/failed).
+
+    A group with no discoverable runs is *not* considered terminal: there is
+    nothing to declare failed.
+    """
+    members = _group_members(store, group_id)
+    if not members:
+        return False
+    for run_id in members:
+        status = read_json(store.run_dir(run_id) / "status.json")
+        if not isinstance(status, dict) or status.get("state") not in ("done", "failed"):
+            return False
+    return True
+
+
+def _group_failed_card_exists(
+    store: RunStore, inbox_dir: Path, group_id: str
+) -> bool:
+    """Idempotency guard: one ``group_failed`` card per group, never doubled.
+
+    Cards stay on the strict S1-S3 field set (no ``group`` key), so membership
+    is resolved through the card's run: its status/brief group or its queue
+    item.
+    """
+    wanted = _safe_group_id(group_id)
+    if not wanted:
+        return False
+    if not inbox_dir.is_dir():
+        return False
+    for path in inbox_dir.iterdir():
+        if not path.is_file() or path.is_symlink() or path.suffix != ".json":
+            continue
+        card = read_json(path)
+        if not isinstance(card, dict) or card.get("kind") != GROUP_FAILED_KIND:
+            continue
+        rid = card.get("run_id")
+        if not isinstance(rid, str) or not rid:
+            continue
+        if _group_for_run(store, store.run_dir(rid)) == wanted:
+            return True
+    return False
+
+
+def _card_exists_for_run(inbox_dir: Path, run_id: str) -> bool:
+    path = inbox_dir / f"{run_id}.json"
+    return path.is_file() and not path.is_symlink()
+
+
+def _group_pending_run_dirs(
+    store: RunStore, group_id: str
+) -> list[tuple[Path, dict, dict, bool]]:
+    """Terminal, not-yet-acked member run dirs of a group, sorted by run id.
+
+    Returns ``(run_dir, status, event, reconciled)`` for each member whose
+    terminal event has not been acked yet.  A grouped run with a missing or
+    corrupt journal gets one synthesized terminal event (status is truth),
+    exactly like the S1 reconcile path.
+    """
+    out: list[tuple[Path, dict, dict, bool]] = []
+    for run_dir in _iter_run_dirs(store):
+        status = read_json(run_dir / "status.json")
+        if not isinstance(status, dict):
+            continue
+        if status.get("state") not in ("done", "failed"):
+            continue
+        if _group_for_run(store, run_dir, status) != group_id:
+            continue
+        if read_state(run_dir).get("acked_id"):
+            continue
+        terminals = _terminal_events(run_dir / "events.jsonl")
+        reconciled = False
+        if not _has_terminal_event(terminals, run_dir.name, status):
+            # Same reconciliation as _drain_run: status.json is truth, so a
+            # missing/corrupt journal gets one synthesized terminal event.
+            with run_lock(run_dir):
+                terminals = _terminal_events(run_dir / "events.jsonl")
+                if not _has_terminal_event(terminals, run_dir.name, status):
+                    prior_acked = read_state(run_dir).get("acked_id")
+                    event = _synthesize_terminal_event(
+                        store, run_dir.name, status, prior_acked_id=prior_acked
+                    )
+                    _append_event_line(run_dir / "events.jsonl", event)
+                    terminals = [event]
+                    reconciled = True
+        if not terminals:
+            continue
+        out.append((run_dir, status, terminals[-1], reconciled))
+    return out
+
+
+def _group_sealed_spec_for_run(store: RunStore, run_id: str, brief: dict) -> tuple[dict | None, Path | None]:
+    """Find the sealed_checks spec and its queue file association for a run.
+
+    Mirrors the S3 matching rule: a sealed queue item matches by ``run_id``,
+    or by ``key`` when it has no ``run_id`` association.
+    """
+    qfile = _queue_item(store, run_id)
+    if qfile is None:
+        return None, None
+    raw = read_json(qfile)
+    if not isinstance(raw, dict):
+        return None, None
+    sealed = raw.get("sealed_checks")
+    if not isinstance(sealed, dict):
+        return None, None
+    if raw.get("run_id") == run_id:
+        return sealed, qfile
+    if raw.get("run_id") is None:
+        brief_key = brief.get("key") if isinstance(brief, dict) else None
+        if raw.get("key") == brief_key:
+            return sealed, qfile
+    return None, None
+
+
+def _group_ack(
+    run_dir: Path,
+    inbox_dir: Path,
+    event: dict,
+    *,
+    kind: str | None,
+    reason: str | None,
+    action: str,
+    actions: list[str],
+    retry_count: int,
+    restart_used: bool,
+    diffstat: str,
+    paths: dict,
+    verdict: str,
+    check_rc: int | None,
+    group_id: str,
+    reconciled: bool = False,
+    event_id: str | None = None,
+) -> dict:
+    """Write one group member's state (+ card) and return its duty result."""
+    eid = event_id if event_id is not None else str(event.get("id"))
+    card: str | None = None
+    if kind is not None:
+        card = str(
+            _write_card(
+                inbox_dir,
+                run_dir.name,
+                event,
+                reason,
+                actions,
+                retry_count,
+                diffstat,
+                paths,
+                _next_command(run_dir.name),
+                kind=kind,
+            )
+        )
+    write_state(
+        run_dir,
+        {
+            "acked_id": eid,
+            "actions": actions,
+            "retry_count": retry_count,
+            "restart_used": restart_used,
+            "next_started": False,
+        },
+    )
+    out = {
+        "run_id": run_dir.name,
+        "event_id": eid,
+        "action": action,
+        "actions": actions,
+        "next_run_id": None,
+        "verdict": verdict,
+        "reason": reason,
+        "exit_code": check_rc,
+        "group": group_id,
+        "reconciled": bool(reconciled),
+    }
+    if card is not None:
+        out["card"] = card
+    return out
+
+
+def _settle_group(
+    store: RunStore,
+    inbox_dir: Path,
+    group_id: str,
+) -> list[dict]:
+    """Settle one best-of-N group and return one duty result per run acked.
+
+    Deterministic, flock-protected rules (slice 4):
+      1. Run sealed checks for every grouped ``done`` member that has a
+         sealed_checks spec.
+      2. The first member (sorted run id, with the winner file kept immutable
+         across passes) whose sealed check passed becomes the winner:
+         ``<runs_dir>/groups/<group>.json`` + a ``group_winner`` card.
+      3. Every other grouped member gets a ``group_loser`` card (reason
+         ``superseded``) once a winner exists; losers never chain-next.
+      4. If every member is terminal and none passed, write one
+         ``group_failed`` card and no winner file.
+      5. When a peer is still running and no winner exists, a member that
+         cannot win is acked quietly so a later pass can still pick a winner.
+    """
+    pending = _group_pending_run_dirs(store, group_id)
+    if not pending:
+        return []
+    for run_dir, _status, _event, _reconciled in pending:
+        _backfill_run_group(store, run_dir, group_id)
+
+    # Phase 1: sealed checks for all grouped done members (verdicts first, so
+    # winner selection and the all-fail verdict see every member).
+    sealed: dict[str, tuple[dict | None, Path | None]] = {}
+    passed: dict[str, bool] = {}
+    check_rc: dict[str, int | None] = {}
+    check_reason: dict[str, str] = {}
+    consumed: set[Path] = set()
+    for run_dir, status, _event, _reconciled in pending:
+        run_id = run_dir.name
+        brief = read_json(run_dir / "brief.json") or {}
+        if not isinstance(brief, dict):
+            brief = {}
+        spec, qfile = _group_sealed_spec_for_run(store, run_id, brief)
+        sealed[run_id] = (spec, qfile)
+        passed[run_id] = False
+        check_rc[run_id] = None
+        check_reason[run_id] = ""
+        if status.get("state") == "done" and spec is not None:
+            ok, why, rc = _run_sealed_check(store, run_dir, spec)
+            passed[run_id] = bool(ok)
+            check_rc[run_id] = rc
+            check_reason[run_id] = why or ""
+            if qfile is not None:
+                consumed.add(qfile)
+    for qfile in consumed:
+        _consume_queue_file(qfile)
+
+    # Phase 2: pick the winner.  An existing winner file is immutable.
+    winner = _read_group_winner(store, group_id)
+    winner_id: str | None = None
+    if isinstance(winner, dict) and isinstance(winner.get("winner_run_id"), str):
+        winner_id = winner["winner_run_id"]
+    if winner_id is None:
+        for run_dir, _status, _event, _reconciled in pending:
+            if passed.get(run_dir.name):
+                winner_id = run_dir.name
+                _write_group_winner(store, group_id, winner_id)
+                break
+
+    all_terminal = _group_all_terminal(store, group_id)
+    group_failed_emitted = _group_failed_card_exists(store, inbox_dir, group_id)
+    results: list[dict] = []
+
+    # Phase 3: per-member cards + supervisor-state.
+    for run_dir, status, event, was_reconciled in pending:
+        run_id = run_dir.name
+        state = read_state(run_dir)
+        retry_count = int(state.get("retry_count") or 0)
+        restart_used = bool(state.get("restart_used"))
+        diffstat = status.get("diffstat")
+        if not isinstance(diffstat, str):
+            diffstat = (
+                event.get("diffstat")
+                if isinstance(event.get("diffstat"), str)
+                else ""
+            )
+        paths = _paths_for(run_dir, event, status)
+        spec, _qfile = sealed[run_id]
+        actions = [ACTION_SEALED_CHECK] if spec is not None else []
+        common = dict(
+            inbox_dir=inbox_dir,
+            event=event,
+            actions=actions,
+            retry_count=retry_count,
+            restart_used=restart_used,
+            diffstat=diffstat,
+            paths=paths,
+            verdict="pass" if passed.get(run_id) else "fail",
+            check_rc=check_rc.get(run_id),
+            group_id=group_id,
+            reconciled=was_reconciled,
+        )
+
+        if winner_id is not None:
+            if winner_id == run_id:
+                actions.append(ACTION_GROUP_WINNER)
+                results.append(
+                    _group_ack(
+                        run_dir, kind=GROUP_WINNER_KIND, reason=None,
+                        action=ACTION_GROUP_WINNER, **common,
+                    )
+                )
+            else:
+                actions.append(ACTION_GROUP_LOSER)
+                results.append(
+                    _group_ack(
+                        run_dir, kind=GROUP_LOSER_KIND,
+                        reason=GROUP_SUPERSEDED_REASON,
+                        action=ACTION_GROUP_LOSER, **common,
+                    )
+                )
+            continue
+
+        if all_terminal:
+            actions.append(ACTION_GROUP_FAILED)
+            failed_reason = check_reason.get(run_id) or GROUP_FAILED_REASON
+            if group_failed_emitted:
+                # One group_failed card per group, never doubled.
+                results.append(
+                    _group_ack(
+                        run_dir, kind=None, reason=failed_reason,
+                        action=ACTION_GROUP_FAILED, **common,
+                    )
+                )
+                continue
+            group_failed_emitted = True
+            results.append(
+                _group_ack(
+                    run_dir, kind=GROUP_FAILED_KIND, reason=failed_reason,
+                    action=ACTION_GROUP_FAILED, **common,
+                )
+            )
+            continue
+
+        # Group not settled: a still-running peer may yet pass.  Ack quietly.
+        results.append(
+            _group_ack(
+                run_dir, kind=None, reason=None, action="ack", **common,
+            )
+        )
+
+    # Retroactive losers: when a winner is chosen in a later pass, any grouped
+    # member acked earlier without a card (its peer was still running) is now
+    # definitively superseded.  Emit its one group_loser card, idempotently.
+    if winner_id is not None:
+        for run_id in _group_members(store, group_id):
+            if run_id == winner_id or _card_exists_for_run(inbox_dir, run_id):
+                continue
+            run_dir = store.run_dir(run_id)
+            status = read_json(run_dir / "status.json")
+            if not isinstance(status, dict) or status.get("state") not in (
+                "done",
+                "failed",
+            ):
+                continue
+            state = read_state(run_dir)
+            if not state.get("acked_id"):
+                continue
+            terminals = _terminal_events(run_dir / "events.jsonl")
+            if not terminals:
+                continue
+            event = terminals[-1]
+            diffstat = status.get("diffstat")
+            if not isinstance(diffstat, str):
+                diffstat = (
+                    event.get("diffstat")
+                    if isinstance(event.get("diffstat"), str)
+                    else ""
+                )
+            actions = list(state.get("actions") or []) + [ACTION_GROUP_LOSER]
+            results.append(
+                _group_ack(
+                    run_dir,
+                    inbox_dir,
+                    event,
+                    kind=GROUP_LOSER_KIND,
+                    reason=GROUP_SUPERSEDED_REASON,
+                    action=ACTION_GROUP_LOSER,
+                    actions=actions,
+                    retry_count=int(state.get("retry_count") or 0),
+                    restart_used=bool(state.get("restart_used")),
+                    diffstat=diffstat,
+                    paths=_paths_for(run_dir, event, status),
+                    verdict="fail",
+                    check_rc=None,
+                    group_id=group_id,
+                    event_id=state.get("acked_id"),
+                )
+            )
+
+    return results
+
+
+def _group_ids_in_run(store: RunStore) -> list[str]:
+    """Group ids present among this runs dir's run dirs, sorted."""
+    gids: set[str] = set()
+    for run_dir in _iter_run_dirs(store):
+        gid = _group_for_run(store, run_dir)
+        if gid:
+            gids.add(gid)
+    return sorted(gids)
+
+
 def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     run_id = run_dir.name
 
     # status.json is truth; the journal event is the wake/audit record.
     status = read_json(run_dir / "status.json")
+    if not isinstance(status, dict):
+        return None
+    if _group_for_run(store, run_dir, status):
+        # Grouped best-of-N runs are settled together by the group sweep in
+        # supervise_once (all sealed checks first, then winner/losers).
+        # Ungrouped runs continue below byte-for-byte as S1-S3.
+        return None
     run_state = status.get("state") if isinstance(status, dict) else None
     terminals = _terminal_events(run_dir / "events.jsonl")
     if run_state in ("done", "failed") and not _has_terminal_event(
@@ -1096,6 +1645,26 @@ def supervise_once(
                 launches.append(str(res["next_run_id"]))
             if res.get("card"):
                 cards.append(str(res["card"]))
+
+        # Best-of-N groups settle together: all grouped sealed checks run in
+        # one deterministic sweep so the first passing member wins and every
+        # other member becomes a loser (or one group_failed when none pass).
+        for group_id in _group_ids_in_run(store):
+            try:
+                group_results = _settle_group(store, inbox_dir, group_id)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"group:{group_id}: {type(e).__name__}")
+                continue
+            for res in group_results:
+                drained += 1
+                if res.get("reconciled") and res.get("run_id") not in reconciled:
+                    reconciled.append(str(res["run_id"]))
+                results.append(res)
+                for action in res.get("actions") or []:
+                    if action not in actions:
+                        actions.append(action)
+                if res.get("card"):
+                    cards.append(str(res["card"]))
 
     summary = {
         "ok": not errors,

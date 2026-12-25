@@ -75,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--environment-class", dest="environment_class", default=None)
     s.add_argument("--docker-image", "--image", dest="docker_image", default=None)
     s.add_argument("--docker-cwd", "--cwd", dest="docker_cwd", default=None)
+    s.add_argument("--group", default=None, help="best-of-N group id; runs share it")
     s.add_argument("--runs-dir", default=None)
 
     for name in ("status", "result", "cancel"):
@@ -132,6 +133,7 @@ def cmd_run_start(ns) -> int:
         docker_image=ns.docker_image,
         docker_cwd=ns.docker_cwd,
         environment_class=ns.environment_class,
+        group=getattr(ns, "group", None),
     )
     emit(out)
     return rc

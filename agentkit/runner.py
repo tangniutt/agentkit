@@ -1442,12 +1442,17 @@ def start_run(
     docker_cwd: str | None = None,
     environment_class: str | None = None,
     stub_transcript: str | None = None,
+    group: str | None = None,
 ) -> tuple[dict, int]:
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code)."""
     if not task or not task.strip():
         raise UsageError("--task must be non-empty")
     if wall_minutes <= 0:
         raise UsageError("--wall-minutes must be > 0")
+    if group is not None:
+        if not isinstance(group, str) or not group.strip():
+            raise UsageError("--group must be non-empty")
+        group = group.strip()
     store.ensure()
 
     with store.exclusive():
@@ -1511,6 +1516,8 @@ def start_run(
                 "created_at": started_at,
                 "stub_transcript": stub_transcript or os.environ.get("AGENTKIT_STUB_TRANSCRIPT") or None,
             }
+            if group:
+                brief["group"] = group
             if env_spec:
                 brief["environment"] = env_spec
             atomic_write_json(run_dir / "brief.json", brief)
@@ -1526,6 +1533,8 @@ def start_run(
                 "started_at": started_at,
                 "last_step_at": None,
             }
+            if group:
+                status["group"] = group
             atomic_write_json(run_dir / "status.json", status)
             append_event_raw(run_dir, "started", None)
 
