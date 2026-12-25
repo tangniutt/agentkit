@@ -11,6 +11,7 @@ import json
 import shlex
 import sys
 
+from . import dashboard as dashboard_mod
 from . import inbox as inbox_mod
 from . import runner
 from . import store as st
@@ -107,6 +108,13 @@ def build_parser() -> argparse.ArgumentParser:
     ish.add_argument("--runs-dir", default=None)
     ish.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
     ish.add_argument("--patrol-file", required=True)
+
+    db = sub.add_parser("dashboard", help="write a static state page or serve it locally")
+    db.add_argument("--runs-dir", default=None)
+    db.add_argument("--out", default=None, help="write one self-contained HTML snapshot")
+    db.add_argument("--serve", action="store_true", help="serve the dashboard over localhost")
+    db.add_argument("--port", type=int, default=None, help="port for --serve (default 8765; 0 picks a free port)")
+    db.add_argument("--host", default="127.0.0.1")
     return p
 
 
@@ -276,12 +284,29 @@ def cmd_inbox_shadow(ns) -> int:
     return rc
 
 
+def cmd_dashboard(ns) -> int:
+    if bool(ns.out) == bool(ns.serve):
+        raise UsageError("dashboard requires exactly one of --out FILE or --serve")
+    runs_dir = getattr(ns, "runs_dir", None) or getattr(ns, "root_runs_dir", None)
+    store = RunStore(runs_dir)
+    if ns.out:
+        out, rc = dashboard_mod.write_static(store.runs_dir, ns.out)
+        emit(out)
+        return rc
+    if ns.port is not None and (ns.port < 0 or ns.port > 65535):
+        raise UsageError("--port must be between 0 and 65535")
+    port = 8765 if ns.port is None else ns.port
+    return dashboard_mod.serve_runs(store.runs_dir, host=ns.host, port=port)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)
-        if ns.cmd == "supervise":
+        if ns.cmd == "dashboard":
+            handler = cmd_dashboard
+        elif ns.cmd == "supervise":
             handler = cmd_supervise
         elif ns.cmd == "inbox" and getattr(ns, "inbox_cmd", None):
             handler = {
@@ -302,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                 "expected: agentkit run start|status|result|cancel|list"
                 " | agentkit supervise --once"
                 " | agentkit inbox list|ack|shadow"
+                " | agentkit dashboard --runs-dir D --out FILE|--serve"
             )
         try:
             return handler(ns)

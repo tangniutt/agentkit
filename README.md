@@ -71,6 +71,8 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 | `inbox list [--runs-dir D] [--inbox DIR]` | 0 | `{"cards":[{"run_id","kind","reason","paths","recommended_next"},…],"count":N}` |
 | `inbox ack [--runs-dir D] <run_id> [--inbox DIR]` | 0 | `{"acked":bool,"run_id",…}` (idempotent; missing card = `acked:false`) |
 | `inbox shadow [--runs-dir D] [--inbox DIR] --patrol-file F` | 0 empty / 1 missing | `{"missing":[run_ids,…]}` |
+| `dashboard --runs-dir D --out FILE` | 0 / 3 | `{"out","runs","cards"}`; writes one self-contained read-only HTML snapshot |
+| `dashboard --runs-dir D --serve [--port 8765] [--host 127.0.0.1]` | 0 | foreground stdlib server; `GET /` page, `GET /api/state` the same snapshot as JSON |
 
 Exit codes: **0** ok/done, **1** failed, **2** usage error, **3** environment
 error (missing/non-git repo, disk full, unknown run id, docker failure). Every
