@@ -13,6 +13,7 @@ import sys
 
 from . import runner
 from . import store as st
+from . import supervisor
 from .store import EnvError, RunStore, UsageError, read_json
 
 OK = 0
@@ -82,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     lst = rsub.add_parser("list", help="list runs")
     lst.add_argument("--runs-dir", default=None)
+
+    sv = sub.add_parser("supervise", help="run deterministic duty actions once")
+    sv.add_argument("--once", action="store_true", help="drain pending terminal events and exit")
+    sv.add_argument("--runs-dir", default=None)
+    sv.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
     return p
 
 
@@ -216,20 +222,35 @@ def cmd_run_list(ns) -> int:
     return OK
 
 
+def cmd_supervise(ns) -> int:
+    if not getattr(ns, "once", False):
+        raise UsageError("supervise requires --once (no daemon)")
+    store = _store(ns)
+    out, rc = supervisor.supervise_once(store, inbox=getattr(ns, "inbox", None))
+    emit(out)
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)
-        if ns.cmd != "run" or not getattr(ns, "run_cmd", None):
-            raise UsageError("expected: agentkit run start|status|result|cancel|list")
-        handler = {
-            "start": cmd_run_start,
-            "status": cmd_run_status,
-            "result": cmd_run_result,
-            "cancel": cmd_run_cancel,
-            "list": cmd_run_list,
-        }[ns.run_cmd]
+        if ns.cmd == "supervise":
+            handler = cmd_supervise
+        elif ns.cmd == "run" and getattr(ns, "run_cmd", None):
+            handler = {
+                "start": cmd_run_start,
+                "status": cmd_run_status,
+                "result": cmd_run_result,
+                "cancel": cmd_run_cancel,
+                "list": cmd_run_list,
+            }[ns.run_cmd]
+        else:
+            raise UsageError(
+                "expected: agentkit run start|status|result|cancel|list"
+                " | agentkit supervise --once"
+            )
         try:
             return handler(ns)
         except UsageError as e:

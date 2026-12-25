@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import store as st
+from . import supervisor as duty
 from .store import (
     EnvError,
     RunStore,
@@ -353,7 +354,14 @@ def _finalize(
     event_reason: str | None = None,
     **fields,
 ) -> bool:
-    """Write a terminal status under lock unless one is already present."""
+    """Write a terminal status under lock unless one is already present.
+
+    On transition to done/failed the wrapper appends one structured terminal
+    event to events.jsonl and invokes ``agentkit supervise --once``.  The
+    per-run lock is held through the hook so a status reader never observes the
+    terminal state before its deterministic duty action has settled.  Hook
+    failure is swallowed and can never fail the worker run.
+    """
     run_dir = store.run_dir(run_id)
     with run_lock(run_dir):
         status = read_json(run_dir / "status.json") or {"run_id": run_id}
@@ -367,7 +375,12 @@ def _finalize(
         status["finished_at"] = t
         status["elapsed_s"] = int(max(0.0, t - started))
         atomic_write_json(run_dir / "status.json", status)
+        try:
+            duty.append_terminal_event(store, run_id, status=status, locked=True)
+        except Exception:  # journal failure must never fail the run
+            pass
         append_event_raw(run_dir, event_kind, event_reason)
+        duty.invoke_supervisor(store)
         return True
 
 
@@ -1226,6 +1239,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
     while True:
+        sleep_for = 0.25
         with run_lock(run_dir):
             status = read_json(run_dir / "status.json")
             if not status or status.get("state") != "running":
@@ -1245,7 +1259,12 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 _kill_worker(pid)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
+                try:
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                except Exception:
+                    pass
                 append_event_raw(run_dir, "failed", "wall_limit")
+                duty.invoke_supervisor(store)
                 return 0
             if pid is not None and not pid_alive(pid):
                 # double-check: maybe worker finalised just before dying
@@ -1261,7 +1280,12 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     _kill_worker(pid)
                     _remove_recorded_container(run_dir)
                     atomic_write_json(run_dir / "status.json", status2)
+                    try:
+                        duty.append_terminal_event(store, run_id, status=status2, locked=True)
+                    except Exception:
+                        pass
                     append_event_raw(run_dir, "failed", "crash")
+                    duty.invoke_supervisor(store)
                 return 0
             if pid is None and t - started > 5:
                 status.update(
@@ -1273,9 +1297,13 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 )
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
+                try:
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                except Exception:
+                    pass
                 append_event_raw(run_dir, "failed", "crash")
+                duty.invoke_supervisor(store)
                 return 0
-            sleep_for = 0.25
             if wall > 0:
                 sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
         time.sleep(sleep_for)
@@ -1298,17 +1326,18 @@ def _kill_worker(pid: int | None) -> None:
 # recovery on read (never leave a run stuck "running")
 # ---------------------------------------------------------------------------
 
-def recover_status(store: RunStore, run_id: str) -> dict | None:
+def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict | None:
     run_dir = store.run_dir(run_id)
-    status = read_json(run_dir / "status.json")
-    if status is None:
-        return None
-    if status.get("state") != "running":
-        return status
+    # Always take the per-run lock before returning status.  A finalizing
+    # worker holds this lock while its duty hook runs, so managers never
+    # observe a terminal state before deterministic duty actions settle.
     with run_lock(run_dir):
         status = read_json(run_dir / "status.json")
-        if not status or status.get("state") != "running":
+        if status is None:
+            return None
+        if status.get("state") != "running":
             return status
+        healed = False
         t = now()
         started = float(status.get("started_at") or t)
         wall = int(status.get("wall_limit_s", 0) or 0)
@@ -1324,7 +1353,12 @@ def recover_status(store: RunStore, run_id: str) -> dict | None:
             _kill_worker(pid)
             _remove_recorded_container(run_dir)
             atomic_write_json(run_dir / "status.json", status)
+            try:
+                duty.append_terminal_event(store, run_id, status=status, locked=True)
+            except Exception:
+                pass
             append_event_raw(run_dir, "failed", "wall_limit")
+            healed = True
         elif pid is not None and not pid_alive(pid):
             status.update(
                 state="failed",
@@ -1336,7 +1370,12 @@ def recover_status(store: RunStore, run_id: str) -> dict | None:
             _kill_worker(pid)
             _remove_recorded_container(run_dir)
             atomic_write_json(run_dir / "status.json", status)
+            try:
+                duty.append_terminal_event(store, run_id, status=status, locked=True)
+            except Exception:
+                pass
             append_event_raw(run_dir, "failed", "crash")
+            healed = True
         elif pid is None and t - started > 5:
             status.update(
                 state="failed",
@@ -1347,9 +1386,15 @@ def recover_status(store: RunStore, run_id: str) -> dict | None:
             )
             _remove_recorded_container(run_dir)
             atomic_write_json(run_dir / "status.json", status)
+            try:
+                duty.append_terminal_event(store, run_id, status=status, locked=True)
+            except Exception:
+                pass
             append_event_raw(run_dir, "failed", "crash")
+            healed = True
+        if healed and notify:
+            duty.invoke_supervisor(store)
         return status
-    return status
 
 
 # ---------------------------------------------------------------------------
@@ -1396,6 +1441,7 @@ def start_run(
     docker_image: str | None = None,
     docker_cwd: str | None = None,
     environment_class: str | None = None,
+    stub_transcript: str | None = None,
 ) -> tuple[dict, int]:
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code)."""
     if not task or not task.strip():
@@ -1413,7 +1459,9 @@ def start_run(
         if key:
             existing = store.get_key(key)
             if existing:
-                status = recover_status(store, existing)
+                status = read_json(store.run_dir(existing) / "status.json")
+                if not status:
+                    status = recover_status(store, existing, notify=False)
                 if status is not None:
                     state = status.get("state", "running")
                     nxt = f"agentkit run status {existing}" if state == "running" else f"agentkit run result {existing}"
@@ -1461,7 +1509,7 @@ def start_run(
                 "target_files": target,
                 "key": key,
                 "created_at": started_at,
-                "stub_transcript": os.environ.get("AGENTKIT_STUB_TRANSCRIPT") or None,
+                "stub_transcript": stub_transcript or os.environ.get("AGENTKIT_STUB_TRANSCRIPT") or None,
             }
             if env_spec:
                 brief["environment"] = env_spec
@@ -1538,7 +1586,6 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
         raise EnvError(f"unknown run: {run_id}")
     status = recover_status(store, run_id) or {}
     if status.get("state") == "running":
-        pid = status.get("pid")
         with run_lock(store.run_dir(run_id)):
             status = read_json(store.run_dir(run_id) / "status.json") or {}
             if status.get("state") == "running":
@@ -1555,8 +1602,13 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                 _kill_worker(pid)
                 _remove_recorded_container(store.run_dir(run_id))
                 atomic_write_json(store.run_dir(run_id) / "status.json", status)
+                try:
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                except Exception:
+                    pass
                 append_event_raw(store.run_dir(run_id), "cancelled", "cancelled")
-        status = read_json(store.run_dir(run_id) / "status.json") or status
+                duty.invoke_supervisor(store)
+    status = read_json(store.run_dir(run_id) / "status.json") or status
     view = status_view(store, run_id, status)
     return view, 0
 
