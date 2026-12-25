@@ -67,6 +67,10 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 | `run result <id>` | 0 done, 1 failed, 3 env | done: `{"run_id","state":"done","patch":"/abs/patch.diff","files":[...],"diffstat":"...","next"}`; failed: status shape with `reason` + retry `next` |
 | `run cancel <id>` | 0 | status shape, `state:"failed"`, `reason:"cancelled"` |
 | `run list [--runs-dir D]` | 0 | `{"runs":[{"run_id","state","elapsed_s"},…]}` |
+| `supervise --once [--runs-dir D] [--inbox DIR]` | 0 / 1 / 3 | duty summary (`drained`, `actions`, `cards`, `restarts`, `launches`, `reconciled`, `errors`) |
+| `inbox list [--runs-dir D] [--inbox DIR]` | 0 | `{"cards":[{"run_id","kind","reason","paths","recommended_next"},…],"count":N}` |
+| `inbox ack [--runs-dir D] <run_id> [--inbox DIR]` | 0 | `{"acked":bool,"run_id",…}` (idempotent; missing card = `acked:false`) |
+| `inbox shadow [--runs-dir D] [--inbox DIR] --patrol-file F` | 0 empty / 1 missing | `{"missing":[run_ids,…]}` |
 
 Exit codes: **0** ok/done, **1** failed, **2** usage error, **3** environment
 error (missing/non-git repo, disk full, unknown run id, docker failure). Every
@@ -85,6 +89,26 @@ failure JSON carries `reason` (one of `step_limit`, `wall_limit`, `model_error`,
 - Parallelism is the manager's job: start N runs (own worktrees), split and
   merge yourself. Best-of-N + outer acceptance to pick the winner is the
   intended pattern; there is no in-tool subagent tree.
+
+### Duty supervisor and inbox
+
+A terminal transition writes one `kind:"terminal"` event to the run's
+`events.jsonl` and best-effort calls `agentkit supervise --once` (never a
+daemon). The supervisor takes an exclusive flock and applies one deterministic
+duty action per unacked terminal event: an infra failure (`env_error`,
+`model_error`) restarts once as `<key>-retry1`; `done` launches the
+lexicographically first `<runs_dir>/queue/*.json` brief once; anything else
+writes an escalation card `<inbox>/<run_id>.json` (template-built codes and
+paths only, no worker free text). Per-run duty state lives in
+`supervisor-state.json`.
+
+`supervise --once` also reconciles missed terminal events: if `status.json` is
+terminal but `events.jsonl` is missing, corrupt, or truncated, a terminal event
+is synthesized from `status.json` (status is truth) and drained by the same
+rules — never double-restarting or double-carding. `inbox list` shows pending
+cards, `inbox ack <run_id>` removes one idempotently, and `inbox shadow
+--patrol-file F` exits 1 naming any patrol run id absent from the inbox/drain
+set.
 
 ## Docker environment
 

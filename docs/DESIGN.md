@@ -9,8 +9,8 @@ replay test; subclass and override, never edit `vendor/`.
 
 ## Manager interface contract
 
-- Commands: `run start|status|result|cancel|list`, all single-line JSON
-  on stdout.
+- Commands: `run start|status|result|cancel|list`, `supervise --once`,
+  `inbox list|ack|shadow`, all single-line JSON on stdout.
 - Exit codes: 0 done, 1 failed, 2 usage, 3 environment.
 - Every failure carries a reason code (`step_limit`, `wall_limit`,
   `model_error`, `crash`, `empty_submission`, `needs_input`,
@@ -25,9 +25,10 @@ replay test; subclass and override, never edit `vendor/`.
 
 The run directory is all the state: `brief.json`, `status.json`
 (atomic writes), `events.jsonl` (append-only), `trajectory.json`,
-`patch.diff`, `verdict.json`, `worker.log`. Idempotent run keys;
-isolated git worktree per run; docker environment supported via
-`--environment`.
+`patch.diff`, `verdict.json`, `worker.log`, `supervisor-state.json`.
+Escalation cards live under `<runs_dir>/inbox/<run_id>.json` and carry
+template-built codes and paths only. Idempotent run keys; isolated git
+worktree per run; docker environment supported via `--environment`.
 
 ## Parallelism
 

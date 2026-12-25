@@ -11,6 +11,7 @@ import json
 import shlex
 import sys
 
+from . import inbox as inbox_mod
 from . import runner
 from . import store as st
 from . import supervisor
@@ -88,6 +89,23 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--once", action="store_true", help="drain pending terminal events and exit")
     sv.add_argument("--runs-dir", default=None)
     sv.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
+
+    ib = sub.add_parser("inbox", help="drain escalation cards")
+    isub = ib.add_subparsers(dest="inbox_cmd")
+
+    il = isub.add_parser("list", help="list escalation cards")
+    il.add_argument("--runs-dir", default=None)
+    il.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
+
+    ia = isub.add_parser("ack", help="ack (remove) one escalation card")
+    ia.add_argument("run_id")
+    ia.add_argument("--runs-dir", default=None)
+    ia.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
+
+    ish = isub.add_parser("shadow", help="report patrol run ids missing from inbox/drain set")
+    ish.add_argument("--runs-dir", default=None)
+    ish.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
+    ish.add_argument("--patrol-file", required=True)
     return p
 
 
@@ -231,6 +249,31 @@ def cmd_supervise(ns) -> int:
     return rc
 
 
+def cmd_inbox_list(ns) -> int:
+    store = _store(ns)
+    out, rc = inbox_mod.list_cards(store, inbox=getattr(ns, "inbox", None))
+    emit(out)
+    return rc
+
+
+def cmd_inbox_ack(ns) -> int:
+    store = _store(ns)
+    out, rc = inbox_mod.ack_card(
+        store, ns.run_id, inbox=getattr(ns, "inbox", None)
+    )
+    emit(out)
+    return rc
+
+
+def cmd_inbox_shadow(ns) -> int:
+    store = _store(ns)
+    out, rc = inbox_mod.shadow(
+        store, ns.patrol_file, inbox=getattr(ns, "inbox", None)
+    )
+    emit(out)
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -238,6 +281,12 @@ def main(argv: list[str] | None = None) -> int:
         ns = parser.parse_args(argv)
         if ns.cmd == "supervise":
             handler = cmd_supervise
+        elif ns.cmd == "inbox" and getattr(ns, "inbox_cmd", None):
+            handler = {
+                "list": cmd_inbox_list,
+                "ack": cmd_inbox_ack,
+                "shadow": cmd_inbox_shadow,
+            }[ns.inbox_cmd]
         elif ns.cmd == "run" and getattr(ns, "run_cmd", None):
             handler = {
                 "start": cmd_run_start,
@@ -250,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             raise UsageError(
                 "expected: agentkit run start|status|result|cancel|list"
                 " | agentkit supervise --once"
+                " | agentkit inbox list|ack|shadow"
             )
         try:
             return handler(ns)

@@ -266,6 +266,66 @@ def _terminal_events(events_path: Path) -> list[dict]:
     ]
 
 
+def _reconcile_event_id(run_id: str, status: dict) -> str:
+    """Deterministic terminal event id derived from status.json (status is truth).
+
+    The S1 journal uses ``<run_id>:<seq>``.  A synthesized event must survive a
+    re-wipe of ``events.jsonl`` without re-arming an already acked run, so its
+    id is a pure function of the terminal status fields (codes/numbers only).
+    """
+    parts = [
+        run_id,
+        "reconcile",
+        str(status.get("state") or ""),
+        str(status.get("reason") or ""),
+    ]
+    for key in ("finished_at", "elapsed_s", "step"):
+        value = status.get(key)
+        if isinstance(value, (int, float)):
+            parts.append(f"{key}={value}")
+    return ":".join(parts)
+
+
+def _synthesize_terminal_event(
+    store: RunStore, run_id: str, status: dict, prior_acked_id: str | None = None
+) -> dict:
+    """Build a terminal event from status.json without touching the journal.
+
+    When the run was already acked before its journal went missing, reuse that
+    ``acked_id`` so reconciliation stays a no-op (never double-restart/card).
+    """
+    run_dir = store.run_dir(run_id)
+    event_id = prior_acked_id or _reconcile_event_id(run_id, status)
+    seq = len(_read_events(run_dir / "events.jsonl")) + 1
+    event = _build_terminal_event(store, run_id, status, seq)
+    # Keep the synthesized event within the exact S1 terminal event shape.
+    event["id"] = event_id
+    event["seq"] = seq
+    return event
+
+
+def _has_terminal_event(events: list[dict], run_id: str, status: dict) -> bool:
+    """True when the journal already carries a usable terminal event.
+
+    A corrupt or truncated journal reads as an empty/incomplete list and misses
+    here, which is exactly the missed-terminal-event case reconciliation heals.
+    """
+    for e in events:
+        if e.get("kind") != TERMINAL_KIND or not isinstance(e.get("id"), str) or not e.get("id"):
+            continue
+        eid = str(e.get("id"))
+        if eid == _reconcile_event_id(run_id, status):
+            return True
+        # S1 events are <run_id>:<seq>.  Accept a matching run/state event when
+        # the journal is intact; a foreign or malformed line is ignored.
+        if e.get("run_id") not in (None, run_id):
+            continue
+        if e.get("state") not in (None, status.get("state")):
+            continue
+        return True
+    return False
+
+
 def _looks_like_retry(brief: dict) -> bool:
     key = brief.get("key")
     return isinstance(key, str) and key.endswith("-retry1")
@@ -505,7 +565,27 @@ def _await_first_terminal(store: RunStore, timeout_s: float = FIRST_TERMINAL_WAI
 
 def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     run_id = run_dir.name
+
+    # status.json is truth; the journal event is the wake/audit record.
+    status = read_json(run_dir / "status.json")
+    run_state = status.get("state") if isinstance(status, dict) else None
     terminals = _terminal_events(run_dir / "events.jsonl")
+    if run_state in ("done", "failed") and not _has_terminal_event(
+        terminals, run_id, status
+    ):
+        # Reconcile a missed terminal event: events.jsonl missing, corrupt, or
+        # truncated.  Synthesize one from status.json and drain it by the same
+        # S1 rules.  The caller holds the supervisor flock; append under the
+        # per-run lock so a concurrent worker journal append stays serialized.
+        with run_lock(run_dir):
+            terminals = _terminal_events(run_dir / "events.jsonl")
+            if not _has_terminal_event(terminals, run_id, status):
+                prior_acked = read_state(run_dir).get("acked_id")
+                event = _synthesize_terminal_event(
+                    store, run_id, status, prior_acked_id=prior_acked
+                )
+                _append_event_line(run_dir / "events.jsonl", event)
+                terminals = [event]
     if not terminals:
         return None
     event = terminals[-1]
@@ -515,11 +595,8 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     if state.get("acked_id") == event_id:
         return None
 
-    # status.json is truth; the journal event is the wake/audit record.
-    status = read_json(run_dir / "status.json")
     if not isinstance(status, dict):
         return None
-    run_state = status.get("state")
     if run_state not in ("done", "failed"):
         return None
     reason = status.get("reason") if "reason" in status else event.get("reason")
@@ -667,6 +744,21 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     }
 
 
+def _drain_run_flagged(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
+    """_drain_run + a ``reconciled`` flag when a synthesized event was drained."""
+    status = read_json(run_dir / "status.json")
+    run_state = status.get("state") if isinstance(status, dict) else None
+    terminals = _terminal_events(run_dir / "events.jsonl")
+    needs_reconcile = (
+        run_state in ("done", "failed")
+        and not _has_terminal_event(terminals, run_dir.name, status)
+    )
+    res = _drain_run(store, run_dir, inbox_dir)
+    if res is not None:
+        res["reconciled"] = bool(needs_reconcile)
+    return res
+
+
 def supervise_once(
     store: RunStore, inbox: str | Path | None = None
 ) -> tuple[dict, int]:
@@ -687,6 +779,7 @@ def supervise_once(
     cards: list[str] = []
     restarts: list[str] = []
     launches: list[str] = []
+    reconciled: list[str] = []
     errors: list[str] = []
     results: list[dict] = []
 
@@ -699,13 +792,15 @@ def supervise_once(
         run_dirs = _iter_run_dirs(store)
         for run_dir in run_dirs:
             try:
-                res = _drain_run(store, run_dir, inbox_dir)
+                res = _drain_run_flagged(store, run_dir, inbox_dir)
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{run_dir.name}: {type(e).__name__}")
                 continue
             if not res:
                 continue
             drained += 1
+            if res.get("reconciled"):
+                reconciled.append(run_dir.name)
             results.append(res)
             for action in res.get("actions") or []:
                 if action not in actions:
@@ -726,6 +821,7 @@ def supervise_once(
         "cards": cards,
         "restarts": restarts,
         "launches": launches,
+        "reconciled": reconciled,
         "errors": errors,
         "next": (
             "agentkit supervise --once --runs-dir "
