@@ -13,11 +13,15 @@ Rules:
   * failed with reason in {env_error, model_error}: restart the same brief
     once as a new run with key ``<key>-retry1``;
   * done: launch the lexicographically first ``<runs_dir>/queue/*.json``
-    brief, consuming it once;
+    brief, consuming it once; when the run's queue item carries manager
+    ``sealed_checks``, run that check first and emit a ``sealed_pass`` /
+    ``sealed_fail`` verdict card (chaining the next brief only on pass);
   * anything else: write an escalation card to ``<inbox>/<run_id>.json``.
 
 Terminal events and cards are built from codes and paths only.  Worker free
 text (``status.detail``, task text, trajectory content) is never copied.
+Captured sealed-check output goes only to ``<run_dir>/sealed-check.log``
+(tail <=2000 chars).
 """
 
 from __future__ import annotations
@@ -43,6 +47,14 @@ INBOX_DIRNAME = "inbox"
 ACTION_RESTART = "restart"
 ACTION_LAUNCH_NEXT = "launch_next"
 ACTION_ESCALATE = "escalate"
+ACTION_SEALED_CHECK = "sealed_check"
+
+SEALED_PASS_KIND = "sealed_pass"
+SEALED_FAIL_KIND = "sealed_fail"
+SEALED_CHECK_FAILED_REASON = "sealed_check_failed"
+SEALED_CHECK_TIMEOUT_REASON = "sealed_check_timeout"
+SEALED_LOG_NAME = "sealed-check.log"
+SEALED_LOG_TAIL_CHARS = 2000
 
 # Called immediately after ``run start``, a fresh runs dir may contain only a
 # still-running worker.  Give the first terminal transition a bounded window to
@@ -364,6 +376,8 @@ def _write_card(
     diffstat: str,
     paths: dict,
     recommended_next: str,
+    *,
+    kind: str | None = None,
 ) -> Path:
     inbox_dir.mkdir(parents=True, exist_ok=True)
     card_path = inbox_dir / f"{run_id}.json"
@@ -371,7 +385,7 @@ def _write_card(
     card = {
         "run_id": run_id,
         "event_id": event.get("id"),
-        "kind": event.get("kind", TERMINAL_KIND),
+        "kind": kind or event.get("kind", TERMINAL_KIND),
         "reason": reason,
         "duty_actions": list(actions),
         "retry_count": int(retry_count),
@@ -383,32 +397,69 @@ def _write_card(
     return card_path
 
 
-def _queue_head(store: RunStore) -> Path | None:
+def _queue_files(store: RunStore) -> list[Path]:
     qdir = store.runs_dir / QUEUE_DIRNAME
     if not qdir.is_dir():
-        return None
+        return []
     files = [
         p
         for p in qdir.iterdir()
         if p.is_file() and not p.is_symlink() and p.suffix == ".json"
     ]
-    if not files:
-        return None
     files.sort(key=lambda p: p.name)
-    return files[0]
+    return files
 
 
-def _load_queue_brief(path: Path) -> dict:
+def _queue_head(store: RunStore) -> Path | None:
+    files = _queue_files(store)
+    return files[0] if files else None
+
+
+def _queue_item(store: RunStore, run_id: str) -> Path | None:
+    """Find the queue item a run came from.
+
+    Slice-1 queue items are plain briefs keyed by a run key.  Slice-3 sealed
+    items additionally (or only) carry a ``run_id`` association.  Match that
+    first, then fall back to the run's queue key, so an existing S1 chain item
+    cannot be mistaken for a different run's check.
+    """
+    qfiles = _queue_files(store)
+    if not qfiles:
+        return None
+    brief = read_json(store.run_dir(run_id) / "brief.json")
+    run_key = brief.get("key") if isinstance(brief, dict) else None
+    for qfile in qfiles:
+        data = read_json(qfile)
+        if not isinstance(data, dict):
+            continue
+        if data.get("run_id") == run_id:
+            return qfile
+    if isinstance(run_key, str) and run_key:
+        for qfile in qfiles:
+            data = read_json(qfile)
+            if isinstance(data, dict) and data.get("key") == run_key:
+                return qfile
+    return None
+
+
+def _load_queue_brief(
+    path: Path, *, require_brief: bool = True, expected_run_id: str | None = None
+) -> dict:
     data = read_json(path)
     if not isinstance(data, dict):
         raise ValueError(f"invalid queue brief: {path.name}")
     repo = data.get("repo")
     task = data.get("task")
     key = data.get("key")
-    if not isinstance(repo, str) or not repo.strip():
-        raise ValueError(f"queue brief missing repo: {path.name}")
-    if not isinstance(task, str) or not task.strip():
-        raise ValueError(f"queue brief missing task: {path.name}")
+    if require_brief:
+        if not isinstance(repo, str) or not repo.strip():
+            raise ValueError(f"queue brief missing repo: {path.name}")
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError(f"queue brief missing task: {path.name}")
+    elif repo is not None and not isinstance(repo, str):
+        raise ValueError(f"queue brief has invalid repo: {path.name}")
+    elif task is not None and not isinstance(task, str):
+        raise ValueError(f"queue brief has invalid task: {path.name}")
     if key is not None and not isinstance(key, str):
         raise ValueError(f"queue brief has invalid key: {path.name}")
     base = data.get("base")
@@ -426,13 +477,124 @@ def _load_queue_brief(path: Path) -> dict:
             raise ValueError(
                 f"queue brief wall_minutes must be > 0: {path.name}"
             )
+    q_run_id = data.get("run_id")
+    if q_run_id is not None and not isinstance(q_run_id, str):
+        raise ValueError(f"queue brief has invalid run_id: {path.name}")
+    if (
+        expected_run_id is not None
+        and q_run_id is not None
+        and q_run_id != expected_run_id
+    ):
+        raise ValueError(f"queue brief belongs to another run: {path.name}")
+    sealed = data.get("sealed_checks")
+    if sealed is not None and not isinstance(sealed, dict):
+        raise ValueError(f"queue brief has invalid sealed_checks: {path.name}")
     return {
         "key": key,
         "repo": repo,
         "task": task,
         "base": base,
         "wall_minutes": wall,
+        "run_id": q_run_id,
+        "sealed_checks": sealed,
+        "file": path,
     }
+
+
+def _tail_text(data: bytes | str | None, limit: int = SEALED_LOG_TAIL_CHARS) -> str:
+    """Return at most the last ``limit`` characters of captured output."""
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        text = data.decode("utf-8", errors="replace")
+    else:
+        text = str(data)
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _resolve_sealed_cwd(store: RunStore, run_dir: Path, raw_cwd: object) -> Path:
+    if raw_cwd == "worktree":
+        brief = read_json(run_dir / "brief.json")
+        wt = brief.get("worktree") if isinstance(brief, dict) else None
+        if isinstance(wt, str) and wt:
+            return Path(wt).expanduser().resolve()
+        # A synthetic run may not have a brief/worktree, but still follows the
+        # contract: worktree relative to this run's worktrees dir.
+        return (store.worktrees_dir / run_dir.name).resolve()
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return Path(raw_cwd).expanduser().resolve()
+    raise ValueError("sealed_checks cwd must be 'worktree' or an absolute path")
+
+
+def _run_sealed_check(
+    store: RunStore, run_dir: Path, spec: dict
+) -> tuple[bool, str, int | None]:
+    """Run one manager-sealed check and return (passed, code, returncode).
+
+    Codes only ever enter cards.  Captured stdout/stderr is written only to
+    ``<run_dir>/sealed-check.log``, truncated to its tail of <=2000 chars.
+    """
+    cmd = spec.get("cmd")
+    if (
+        not isinstance(cmd, list)
+        or not cmd
+        or not all(isinstance(x, str) and x for x in cmd)
+    ):
+        try:
+            (run_dir / SEALED_LOG_NAME).write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        return False, SEALED_CHECK_FAILED_REASON, None
+    try:
+        cwd = _resolve_sealed_cwd(store, run_dir, spec.get("cwd"))
+    except (OSError, ValueError):
+        return False, SEALED_CHECK_FAILED_REASON, None
+    timeout_raw = spec.get("timeout_s")
+    if isinstance(timeout_raw, bool):
+        return False, SEALED_CHECK_FAILED_REASON, None
+    if isinstance(timeout_raw, int):
+        timeout = float(timeout_raw)
+    elif isinstance(timeout_raw, float) and timeout_raw.is_integer():
+        timeout = timeout_raw
+    else:
+        return False, SEALED_CHECK_FAILED_REASON, None
+    if timeout <= 0:
+        return False, SEALED_CHECK_FAILED_REASON, None
+
+    log_path = run_dir / SEALED_LOG_NAME
+    timed_out = False
+    returncode: int | None = None
+    output: bytes = b""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+        returncode = int(proc.returncode)
+        output = proc.stdout or b""
+    except subprocess.TimeoutExpired as e:
+        timed_out = True
+        output = (e.stdout or b"") if isinstance(e.stdout, bytes) else str(e.stdout or "").encode("utf-8", errors="replace")
+        if e.stderr:
+            err = e.stderr if isinstance(e.stderr, bytes) else str(e.stderr).encode("utf-8", errors="replace")
+            output += err
+    except (OSError, ValueError):
+        return False, SEALED_CHECK_FAILED_REASON, None
+
+    try:
+        log_path.write_text(_tail_text(output), encoding="utf-8")
+    except OSError:
+        pass
+    if timed_out:
+        return False, SEALED_CHECK_TIMEOUT_REASON, None
+    return returncode == 0, (SEALED_CHECK_FAILED_REASON if returncode else ""), returncode
 
 
 def _start_restart(store: RunStore, brief: dict, state: dict) -> str:
@@ -488,6 +650,13 @@ def _start_restart(store: RunStore, brief: dict, state: dict) -> str:
     # worker's hook cannot observe the retry run before inheritance is set.
     write_state(store.run_dir(str(new_run_id)), retry_state)
     return str(new_run_id)
+
+
+def _consume_queue_file(qfile: Path) -> None:
+    try:
+        qfile.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _launch_queue_head(store: RunStore) -> tuple[str, Path] | None:
@@ -592,7 +761,7 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     event_id = str(event.get("id"))
 
     state = read_state(run_dir)
-    if state.get("acked_id") == event_id:
+    if state.get("acked_id") or state.get("next_started"):
         return None
 
     if not isinstance(status, dict):
@@ -622,7 +791,123 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     next_run_id: str | None = None
 
     if run_state == "done":
-        qfile = None
+        qfile = _queue_item(store, run_id)
+        sealed_spec: dict | None = None
+        if qfile is not None:
+            # A queue item may be a pure sealed association (run_id +
+            # sealed_checks, no repo/task) as well as a normal S1 chain brief.
+            # Parse leniently here and validate the full brief only if it is
+            # actually launched.
+            raw_data = read_json(qfile)
+            if isinstance(raw_data, dict) and isinstance(
+                raw_data.get("sealed_checks"), dict
+            ):
+                # A sealed queue item is matched by its run_id.  Its brief
+                # fields, if any, are never launched as the next brief (the
+                # item itself is consumed when the check is processed).
+                if raw_data.get("run_id") == run_id:
+                    sealed_spec = raw_data["sealed_checks"]
+                elif raw_data.get("run_id") is None:
+                    # Tolerate the S1 shape when a queue head was written for
+                    # the same key.  The sealed check remains associated with
+                    # this queue item/run.
+                    brief_key = brief.get("key") if isinstance(brief, dict) else None
+                    if raw_data.get("key") == brief_key:
+                        sealed_spec = raw_data["sealed_checks"]
+                else:
+                    qfile = None
+            elif _load_queue_brief(qfile).get("key") != (
+                brief.get("key") if isinstance(brief, dict) else None
+            ):
+                # A plain queue item is only this run's if the S1 key
+                # matches; otherwise it is an unrelated pre-queued next brief
+                # (the S1 chain head) and stays pending for the chain step.
+                qfile = None
+            elif isinstance(raw_data, dict) and raw_data.get("run_id") not in (
+                None,
+                run_id,
+            ):
+                qfile = None
+
+        if sealed_spec is not None:
+            actions.append(ACTION_SEALED_CHECK)
+            passed, check_reason, check_rc = _run_sealed_check(
+                store, run_dir, sealed_spec
+            )
+            card_reason = check_reason or SEALED_CHECK_FAILED_REASON
+            next_launched = False
+            if passed:
+                # Consume the sealed-check association item first: when a
+                # single queue entry carries both sealed_checks and the next
+                # brief, that entry IS the head and must not be launched as
+                # the next brief.  A pre-queued next brief is whatever remains
+                # at the head and follows normal S1 chain behavior.
+                _consume_queue_file(qfile)
+                if not restart_used and _queue_head(store) is not None:
+                    launch_file = _queue_head(store)
+                    try:
+                        _load_queue_brief(launch_file)
+                        launch_ok = True
+                    except ValueError:
+                        launch_ok = False
+                    if launch_ok:
+                        launched = _launch_queue_head(store)
+                        if launched is not None:
+                            next_run_id, launched_path = launched
+                            actions.append(ACTION_LAUNCH_NEXT)
+                            next_launched = True
+                            _consume_queue_file(launched_path)
+                card_path = str(
+                    _write_card(
+                        inbox_dir,
+                        run_id,
+                        event,
+                        None,
+                        actions,
+                        retry_count,
+                        diffstat,
+                        paths,
+                        recommended_next,
+                        kind=SEALED_PASS_KIND,
+                    )
+                )
+            else:
+                _consume_queue_file(qfile)
+                card_path = str(
+                    _write_card(
+                        inbox_dir,
+                        run_id,
+                        event,
+                        card_reason,
+                        actions,
+                        retry_count,
+                        diffstat,
+                        paths,
+                        recommended_next,
+                        kind=SEALED_FAIL_KIND,
+                    )
+                )
+            new_state = {
+                "acked_id": event_id,
+                "actions": actions,
+                "retry_count": retry_count,
+                "restart_used": restart_used,
+                "next_started": bool(next_launched),
+            }
+            write_state(run_dir, new_state)
+            result = {
+                "run_id": run_id,
+                "event_id": event_id,
+                "action": ACTION_LAUNCH_NEXT if next_launched else ACTION_SEALED_CHECK,
+                "actions": actions,
+                "next_run_id": next_run_id,
+                "card": card_path,
+                "verdict": "pass" if passed else "fail",
+                "reason": None if passed else card_reason,
+                "exit_code": check_rc,
+            }
+            return result
+
         if not restart_used and _queue_head(store) is not None:
             launched = _launch_queue_head(store)
             if launched is not None:

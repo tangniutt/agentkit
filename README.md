@@ -110,6 +110,15 @@ cards, `inbox ack <run_id>` removes one idempotently, and `inbox shadow
 --patrol-file F` exits 1 naming any patrol run id absent from the inbox/drain
 set.
 
+A queue item may carry optional manager-sealed acceptance checks:
+`{"cmd":[...],"cwd":"worktree"|"/abs/path","timeout_s":N}`. When a done run
+matches its queue item (`run_id` or key), the supervisor runs the check with
+the timer and writes only the captured tail (<=2000 chars) to
+`<run_dir>/sealed-check.log`. Exit 0 records a `sealed_pass` card and chains
+the next queue brief; nonzero or timeout records a `sealed_fail` card with
+`sealed_check_failed` / `sealed_check_timeout` and does not chain. Cards carry
+codes and paths only, and a re-run is a no-op once the event is acked.
+
 ## Docker environment
 
 `--environment '{"class":"docker","image":"...","cwd":"/testbed"}'` runs the

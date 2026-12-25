@@ -25,7 +25,7 @@ replay test; subclass and override, never edit `vendor/`.
 
 The run directory is all the state: `brief.json`, `status.json`
 (atomic writes), `events.jsonl` (append-only), `trajectory.json`,
-`patch.diff`, `verdict.json`, `worker.log`, `supervisor-state.json`.
+`patch.diff`, `verdict.json`, `sealed-check.log`, `worker.log`, `supervisor-state.json`.
 Escalation cards live under `<runs_dir>/inbox/<run_id>.json` and carry
 template-built codes and paths only. Idempotent run keys; isolated git
 worktree per run; docker environment supported via `--environment`.
