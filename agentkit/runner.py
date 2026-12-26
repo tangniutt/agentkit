@@ -363,13 +363,13 @@ def _finalize(
     event_reason: str | None = None,
     **fields,
 ) -> bool:
-    """Write a terminal status under lock unless one is already present.
+    """Write terminal status + journal under lock, then run the duty hook.
 
-    On transition to done/failed the wrapper appends one structured terminal
-    event to events.jsonl and invokes ``agentkit supervise --once``.  The
-    per-run lock is held through the hook so a status reader never observes the
-    terminal state before its deterministic duty action has settled.  Hook
-    failure is swallowed and can never fail the worker run.
+    The status write and the terminal event are serialized by the per-run
+    flock, but the duty hook runs AFTER the lock is released: the supervisor
+    works on the same run dir, and holding the lock across the hook deadlocks
+    a grouped run against the supervisor's flock (issue #59).  Hook failure is
+    swallowed and can never fail the worker run.
     """
     run_dir = store.run_dir(run_id)
     with run_lock(run_dir):
@@ -389,8 +389,8 @@ def _finalize(
         except Exception:  # journal failure must never fail the run
             pass
         append_event_raw(run_dir, event_kind, event_reason)
-        _invoke_supervisor(store)
-        return True
+    _invoke_supervisor(store)
+    return True
 
 
 def _fail(store: RunStore, run_id: str, reason: str, detail: str = "", **fields) -> bool:
@@ -1381,6 +1381,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
     run_dir = store.run_dir(run_id)
     while True:
         sleep_for = 0.25
+        settled = False
         with run_lock(run_dir):
             status = read_json(run_dir / "status.json")
             if not status or status.get("state") != "running":
@@ -1405,9 +1406,8 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "wall_limit")
-                _invoke_supervisor(store)
-                return 0
-            if pid is not None and not pid_alive(pid):
+                settled = True
+            elif pid is not None and not pid_alive(pid):
                 # double-check: maybe worker finalised just before dying
                 status2 = read_json(run_dir / "status.json")
                 if status2 and status2.get("state") == "running":
@@ -1426,9 +1426,10 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     except Exception:
                         pass
                     append_event_raw(run_dir, "failed", "crash")
-                    _invoke_supervisor(store)
-                return 0
-            if pid is None and t - started > 5:
+                    settled = True
+                else:
+                    return 0
+            elif pid is None and t - started > 5:
                 status.update(
                     state="failed",
                     reason="crash",
@@ -1443,10 +1444,13 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "crash")
-                _invoke_supervisor(store)
-                return 0
-            if wall > 0:
+                settled = True
+            elif wall > 0:
                 sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
+        if settled:
+            # Hook after releasing the per-run flock (issue #59 deadlock).
+            _invoke_supervisor(store)
+            return 0
         time.sleep(sleep_for)
 
 
@@ -1467,75 +1471,102 @@ def _kill_worker(pid: int | None) -> None:
 # recovery on read (never leave a run stuck "running")
 # ---------------------------------------------------------------------------
 
+# How long ``recover_status`` waits for a just-written terminal transition's
+# duty action to settle before returning the terminal view anyway.  The hook
+# no longer holds the run lock (issue #59), so this is a bounded courtesy for
+# the normal quick case — never an unbounded (or 30 s) block on a long sealed
+# check, which the supervisor settles asynchronously.
+DUTY_SETTLE_WAIT_S = 1.5
+
+
+def _wait_duty_settled(run_dir: Path, timeout: float = DUTY_SETTLE_WAIT_S) -> None:
+    """Bounded wait for a terminal run's supervisor-state to record acked_id."""
+    try:
+        state = read_json(run_dir / "supervisor-state.json")
+    except OSError:
+        state = None
+    if isinstance(state, dict) and state.get("acked_id"):
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        state = read_json(run_dir / "supervisor-state.json")
+        if isinstance(state, dict) and state.get("acked_id"):
+            return
+
+
 def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict | None:
     run_dir = store.run_dir(run_id)
-    # Always take the per-run lock before returning status.  A finalizing
-    # worker holds this lock while its duty hook runs, so managers never
-    # observe a terminal state before deterministic duty actions settle.
+    healed = False
     with run_lock(run_dir):
         status = read_json(run_dir / "status.json")
         if status is None:
             return None
-        if status.get("state") != "running":
-            return status
-        healed = False
-        t = now()
-        started = float(status.get("started_at") or t)
-        wall = int(status.get("wall_limit_s", 0) or 0)
-        pid = status.get("pid")
-        if wall > 0 and t - started > wall + 1:
-            status.update(
-                state="failed",
-                reason="wall_limit",
-                finished_at=t,
-                elapsed_s=int(max(0.0, t - started)),
-                detail="wall limit exceeded (detected on status read)",
-            )
-            _kill_worker(pid)
-            _remove_recorded_container(run_dir)
-            atomic_write_json(run_dir / "status.json", status)
-            try:
-                duty.append_terminal_event(store, run_id, status=status, locked=True)
-            except Exception:
-                pass
-            append_event_raw(run_dir, "failed", "wall_limit")
-            healed = True
-        elif pid is not None and not pid_alive(pid):
-            status.update(
-                state="failed",
-                reason="crash",
-                finished_at=t,
-                elapsed_s=int(max(0.0, t - started)),
-                detail="worker process is gone (detected on status read)",
-            )
-            _kill_worker(pid)
-            _remove_recorded_container(run_dir)
-            atomic_write_json(run_dir / "status.json", status)
-            try:
-                duty.append_terminal_event(store, run_id, status=status, locked=True)
-            except Exception:
-                pass
-            append_event_raw(run_dir, "failed", "crash")
-            healed = True
-        elif pid is None and t - started > 5:
-            status.update(
-                state="failed",
-                reason="crash",
-                finished_at=t,
-                elapsed_s=int(max(0.0, t - started)),
-                detail="worker pid missing (detected on status read)",
-            )
-            _remove_recorded_container(run_dir)
-            atomic_write_json(run_dir / "status.json", status)
-            try:
-                duty.append_terminal_event(store, run_id, status=status, locked=True)
-            except Exception:
-                pass
-            append_event_raw(run_dir, "failed", "crash")
-            healed = True
-        if healed and notify:
-            _invoke_supervisor(store)
-        return status
+        if status.get("state") == "running":
+            t = now()
+            started = float(status.get("started_at") or t)
+            wall = int(status.get("wall_limit_s", 0) or 0)
+            pid = status.get("pid")
+            if wall > 0 and t - started > wall + 1:
+                status.update(
+                    state="failed",
+                    reason="wall_limit",
+                    finished_at=t,
+                    elapsed_s=int(max(0.0, t - started)),
+                    detail="wall limit exceeded (detected on status read)",
+                )
+                _kill_worker(pid)
+                _remove_recorded_container(run_dir)
+                atomic_write_json(run_dir / "status.json", status)
+                try:
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                except Exception:
+                    pass
+                append_event_raw(run_dir, "failed", "wall_limit")
+                healed = True
+            elif pid is not None and not pid_alive(pid):
+                status.update(
+                    state="failed",
+                    reason="crash",
+                    finished_at=t,
+                    elapsed_s=int(max(0.0, t - started)),
+                    detail="worker process is gone (detected on status read)",
+                )
+                _kill_worker(pid)
+                _remove_recorded_container(run_dir)
+                atomic_write_json(run_dir / "status.json", status)
+                try:
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                except Exception:
+                    pass
+                append_event_raw(run_dir, "failed", "crash")
+                healed = True
+            elif pid is None and t - started > 5:
+                status.update(
+                    state="failed",
+                    reason="crash",
+                    finished_at=t,
+                    elapsed_s=int(max(0.0, t - started)),
+                    detail="worker pid missing (detected on status read)",
+                )
+                _remove_recorded_container(run_dir)
+                atomic_write_json(run_dir / "status.json", status)
+                try:
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                except Exception:
+                    pass
+                append_event_raw(run_dir, "failed", "crash")
+                healed = True
+    # Outside the per-run flock: the terminal hook must never be invoked while
+    # holding it (issue #59), and a status reader must never wait on a hook.
+    if healed and notify:
+        _invoke_supervisor(store)
+    if status.get("state") in ("done", "failed"):
+        # Bounded courtesy wait (never the old 30 s lock block): a manager that
+        # polls `run status` right after the transition usually observes the
+        # deterministic duty action already settled.
+        _wait_duty_settled(run_dir)
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -1774,6 +1805,7 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
     if not store.run_dir(run_id).is_dir():
         raise EnvError(f"unknown run: {run_id}")
     status = recover_status(store, run_id) or {}
+    cancelled = False
     if status.get("state") == "running":
         with run_lock(store.run_dir(run_id)):
             status = read_json(store.run_dir(run_id) / "status.json") or {}
@@ -1796,7 +1828,10 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                 except Exception:
                     pass
                 append_event_raw(store.run_dir(run_id), "cancelled", "cancelled")
-                _invoke_supervisor(store)
+                cancelled = True
+        # Hook after releasing the per-run lock (issue #59).
+        if cancelled:
+            _invoke_supervisor(store)
     status = read_json(store.run_dir(run_id) / "status.json") or status
     view = status_view(store, run_id, status)
     return view, 0

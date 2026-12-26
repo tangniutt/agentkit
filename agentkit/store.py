@@ -145,6 +145,48 @@ def file_lock(path: Path):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def try_file_lock(path: Path):
+    """Best-effort exclusive flock: yields True when held, False when busy.
+
+    Unlike ``file_lock`` this never blocks.  It is for optional critical
+    sections (e.g. the supervisor backfilling a run's group, or reconciling a
+    terminal event) where a caller may already hold the flock: a status write
+    that is atomic does not need the lock, and blocking on a lock held by a
+    worker's terminal hook is exactly the issue-#59 deadlock.
+    """
+    path = Path(path)
+    key = str(path.resolve())
+    depth = _HELD_LOCKS.get(key, 0)
+    if depth:
+        # Re-entrant within this process: already exclusively held.
+        _HELD_LOCKS[key] = depth + 1
+        try:
+            yield True
+        finally:
+            _HELD_LOCKS[key] -= 1
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            yield False
+            return
+        _HELD_LOCKS[key] = 1
+        try:
+            yield True
+        finally:
+            _HELD_LOCKS.pop(key, None)
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        f.close()
+
+
 append_event_raw = append_event
 
 
@@ -152,6 +194,13 @@ append_event_raw = append_event
 def run_lock(run_dir: Path):
     with file_lock(Path(run_dir) / ".lock"):
         yield
+
+
+@contextmanager
+def try_run_lock(run_dir: Path):
+    """Non-blocking per-run lock; yields True when acquired, False when busy."""
+    with try_file_lock(Path(run_dir) / ".lock") as held:
+        yield held
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -334,6 +383,35 @@ class RunStore:
                 removed.append(str(entry))
         return removed
 
+    def _sealed_check_may_need_worktree(self, run_id: str) -> bool:
+        """True when this terminal run may still need its worktree.
+
+        A ``cwd:"worktree"`` sealed check runs from the supervisor after the run
+        is terminal.  Deleting the worktree first (janitor runs inside every
+        ``start_run`` — including the supervisor's own queue/restart launches)
+        makes the check fail on a correct patch.  Keep the worktree while the
+        run's duty has not settled (no acked duty state) or while a queue item
+        still references it (the queue item carries the sealed spec).
+        """
+        rd = self.run_dir(run_id)
+        state = read_json(rd / "supervisor-state.json")
+        if not (isinstance(state, dict) and state.get("acked_id")):
+            return True
+        qdir = self.runs_dir / "queue"
+        try:
+            entries = list(qdir.iterdir()) if qdir.is_dir() else []
+        except OSError:
+            entries = []
+        for p in entries:
+            if not p.is_file() or p.is_symlink() or p.suffix != ".json":
+                continue
+            data = read_json(p)
+            if not isinstance(data, dict):
+                continue
+            if data.get("run_id") == run_id:
+                return True
+        return False
+
     def _maybe_remove_worktree(self, entry: Path, root: Path, active: set[str], removed: list[str]) -> None:
         if not entry.is_dir() or entry.is_symlink():
             return
@@ -356,6 +434,10 @@ class RunStore:
                 return
             if status is None:
                 return  # run dir still being created
+            if self._sealed_check_may_need_worktree(run_id):
+                # Terminal but duty not settled (or a sealed spec is still
+                # queued): a cwd:"worktree" sealed check may still run here.
+                return
         # remove worktree directory + prune git admin data in its repo
         shutil.rmtree(entry, ignore_errors=True)
         removed.append(str(entry))

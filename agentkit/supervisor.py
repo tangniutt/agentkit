@@ -41,10 +41,11 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import store as st
-from .store import RunStore, atomic_write_json, file_lock, read_json, run_lock
+from .store import RunStore, atomic_write_json, file_lock, read_json, run_lock, try_run_lock
 
 INFRA_REASONS = frozenset({"env_error", "model_error"})
 TERMINAL_KIND = "terminal"
@@ -245,6 +246,30 @@ def append_terminal_event(
         return _do()
 
 
+# How long the terminal hook waits synchronously for the detached supervisor.
+# A sealed check may legitimately run for minutes (its own ``timeout_s`` governs
+# it): the hook never kills the supervisor.  Past this grace the supervisor is
+# left running in its own session (async settlement); the worker/guardian can
+# return immediately and no sealed-check child becomes an orphan.
+HOOK_SYNC_WAIT_S = 2.0
+
+# Live detached supervisor processes (kept so Popen does not warn/clean them
+# up while they still settle a run).
+_DETACHED_SUPERVISORS: list[subprocess.Popen] = []
+
+
+@contextmanager
+def _best_effort_run_lock(run_dir: Path):
+    """Non-blocking per-run flock for supervisor bookkeeping.
+
+    The supervisor must never deadlock on a run lock a worker's terminal hook
+    may still hold (issue #59).  Every write it makes here is atomic already,
+    so when the lock is busy we proceed without it instead of blocking.
+    """
+    with try_run_lock(run_dir) as held:
+        yield held
+
+
 def _supervisor_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Build the supervisor subprocess env: clean, never carrying credentials.
 
@@ -269,12 +294,19 @@ def invoke_supervisor(
     env: dict[str, str] | None = None,
     *,
     api_key: str | None = None,
+    wait_s: float | None = None,
 ) -> None:
-    """Best-effort hook: never fail the worker/guardian/recovery that called it.
+    """Best-effort terminal hook: never fail (or block forever on) its caller.
 
-    The API key is handed to the supervisor over an inherited pipe fd, not in
-    its environment.  Failure is swallowed; the durable terminal event remains
-    for a later explicit ``agentkit supervise --once`` invocation.
+    The supervisor runs in its own session (detached, so it survives the
+    worker exiting) and is waited for at most ``HOOK_SYNC_WAIT_S`` seconds.
+    It is never killed: a sealed check longer than the grace keeps running to
+    its own ``timeout_s`` and writes its card (async settlement, no orphan).
+    The caller must NOT hold the per-run flock while this runs — the
+    supervisor works on the same run dir, and blocking on that flock is the
+    issue-#59 deadlock.  The API key is handed over an inherited pipe fd only.
+    Failure is swallowed; the durable terminal event remains for a later
+    explicit ``agentkit supervise --once`` invocation.
     """
     try:
         cmd = [
@@ -289,16 +321,17 @@ def invoke_supervisor(
         read_fd = st.make_secret_pipe(api_key)
         if read_fd is not None:
             cmd += ["--api-key-fd", str(read_fd)]
+        proc: subprocess.Popen | None = None
         try:
-            subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(st.next_dir_of_package()),
                 env=_supervisor_subprocess_env(env),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
+                start_new_session=True,
+                close_fds=True,
                 pass_fds=(read_fd,) if read_fd is not None else (),
             )
         finally:
@@ -307,6 +340,17 @@ def invoke_supervisor(
                     os.close(read_fd)
                 except OSError:
                     pass
+        if proc is None:
+            return
+        grace = HOOK_SYNC_WAIT_S if wait_s is None else max(0.0, float(wait_s))
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            # Async settlement: the supervisor keeps its own session and will
+            # finish the pass (sealed checks include) on its own.
+            _DETACHED_SUPERVISORS.append(proc)
+        except Exception:
+            pass
     except Exception:
         return
 
@@ -732,34 +776,96 @@ def _consume_queue_file(qfile: Path) -> None:
         pass
 
 
-def _launch_queue_head(store: RunStore) -> tuple[str, Path] | None:
-    """Launch the head queue brief; return ``(new_run_id, consumed_path)``.
+def _is_sealed_association(data: object) -> bool:
+    """True for a queue item that is not a launchable plain brief.
 
-    The caller records ``next_started`` and then unlinks the queue file, so a
-    consumed item can never be relaunched by a duplicate supervisor pass.
+    A sealed association item (``sealed_checks`` and/or ``run_id`` with no
+    repo/task) belongs to its own run's drain and is never launched as the
+    next brief.
+    """
+    if not isinstance(data, dict):
+        return False
+    if isinstance(data.get("sealed_checks"), dict):
+        return True
+    has_brief = (
+        isinstance(data.get("repo"), str)
+        and bool(data.get("repo", "").strip())
+        and isinstance(data.get("task"), str)
+        and bool(data.get("task", "").strip())
+    )
+    return data.get("run_id") is not None and not has_brief
+
+
+def _launch_next_brief(
+    store: RunStore,
+    *,
+    exclude: Path | None = None,
+    current_run_id: str | None = None,
+    errors: list[str] | None = None,
+) -> tuple[str | None, Path | None]:
+    """Launch the first launchable queue brief and consume it once.
+
+    Returns ``(new_run_id, consumed_path)`` or ``(None, None)``.  Sealed
+    association items (a ``run_id`` and/or ``sealed_checks`` with no brief)
+    are skipped — they belong to their own run's drain and are not next
+    briefs.  A malformed or unlaunchable head is reported to ``errors`` and
+    skipped so the next candidate is tried: one bad head cannot wedge every
+    later done run (the bad item stays on disk for the manager to inspect).
+    Never raises for a bad queue item.
     """
     from . import runner  # local import avoids a module cycle
 
-    qfile = _queue_head(store)
-    if qfile is None:
+    for qfile in _queue_files(store):
+        if exclude is not None and qfile == exclude:
+            continue
+        data = read_json(qfile)
+        if _is_sealed_association(data):
+            continue
+        try:
+            brief = _load_queue_brief(qfile)
+        except ValueError as e:
+            if errors is not None:
+                errors.append(f"queue {qfile.name}: {e}")
+            continue
+        wall_minutes = brief["wall_minutes"]
+        if wall_minutes is None:
+            wall_minutes = runner.DEFAULT_WALL_MINUTES
+        try:
+            out, rc = runner.start_run(
+                store,
+                repo=brief["repo"],
+                task=brief["task"],
+                key=brief["key"],
+                base=brief["base"],
+                wall_minutes=float(wall_minutes),
+                group=brief.get("group"),
+            )
+        except Exception as e:  # noqa: BLE001 - never wedge on a bad head
+            if errors is not None:
+                errors.append(f"queue {qfile.name}: {type(e).__name__}")
+            continue
+        new_run_id = out.get("run_id") if isinstance(out, dict) else None
+        if rc != 0 or not new_run_id:
+            if errors is not None:
+                errors.append(f"queue {qfile.name}: launch failed")
+            continue
+        _consume_queue_file(qfile)
+        if current_run_id is not None and str(new_run_id) == current_run_id:
+            # An idempotent key hit returned the draining run itself: that is
+            # not the next brief (issue #59 info) — keep looking.
+            if errors is not None:
+                errors.append(f"queue {qfile.name}: self-launch")
+            continue
+        return str(new_run_id), qfile
+    return None, None
+
+
+def _launch_queue_head(store: RunStore) -> tuple[str, Path] | None:
+    """Launch the next launchable queue brief; return ``(new_run_id, path)``."""
+    new_run_id, qfile = _launch_next_brief(store)
+    if new_run_id is None or qfile is None:
         return None
-    brief = _load_queue_brief(qfile)
-    wall_minutes = brief["wall_minutes"]
-    if wall_minutes is None:
-        wall_minutes = runner.DEFAULT_WALL_MINUTES
-    out, rc = runner.start_run(
-        store,
-        repo=brief["repo"],
-        task=brief["task"],
-        key=brief["key"],
-        base=brief["base"],
-        wall_minutes=float(wall_minutes),
-        group=brief.get("group"),
-    )
-    new_run_id = out.get("run_id") if isinstance(out, dict) else None
-    if rc != 0 or not new_run_id:
-        raise RuntimeError("queue launch failed")
-    return str(new_run_id), qfile
+    return new_run_id, qfile
 
 
 def _is_running(run_dir: Path) -> bool:
@@ -877,7 +983,7 @@ def _backfill_run_group(store: RunStore, run_dir: Path, group_id: str) -> None:
     gid = _safe_group_id(group_id)
     if not gid:
         return
-    with run_lock(run_dir):
+    with _best_effort_run_lock(run_dir):
         status = read_json(run_dir / "status.json")
         if isinstance(status, dict) and status.get("group") != gid:
             status["group"] = gid
@@ -984,24 +1090,30 @@ def _card_exists_for_run(inbox_dir: Path, run_id: str) -> bool:
     return path.is_file() and not path.is_symlink()
 
 
-def _group_pending_run_dirs(
+def _group_snapshot(
     store: RunStore, group_id: str
-) -> list[tuple[Path, dict, dict, bool]]:
-    """Terminal, not-yet-acked member run dirs of a group, sorted by run id.
+) -> tuple[dict[str, str | None], list[tuple[Path, dict, dict, bool]]]:
+    """One scan: member states at snapshot time + terminal pending members.
 
-    Returns ``(run_dir, status, event, reconciled)`` for each member whose
-    terminal event has not been acked yet.  A grouped run with a missing or
-    corrupt journal gets one synthesized terminal event (status is truth),
-    exactly like the S1 reconcile path.
+    ``states`` maps every discoverable group member (terminal or not) to the
+    state read in this single pass.  ``pending`` is the same
+    ``(run_dir, status, event, reconciled)`` list as before for terminal
+    members whose event has not been acked.  The ``all_terminal`` verdict is
+    derived from THIS snapshot (never re-read live later), so a peer that
+    finishes while an earlier member's sealed check runs cannot turn this
+    pass into a premature ``group_failed`` — it stays pending for the next
+    pass, where it can still become the winner (issue #59).
     """
+    states: dict[str, str | None] = {}
     out: list[tuple[Path, dict, dict, bool]] = []
     for run_dir in _iter_run_dirs(store):
         status = read_json(run_dir / "status.json")
         if not isinstance(status, dict):
             continue
-        if status.get("state") not in ("done", "failed"):
-            continue
         if _group_for_run(store, run_dir, status) != group_id:
+            continue
+        states[run_dir.name] = status.get("state")
+        if status.get("state") not in ("done", "failed"):
             continue
         if read_state(run_dir).get("acked_id"):
             continue
@@ -1010,7 +1122,7 @@ def _group_pending_run_dirs(
         if not _has_terminal_event(terminals, run_dir.name, status):
             # Same reconciliation as _drain_run: status.json is truth, so a
             # missing/corrupt journal gets one synthesized terminal event.
-            with run_lock(run_dir):
+            with _best_effort_run_lock(run_dir):
                 terminals = _terminal_events(run_dir / "events.jsonl")
                 if not _has_terminal_event(terminals, run_dir.name, status):
                     prior_acked = read_state(run_dir).get("acked_id")
@@ -1023,7 +1135,20 @@ def _group_pending_run_dirs(
         if not terminals:
             continue
         out.append((run_dir, status, terminals[-1], reconciled))
-    return out
+    return states, out
+
+
+def _group_pending_run_dirs(
+    store: RunStore, group_id: str
+) -> list[tuple[Path, dict, dict, bool]]:
+    """Terminal, not-yet-acked member run dirs of a group, sorted by run id.
+
+    Returns ``(run_dir, status, event, reconciled)`` for each member whose
+    terminal event has not been acked yet.  A grouped run with a missing or
+    corrupt journal gets one synthesized terminal event (status is truth),
+    exactly like the S1 reconcile path.
+    """
+    return _group_snapshot(store, group_id)[1]
 
 
 def _group_sealed_spec_for_run(store: RunStore, run_id: str, brief: dict) -> tuple[dict | None, Path | None]:
@@ -1134,7 +1259,7 @@ def _settle_group(
       5. When a peer is still running and no winner exists, a member that
          cannot win is acked quietly so a later pass can still pick a winner.
     """
-    pending = _group_pending_run_dirs(store, group_id)
+    member_states, pending = _group_snapshot(store, group_id)
     if not pending:
         return []
     for run_dir, _status, _event, _reconciled in pending:
@@ -1179,7 +1304,13 @@ def _settle_group(
                 _write_group_winner(store, group_id, winner_id)
                 break
 
-    all_terminal = _group_all_terminal(store, group_id)
+    # Snapshot-consistent: every group member was terminal in THIS pass's
+    # single scan.  A peer that turns terminal during phase-1 sealed checks is
+    # deliberately not counted — it stays pending for the next pass, so it can
+    # still win instead of colliding with an early group_failed card.
+    all_terminal = bool(member_states) and all(
+        state in ("done", "failed") for state in member_states.values()
+    )
     group_failed_emitted = _group_failed_card_exists(store, inbox_dir, group_id)
     results: list[dict] = []
 
@@ -1365,9 +1496,9 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     ):
         # Reconcile a missed terminal event: events.jsonl missing, corrupt, or
         # truncated.  Synthesize one from status.json and drain it by the same
-        # S1 rules.  The caller holds the supervisor flock; append under the
-        # per-run lock so a concurrent worker journal append stays serialized.
-        with run_lock(run_dir):
+        # S1 rules.  The caller holds the supervisor flock; the per-run lock
+        # is best-effort (a worker hook may still hold it — never block).
+        with _best_effort_run_lock(run_dir):
             terminals = _terminal_events(run_dir / "events.jsonl")
             if not _has_terminal_event(terminals, run_id, status):
                 prior_acked = read_state(run_dir).get("acked_id")
@@ -1437,19 +1568,28 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                         sealed_spec = raw_data["sealed_checks"]
                 else:
                     qfile = None
-            elif _load_queue_brief(qfile).get("key") != (
-                brief.get("key") if isinstance(brief, dict) else None
-            ):
-                # A plain queue item is only this run's if the S1 key
-                # matches; otherwise it is an unrelated pre-queued next brief
-                # (the S1 chain head) and stays pending for the chain step.
-                qfile = None
-            elif isinstance(raw_data, dict) and raw_data.get("run_id") not in (
-                None,
-                run_id,
-            ):
-                qfile = None
+            else:
+                try:
+                    q_key = _load_queue_brief(qfile).get("key")
+                except ValueError:
+                    # Malformed queue item: it is not this run's association;
+                    # leave it to the launch path (which quarantines it).
+                    q_key = None
+                if q_key != (
+                    brief.get("key") if isinstance(brief, dict) else None
+                ):
+                    # A plain queue item is only this run's if the S1 key
+                    # matches; otherwise it is an unrelated pre-queued next
+                    # brief (the S1 chain head) and stays pending for the
+                    # chain step.
+                    qfile = None
+                elif isinstance(raw_data, dict) and raw_data.get("run_id") not in (
+                    None,
+                    run_id,
+                ):
+                    qfile = None
 
+        launch_errors: list[str] = []
         if sealed_spec is not None:
             actions.append(ACTION_SEALED_CHECK)
             passed, check_reason, check_rc = _run_sealed_check(
@@ -1458,56 +1598,47 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             card_reason = check_reason or SEALED_CHECK_FAILED_REASON
             next_launched = False
             if passed:
-                # Consume the sealed-check association item first: when a
-                # single queue entry carries both sealed_checks and the next
-                # brief, that entry IS the head and must not be launched as
-                # the next brief.  A pre-queued next brief is whatever remains
-                # at the head and follows normal S1 chain behavior.
-                _consume_queue_file(qfile)
-                if not restart_used and _queue_head(store) is not None:
-                    launch_file = _queue_head(store)
-                    try:
-                        _load_queue_brief(launch_file)
-                        launch_ok = True
-                    except ValueError:
-                        launch_ok = False
-                    if launch_ok:
-                        launched = _launch_queue_head(store)
-                        if launched is not None:
-                            next_run_id, launched_path = launched
-                            actions.append(ACTION_LAUNCH_NEXT)
-                            next_launched = True
-                            _consume_queue_file(launched_path)
-                card_path = str(
-                    _write_card(
-                        inbox_dir,
-                        run_id,
-                        event,
-                        None,
-                        actions,
-                        retry_count,
-                        diffstat,
-                        paths,
-                        recommended_next,
-                        kind=SEALED_PASS_KIND,
+                # Chain the next queue brief.  The run's own sealed association
+                # item is excluded from candidates (it must never be launched
+                # as the next brief); it is consumed only after the verdict
+                # card is durably written, so a launch failure can never lose
+                # the sealed verdict (issue #59).
+                try:
+                    next_run_id, _launched_path = _launch_next_brief(
+                        store,
+                        exclude=qfile,
+                        current_run_id=run_id,
+                        errors=launch_errors,
                     )
-                )
+                except Exception as e:  # noqa: BLE001 - verdict must survive
+                    launch_errors.append(f"chain: {type(e).__name__}")
+                    next_run_id = None
+                if next_run_id:
+                    actions.append(ACTION_LAUNCH_NEXT)
+                    next_launched = True
+                verdict_kind = SEALED_PASS_KIND
+                verdict_reason = None
             else:
-                _consume_queue_file(qfile)
-                card_path = str(
-                    _write_card(
-                        inbox_dir,
-                        run_id,
-                        event,
-                        card_reason,
-                        actions,
-                        retry_count,
-                        diffstat,
-                        paths,
-                        recommended_next,
-                        kind=SEALED_FAIL_KIND,
-                    )
+                verdict_kind = SEALED_FAIL_KIND
+                verdict_reason = card_reason
+            # Verdict first, then consume the association item: a failure while
+            # chaining must not drop the sealed_pass/sealed_fail card.
+            card_path = str(
+                _write_card(
+                    inbox_dir,
+                    run_id,
+                    event,
+                    verdict_reason,
+                    actions,
+                    retry_count,
+                    diffstat,
+                    paths,
+                    recommended_next,
+                    kind=verdict_kind,
                 )
+            )
+            if qfile is not None:
+                _consume_queue_file(qfile)
             new_state = {
                 "acked_id": event_id,
                 "actions": actions,
@@ -1527,13 +1658,21 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                 "reason": None if passed else card_reason,
                 "exit_code": check_rc,
             }
+            if launch_errors:
+                result["errors"] = list(launch_errors)
             return result
 
-        if not restart_used and _queue_head(store) is not None:
-            launched = _launch_queue_head(store)
-            if launched is not None:
-                next_run_id, qfile = launched
-                actions.append(ACTION_LAUNCH_NEXT)
+        # Plain done run (restart runs included: a retry that succeeds is a
+        # done run and must keep the chain moving — issue #59).
+        try:
+            next_run_id, _launched_path = _launch_next_brief(
+                store, current_run_id=run_id, errors=launch_errors
+            )
+        except Exception as e:  # noqa: BLE001 - never wedge the done run
+            launch_errors.append(f"chain: {type(e).__name__}")
+            next_run_id = None
+        if next_run_id:
+            actions.append(ACTION_LAUNCH_NEXT)
         new_state = {
             "acked_id": event_id,
             "actions": actions,
@@ -1542,18 +1681,35 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             "next_started": bool(next_run_id),
         }
         write_state(run_dir, new_state)
-        if qfile is not None:
-            try:
-                qfile.unlink()
-            except FileNotFoundError:
-                pass
-        return {
+        # A restarted run that finally succeeds writes a card so the chain's
+        # recovery is visible in the inbox (the plain-done path is otherwise
+        # card-less; restart_used runs are the exception the issue asks for).
+        if restart_used:
+            card_path = str(
+                _write_card(
+                    inbox_dir,
+                    run_id,
+                    event,
+                    None,
+                    actions,
+                    retry_count,
+                    diffstat,
+                    paths,
+                    recommended_next,
+                )
+            )
+        result = {
             "run_id": run_id,
             "event_id": event_id,
             "action": ACTION_LAUNCH_NEXT if next_run_id else "ack",
             "actions": actions,
             "next_run_id": next_run_id,
         }
+        if card_path:
+            result["card"] = card_path
+        if launch_errors:
+            result["errors"] = list(launch_errors)
+        return result
 
     quota_no_restart = reason == "model_error" and _is_quota_error(status, event)
     if reason in INFRA_REASONS and not is_retry and not quota_no_restart:

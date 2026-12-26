@@ -104,6 +104,18 @@ writes an escalation card `<inbox>/<run_id>.json` (template-built codes and
 paths only, no worker free text). Per-run duty state lives in
 `supervisor-state.json`.
 
+The terminal hook never holds the per-run flock while invoking the supervisor
+(the supervisor is detached and never blocked on a run lock a worker holds),
+and it does not kill the supervisor on a timeout: work that outlives the short
+synchronous grace (e.g. a sealed check longer than 30 s) keeps running in its
+own session and settles asynchronously, writing its card when done. A restarted
+run (`restart_used`) that finishes `done` behaves like any done run: it chains
+the queue and records a card. A queue item that cannot be launched (malformed
+or unlaunchable) is skipped so the next candidate is tried and the sealed
+verdict of the draining run is still written. The janitor keeps the worktree of
+a terminal run until its supervisor duty is settled (a `cwd:"worktree"` sealed
+check may still need it).
+
 `supervise --once` also reconciles missed terminal events: if `status.json` is
 terminal but `events.jsonl` is missing, corrupt, or truncated, a terminal event
 is synthesized from `status.json` (status is truth) and drained by the same
@@ -129,9 +141,11 @@ winner — `<runs_dir>/groups/<group_id>.json`
 (`{"group","winner_run_id","sealed":"pass","ts"}`) plus a `group_winner` card.
 Every other grouped run (pass or fail) gets a `group_loser` card with reason
 `superseded` and never replaces the winner or chains the queue. If every
-grouped run is terminal and none passed, one `group_failed` card is emitted
-and no winner file is written. A re-run under the supervisor flock never
-changes the winner or double-cards; ungrouped runs keep the S1-S3 behavior.
+grouped run is terminal and none passed (as of the pass's start snapshot), one
+`group_failed` card is emitted and no winner file is written; a peer that
+finishes mid-pass is left for the next pass so it can still win. A re-run under
+the supervisor flock never changes the winner or double-cards; ungrouped runs
+keep the S1-S3 behavior.
 
 ## Docker environment
 
