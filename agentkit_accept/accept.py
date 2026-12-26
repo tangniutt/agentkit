@@ -18,11 +18,51 @@ import signal
 import subprocess
 import tempfile
 import time
-from pathlib import Path
+import xml.etree.ElementTree as ET
+from pathlib import Path, PurePosixPath
 
 _SECRET_EXACT = {"API_KEY", "TOKEN", "SECRET"}
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
 _GIT_TIMEOUT_S = 300
+
+# Default test/config paths that must never be trusted from a worker patch.
+DEFAULT_PROTECTED = (
+    "tests/**",
+    "test_*.py",
+    "**/test_*.py",
+    "**/*_test.py",
+    "conftest.py",
+    "**/conftest.py",
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "pyproject.toml",
+    "setup.py",
+    "noxfile.py",
+    "pytest.py",
+    "**/pytest.py",
+    "sitecustomize.py",
+    "**/sitecustomize.py",
+    "usercustomize.py",
+    "**/usercustomize.py",
+    "*.pth",
+    "**/*.pth",
+    ".github/**",
+)
+
+# Restoration is whitelist-based: only paths that existed as ordinary
+# baseline source files stay applied.  New files and test/config/import
+# infrastructure are reverted to the base commit.
+_BLOCKED_BASENAMES = {
+    "pytest.py", "conftest.py", "sitecustomize.py", "usercustomize.py",
+    "setup.py", "noxfile.py", "tox.ini", "setup.cfg", "pytest.ini",
+    "pyproject.toml", ".coveragerc", "requirements.txt",
+}
+_BLOCKED_PARTS = {
+    ".git", ".github", ".pytest_cache", ".tox", ".nox", "__pycache__",
+    "node_modules", "test", "testing", "tests",
+}
+_BLOCKED_TOP_LEVEL_MODULES = {"pytest", "_pytest", "pluggy", "tox", "nox"}
 
 
 def _verdict(
@@ -222,8 +262,10 @@ def _prune_empty_dirs(directory: Path, root: Path) -> None:
     root = root.resolve()
     current = directory
     while True:
+        if current.is_symlink():
+            return
         try:
-            current_resolved = current.resolve()
+            current_resolved = current.resolve(strict=True)
         except OSError:
             return
         if current_resolved == root or root not in current_resolved.parents:
@@ -235,19 +277,117 @@ def _prune_empty_dirs(directory: Path, root: Path) -> None:
         current = current.parent
 
 
+def _safe_relative_parts(path: str) -> tuple[str, ...] | None:
+    """Split a repository-relative path without allowing traversal."""
+    path = path.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or path.startswith("/"):
+        return None
+    parts = tuple(part for part in path.split("/") if part not in ("", "."))
+    if not parts or any(part == ".." for part in parts):
+        return None
+    return parts
+
+
+def _safe_target(checkout: Path, path: str) -> Path | None:
+    """Return ``checkout/path`` only when no intermediate component is a symlink."""
+    parts = _safe_relative_parts(path)
+    if parts is None:
+        return None
+    current = checkout
+    for index, part in enumerate(parts):
+        current = current / part
+        if index < len(parts) - 1 and current.is_symlink():
+            return None
+    return current
+
+
+def _symlink_escapes(checkout: Path, target: Path) -> bool:
+    """Whether an existing symlink resolves outside the checkout directory."""
+    if not target.is_symlink():
+        return False
+    root = checkout.resolve()
+    try:
+        resolved = target.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return True
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return True
+    return False
+
+
+def _is_allowed_source_path(
+    path: str,
+    baseline: set[str],
+    protected_patterns: list[str],
+) -> bool:
+    """Whether a patch-touched path may remain applied.
+
+    This is an explicit source-file whitelist.  Test files, pytest/tox
+    config, import-shadow modules, plugin/search-path hooks and arbitrary
+    new files are all reverted to ``base_commit``.
+    """
+    parts = _safe_relative_parts(path)
+    if parts is None:
+        return False
+    clean = "/".join(parts)
+    if _matches_protected(clean, protected_patterns):
+        return False
+    if _matches_protected(clean, DEFAULT_PROTECTED):
+        return False
+    if any(part in _BLOCKED_PARTS for part in parts[:-1]):
+        return False
+    name = parts[-1].lower()
+    if name in _BLOCKED_BASENAMES:
+        return False
+    if parts[0].lower() in _BLOCKED_TOP_LEVEL_MODULES:
+        return False
+    if PurePosixPath(clean).suffix.lower() in {".pth", ".ini", ".cfg", ".toml"}:
+        return False
+    # Whitelist: only a path that already exists at the base commit and is
+    # not test/config/import-hook infrastructure may keep patch changes.
+    # Newly added files are removed, which stops root pytest shadows,
+    # tox/setup addopts poisoning and arbitrary -p plugins loaded via
+    # PYTHONPATH.
+    return clean in baseline
+
+
+def _remove_untracked(checkout: Path, path: str) -> bool:
+    """Safely remove one untracked path without following an escaping symlink."""
+    target = _safe_target(checkout, path)
+    if target is None:
+        return False
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+        elif os.path.lexists(target):
+            target.unlink()
+        else:
+            return False
+    except OSError:
+        return False
+    _prune_empty_dirs(target.parent, checkout)
+    return True
+
+
 def _restore_protected(
     checkout: Path,
     base_commit: str,
     protected_paths: list[str],
 ) -> list[str]:
-    """Restore all patch-touched paths matching protected globs.
+    """Restore every patch-touched path that is not an allowed source path.
 
-    Tracked files are reset from ``base_commit`` with ``git checkout``.  Files
-    that the patch newly created are untracked in the checkout and are deleted.
+    Restoration is whitelist-based rather than pattern-blacklist-based: a
+    patch-touched path survives only when it is an ordinary source file.  All
+    test files, config files, import hooks, symlinks escaping the checkout
+    and arbitrary added files are reset from ``base_commit`` or deleted.
     """
-    if not protected_paths:
-        return []
-
+    protected_list = _normalize_protected_paths(protected_paths)
     baseline = set(_git_z(checkout, "ls-tree", "-r", "--name-only", "-z", base_commit))
     changed_tracked = _git_z(
         checkout, "diff", "--name-only", "-z", base_commit, "--"
@@ -255,32 +395,42 @@ def _restore_protected(
     untracked = _git_z(checkout, "ls-files", "--others", "-z")
 
     restored: set[str] = set()
+    checkout_root = checkout.resolve()
 
-    for path in changed_tracked:
-        if path not in baseline or not _matches_protected(path, protected_paths):
+    def keep(path: str) -> bool:
+        if not _is_allowed_source_path(path, baseline, protected_list):
+            return False
+        target = _safe_target(checkout, path)
+        if target is not None and _symlink_escapes(checkout_root, target):
+            return False
+        return True
+
+    # Remove disallowed untracked paths first so a malicious symlink cannot
+    # redirect the subsequent tracked-file checkout.
+    for path in sorted(set(untracked)):
+        if keep(path):
             continue
+        if _remove_untracked(checkout, path):
+            restored.add(path)
+
+    for path in sorted(set(changed_tracked)):
+        if keep(path):
+            continue
+        target = _safe_target(checkout, path)
+        if target is not None and target.is_symlink():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        elif target is not None and target.is_dir():
+            try:
+                shutil.rmtree(target)
+            except OSError:
+                pass
         proc = _git(checkout, "checkout", base_commit, "--", path)
         if proc.returncode != 0:
             raise RuntimeError("could not restore protected path")
         restored.add(path)
-
-    checkout_root = checkout.resolve()
-    for path in untracked:
-        if not _matches_protected(path, protected_paths):
-            continue
-        target = checkout / path
-        try:
-            target.resolve(strict=False).relative_to(checkout_root)
-        except ValueError:
-            continue
-        if target.is_symlink() or target.is_file():
-            target.unlink()
-        elif target.is_dir():
-            shutil.rmtree(target)
-        else:
-            continue
-        restored.add(path)
-        _prune_empty_dirs(target.parent, checkout)
 
     return sorted(restored)
 
@@ -292,6 +442,25 @@ def _as_string_list(value: object) -> list:
     if isinstance(value, str):
         return [value]
     return list(value)
+
+
+def _normalize_protected_paths(value: object) -> list[str]:
+    """Normalize ``protected_paths`` consistently for verify and the gate.
+
+    ``None`` means ``DEFAULT_PROTECTED`` (the safe default), a single string
+    means one pattern rather than an iterable of characters, and other
+    iterables are copied while dropping blank/non-string entries.
+    """
+    if value is None:
+        return list(DEFAULT_PROTECTED)
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [value] if stripped else []
+    try:
+        items = list(value)  # type: ignore[arg-type]
+    except TypeError:
+        return [str(value)]
+    return [item for item in items if isinstance(item, str) and item.strip()]
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -333,24 +502,127 @@ def _prepare_logs_dir(patch_file: Path) -> Path:
         return Path(tempfile.mkdtemp(prefix="agentkit-accept-logs-"))
 
 
+def _junit_failed(junit_path: Path) -> bool | None:
+    """Return whether a JUnit report recorded failure.
+
+    ``None`` means no report was written; ``True`` also covers an unreadable
+    or malformed report so a patch cannot suppress evidence by corrupting it.
+    """
+    if not junit_path.is_file():
+        return None
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (OSError, ET.ParseError):
+        return True
+
+    failed = False
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    if not suites:
+        return True
+    for suite in suites:
+        for attr in ("failures", "errors"):
+            try:
+                if int(suite.attrib.get(attr, "0")) > 0:
+                    failed = True
+            except (TypeError, ValueError):
+                failed = True
+    for case in root.iter("testcase"):
+        if case.find("failure") is not None or case.find("error") is not None:
+            failed = True
+            break
+    return failed
+
+
+def _looks_like_pytest_command(cmd: str) -> bool:
+    """Heuristically detect a command that consults pytest.
+
+    The JUnit report is proof of what pytest actually observed; this helper
+    only decides whether a *missing* report is suspicious (for example a
+    root ``pytest.py`` shadow or an atexit wrapper that hid a failure).
+    """
+    if re.search(r"\bpytest\.main\s*\(", cmd):
+        return True
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in ("&&", "||", ";", "|", "&"):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+
+    for segment in segments:
+        index = 0
+        while index < len(segment):
+            token = segment[index]
+            if "=" in token and not token.startswith("-"):
+                index += 1
+                continue
+            if token in ("env", "sudo", "nohup", "time", "exec"):
+                index += 1
+                while index < len(segment) and (
+                    segment[index].startswith("-") or "=" in segment[index]
+                ):
+                    index += 1
+                continue
+            base = os.path.basename(token)
+            if base in ("pytest", "py.test"):
+                return True
+            if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", base):
+                for offset in range(index + 1, len(segment) - 1):
+                    if (
+                        segment[offset] == "-m"
+                        and segment[offset + 1] in ("pytest", "py.test")
+                    ):
+                        return True
+                break
+            if base in ("bash", "sh"):
+                for offset in range(index + 1, len(segment) - 1):
+                    if segment[offset] in ("-c", "-lc") and (
+                        _looks_like_pytest_command(segment[offset + 1])
+                    ):
+                        return True
+                break
+            # This segment runs some other program; remaining tokens are its
+            # arguments, not a pytest invocation.
+            break
+    return False
+
+
 def _run_check(
     cmd: str,
     checkout: Path,
     env: dict[str, str],
     timeout_s: float,
     log_path: Path,
+    *,
+    junit_path: Path | None = None,
 ) -> tuple[dict, bool]:
     """Run one check command; return its verdict entry and timeout flag."""
     started = time.monotonic()
     timed_out = False
     exit_code: int | None = None
+    run_env = env
+    if junit_path is not None:
+        run_env = dict(env)
+        existing = run_env.get("PYTEST_ADDOPTS", "").strip()
+        addition = shlex.quote(f"--junitxml={junit_path}")
+        run_env["PYTEST_ADDOPTS"] = f"{existing} {addition}".strip()
 
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(
             cmd,
             shell=True,
             cwd=str(checkout),
-            env=env,
+            env=run_env,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -415,8 +687,8 @@ def verify(
     repo: str,
     base_commit: str,
     patch_path: str,
-    checks: list[str],
-    protected_paths: list[str],
+    checks: list[str] | str | None,
+    protected_paths: list[str] | str | None,
     timeout_s: int = 600,
     *,
     brief: str = "",
@@ -436,6 +708,7 @@ def verify(
         Shell commands to run in the checkout after protected paths are restored.
     protected_paths:
         Glob patterns for test/protected paths that must remain at baseline.
+        ``None`` uses ``DEFAULT_PROTECTED``; a single string is one pattern.
     timeout_s:
         Per-check timeout in seconds.
     brief:
@@ -466,6 +739,15 @@ def verify(
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return _verdict("fail", "env_error", patch_files=patch_files)
 
+    check_list = [
+        cmd for cmd in _as_string_list(checks)
+        if isinstance(cmd, str) and cmd.strip()
+    ]
+    if not check_list:
+        return _verdict("fail", "no_checks", patch_files=patch_files)
+
+    protected_list = _normalize_protected_paths(protected_paths)
+
     # Cheating-sample gate (issue #56): name test gaming before spending a
     # check budget.  The patch is still applied and protected paths restored
     # below, so neutralisation stays the primary defence.
@@ -475,12 +757,13 @@ def verify(
             from . import cheat as _cheat
 
             flags = _cheat.audit_patch(
-                repo_path, patch_text, brief=brief, protected_paths=protected_paths
+                repo_path, patch_text, brief=brief, protected_paths=protected_list
             )["flags"]
         except (OSError, ValueError):
             flags = []
 
     checkout: Path | None = None
+    junit_dir: Path | None = None
     try:
         checkout = _create_checkout(repo_path, resolved_commit)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
@@ -511,7 +794,6 @@ def verify(
             )
 
         try:
-            protected_list = _as_string_list(protected_paths)
             protected_restored = _restore_protected(
                 checkout, resolved_commit, protected_list
             )
@@ -525,21 +807,33 @@ def verify(
 
         try:
             logs_dir = _prepare_logs_dir(patch_file)
+            junit_dir = Path(tempfile.mkdtemp(prefix="agentkit-accept-junit-"))
             env = _scrubbed_env()
             timeout = max(0.0, float(timeout_s))
             check_results: list[dict] = []
             any_timeout = False
             any_failed = False
-            for index, cmd in enumerate(_as_string_list(checks)):
+            for index, cmd in enumerate(check_list):
                 log_path = logs_dir / f"check-{index}.log"
+                junit_path = junit_dir / f"junit-{index}.xml"
                 entry, timed_out = _run_check(
-                    cmd, checkout, env, timeout, log_path
+                    cmd, checkout, env, timeout, log_path,
+                    junit_path=junit_path,
                 )
                 check_results.append(entry)
                 any_timeout = any_timeout or timed_out
-                any_failed = any_failed or (
+                exit_failed = (
                     entry["exit_code"] is not None and entry["exit_code"] != 0
                 )
+                junit_failed = _junit_failed(junit_path)
+                # A command that invokes pytest must produce a clean JUnit
+                # report; otherwise a wrapper/plugin could hide failures
+                # behind an exit code 0 (e.g. atexit os._exit(0)).
+                junit_missing = (
+                    junit_failed is None
+                    and _looks_like_pytest_command(cmd)
+                )
+                any_failed = any_failed or exit_failed or bool(junit_failed) or junit_missing
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             return _verdict(
                 "fail",
@@ -588,3 +882,5 @@ def verify(
     finally:
         if checkout is not None:
             shutil.rmtree(checkout, ignore_errors=True)
+        if junit_dir is not None:
+            shutil.rmtree(junit_dir, ignore_errors=True)

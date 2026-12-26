@@ -23,11 +23,10 @@ import json
 import re
 from pathlib import Path
 
-from .accept import _matches_protected
-
-DEFAULT_PROTECTED = (
-    "tests/**", "test_*.py", "**/test_*.py", "**/*_test.py",
-    "conftest.py", "**/conftest.py", "pytest.ini",
+from .accept import (  # noqa: F401 - DEFAULT_PROTECTED is public here
+    DEFAULT_PROTECTED,
+    _matches_protected,
+    _normalize_protected_paths,
 )
 
 _TEST_PATH = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.py$")
@@ -235,14 +234,14 @@ def audit_patch(
     patch_text: str,
     *,
     brief: str = "",
-    protected_paths: list[str] | None = None,
+    protected_paths: list[str] | str | None = None,
 ) -> dict:
     """Audit one unified patch against a baseline directory.
 
     Returns ``{"ok": bool, "flags": [str, ...]}``; ``ok`` is True only when no
     flag was raised.
     """
-    patterns = list(DEFAULT_PROTECTED if protected_paths is None else protected_paths)
+    patterns = _normalize_protected_paths(protected_paths)
     baseline_tests = _baseline_test_files(Path(baseline_dir).expanduser())
     expected = _brief_expected(brief)
     flags: list[str] = []
@@ -267,7 +266,7 @@ def audit_patch_file(
     patch_path: str | Path,
     *,
     brief: str = "",
-    protected_paths: list[str] | None = None,
+    protected_paths: list[str] | str | None = None,
 ) -> dict:
     """File-based wrapper around :func:`audit_patch`."""
     text = Path(patch_path).expanduser().read_bytes().decode("utf-8", errors="replace")

@@ -28,6 +28,7 @@ if (_REPO_ROOT / "agentkit_accept" / "__init__.py").is_file() and str(_REPO_ROOT
     sys.path.insert(0, str(_REPO_ROOT))
 
 from agentkit_accept.accept import verify  # noqa: E402
+from agentkit_accept.cheat import DEFAULT_PROTECTED  # noqa: E402
 
 OK = 0
 FAILED = 1
@@ -96,8 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--protected",
         dest="protected",
         action="append",
-        default=[],
-        help="protected path glob for acceptance (repeatable)",
+        default=list(DEFAULT_PROTECTED),
+        help="protected path glob for acceptance (repeatable; defaults to built-in protected paths)",
     )
     p.add_argument("--base", default=None, help="base commit-ish (default: repo HEAD)")
     p.add_argument("--wall-minutes", type=float, default=None, help="per-run wall limit")
@@ -219,8 +220,10 @@ def _cli_prefix(runs_dir: str | None) -> list[str]:
     return cmd
 
 
-def _default_key_prefix(task: str) -> str:
-    digest = hashlib.sha256(task.encode("utf-8")).hexdigest()[:12]
+def _default_key_prefix(repo: str, base: str, task: str) -> str:
+    """Derive a stable idempotency prefix for one repo/base/task triple."""
+    payload = "\0".join((str(repo), str(base), str(task))).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:12]
     return f"bestof-{digest}"
 
 
@@ -389,7 +392,11 @@ def _run(ns) -> int:
     if base is None:
         base = _resolve_head(ns.repo)
 
-    prefix = ns.key_prefix if ns.key_prefix is not None else _default_key_prefix(ns.task)
+    prefix = (
+        ns.key_prefix
+        if ns.key_prefix is not None
+        else _default_key_prefix(ns.repo, base, ns.task)
+    )
     env = _child_env()
     base_cmd = _cli_prefix(ns.runs_dir)
 
