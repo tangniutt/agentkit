@@ -1794,8 +1794,12 @@ def start_run(
             store.janitor()
         except OSError as e:
             raise EnvError(f"janitor failed: {e}") from e
+        # Resolve the requested identity before consulting the key index: a
+        # key may only reuse a run for the same repository and base commit.
+        repo_root, _ = resolve_repo(repo)
+        base_sha = resolve_base(repo_root, base)
         if key:
-            existing = store.get_key(key)
+            existing = store.get_key(key, repo=repo_root, base=base_sha)
             if existing:
                 status = read_json(store.run_dir(existing) / "status.json")
                 if not status:
@@ -1805,8 +1809,6 @@ def start_run(
                     nxt = next_for(store, existing, {"state": state})
                     return {"run_id": existing, "state": state, "next": nxt}, 0
 
-        repo_root, _ = resolve_repo(repo)
-        base_sha = resolve_base(repo_root, base)
         env_spec = _normalize_environment(
             environment,
             docker_image=docker_image,

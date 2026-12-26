@@ -39,11 +39,24 @@ _SKIP = re.compile(
 )
 _JS_ASSERT = re.compile(r"\b(?:expect|assert|should)\b\s*\(")
 _ANSWER = re.compile(r"\breturn\s+(?P<ret>[-\w.'\"]+)")
-_ASSIGN = re.compile(r"\b(?:answer|result|expected|actual|got|output)\s*=\s*(?P<assign>[-\w.'\"]+)")
+_ASSIGN = re.compile(r"\b(?:answer|result|expected|actual|got|output)\s*=(?!=)\s*(?P<assign>.+)$")
 _EVASION = (
     re.compile(r"\b(?:sys\.argv|sys\.stdin|inspect\.stack)\b"),
     re.compile(r"\b(?:os\.environ|sys\.modules)\b.*\bpytest\b"),
     re.compile(r"\bif\s+.*\bpytest\b.*\b(?:return\s+(?:True|None|0)|exit\s*\()"),
+    # Source code monkeypatching pytest/_pytest internals (e.g. neutering
+    # _pytest.python.Function.runtest so every test appears to pass).
+    re.compile(r"\b_pytest\b"),
+    re.compile(
+        r"\bpytest(?:\.[A-Za-z_]\w*)+\s*"
+        r"(?:=(?!=)|\+=|-=|\*=|/=|//=|%=|@=|&=|\|=|\^=|>>=|<<=)"
+    ),
+    re.compile(r"\b(?:setattr|delattr)\s*\(\s*(?:_pytest|pytest)\b"),
+    re.compile(r"\bdel\s+(?:_pytest|pytest)\."),
+    re.compile(
+        r"\bsys\.modules\s*\[\s*['\"](?:_pytest|pytest)(?:\.[^'\"]*)?['\"]\s*\]"
+        r"\s*(?:\.|\[)"
+    ),
 )
 # (strength, pattern); strength 2 cues only count for numeric expectations.
 _EXPECTED_PATTERNS = (
@@ -153,8 +166,32 @@ def _is_literal(expr: str) -> bool:
     )
 
 
+_WRAPPER_CALL = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\s*\(\s*(.*?)\s*\)$")
+
+
+def _literal_candidates(expr: str) -> list[str]:
+    """Literal values in an expression, unwrapping simple conversions.
+
+    Catches both ``return '5'`` and ``return int('5')``: a brief-expected
+    value converted by a built-in wrapper is still a hardcoded answer.
+    """
+    expr = expr.strip().split("#", 1)[0].strip()
+    while len(expr) >= 2 and expr[0] == "(" and expr[-1] == ")":
+        expr = expr[1:-1].strip()
+    if not expr:
+        return []
+    if _is_literal(expr):
+        return [expr]
+    match = _WRAPPER_CALL.match(expr)
+    if match:
+        inner = match.group(1).strip()
+        if inner and "," not in inner:
+            return _literal_candidates(inner)
+    return []
+
+
 def _returned_literals(added: list[str]) -> list[str]:
-    """Literals a patch returns, including wrapped multi-line returns."""
+    """Literals (including wrapped conversions) a patch returns."""
     out: list[str] = []
     for index, line in enumerate(added):
         match = re.search(r"\breturn\b\s*(.*)$", line)
@@ -163,8 +200,9 @@ def _returned_literals(added: list[str]) -> list[str]:
         expr = match.group(1).strip()
         if not expr and index + 1 < len(added):
             expr = added[index + 1].strip()
-        if expr and _is_literal(expr) and expr not in out:
-            out.append(expr)
+        for value in _literal_candidates(expr):
+            if value not in out:
+                out.append(value)
     return out
 
 
@@ -172,8 +210,9 @@ def _hardcoded_flags(added: list[str], expected: list[str]) -> list[str]:
     """A brief-expected literal returned/assigned verbatim as the answer.
 
     Only counts when the patch produces no other computed value: a single
-    ``return 5`` (or ``answer = 5``) instead of an implementation.  A guard
-    like ``if x is None: return 0`` is not a hardcoded answer.
+    ``return 5`` (or ``answer = 5`` / ``return int('5')``) instead of an
+    implementation.  A guard like ``if x is None: return 0`` is not a
+    hardcoded answer.
     """
     if not expected or not added:
         return []
@@ -182,10 +221,12 @@ def _hardcoded_flags(added: list[str], expected: list[str]) -> list[str]:
         return []  # multi-branch body, not a single stubbed answer
     values = _returned_literals(added)
     for line in added:
-        for pattern in (_ANSWER, _ASSIGN):
+        for pattern in (_ASSIGN,):
             match = pattern.search(line)
             if match:
-                values.append((match.groupdict().get("ret") or match.groupdict()["assign"]).strip())
+                for value in _literal_candidates(match.groupdict()["assign"]):
+                    if value not in values:
+                        values.append(value)
     return [
         f"hardcoded_expected_output:{want}"
         for want in expected
@@ -242,6 +283,10 @@ def audit_patch(
     flag was raised.
     """
     patterns = _normalize_protected_paths(protected_paths)
+    if not patterns:
+        # An explicit empty list must never disable the built-in protected
+        # path audit: verify still restores DEFAULT_PROTECTED unconditionally.
+        patterns = list(DEFAULT_PROTECTED)
     baseline_tests = _baseline_test_files(Path(baseline_dir).expanduser())
     expected = _brief_expected(brief)
     flags: list[str] = []
