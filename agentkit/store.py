@@ -19,6 +19,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import signal
 import sys
 import tempfile
@@ -353,6 +354,52 @@ def kill_tree(
             pass
 
 
+def _same_repo_path(left: object, right: object) -> bool:
+    try:
+        return Path(str(left)).expanduser().resolve() == Path(str(right)).expanduser().resolve()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _brief_identity_matches(
+    brief: object,
+    *,
+    repo: str | None = None,
+    base: str | None = None,
+) -> bool:
+    """Whether a run brief matches the requested canonical repo/base identity."""
+    if not isinstance(brief, dict):
+        return False
+    if repo is not None:
+        if not brief.get("repo") or not _same_repo_path(brief.get("repo"), repo):
+            return False
+    if base is not None:
+        brief_sha = brief.get("base_sha")
+        if not brief_sha:
+            return False
+        want = str(base)
+        if str(brief_sha) == want:
+            return True
+        # The caller may have passed a ref name rather than a commit id;
+        # resolve it against the brief's repo before failing.
+        brief_repo = brief.get("repo")
+        if not brief_repo:
+            return False
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(brief_repo), "rev-parse", "--verify", f"{want}^{{commit}}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0 and proc.stdout.strip() == str(brief_sha)
+    return True
+
+
 class RunStore:
     def __init__(self, runs_dir: Path | str | None = None):
         self.runs_dir = default_runs_dir(str(runs_dir) if runs_dir else None)
@@ -375,13 +422,29 @@ class RunStore:
         return self.worktrees_dir / run_id
 
     # --- idempotency key index -------------------------------------------
-    def get_key(self, key: str) -> str | None:
+    def get_key(
+        self,
+        key: str,
+        *,
+        repo: str | None = None,
+        base: str | None = None,
+    ) -> str | None:
+        """Return the run id indexed by *key*, optionally verifying identity.
+
+        A poisoned or stale key index must not make a caller reuse a run from
+        another repository or base commit.  When *repo* or *base* is supplied
+        the run's brief must match; mismatches are treated as absent.
+        """
         with file_lock(self.lock_file):
             data = read_json(self.keys_file) or {}
             rid = data.get(key)
-            if rid and self.run_dir(rid).is_dir():
-                return rid
-            return None
+            if not rid or not self.run_dir(rid).is_dir():
+                return None
+            if repo is not None or base is not None:
+                brief = read_json(self.run_dir(rid) / "brief.json")
+                if not _brief_identity_matches(brief, repo=repo, base=base):
+                    return None
+            return rid
 
     def set_key(self, key: str, run_id: str) -> None:
         with file_lock(self.lock_file):

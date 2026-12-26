@@ -220,11 +220,90 @@ def _cli_prefix(runs_dir: str | None) -> list[str]:
     return cmd
 
 
+def _canonical_repo_path(repo: str) -> str:
+    """Return the realpath of *repo* so ``--repo .`` and an absolute path agree."""
+    try:
+        return os.path.realpath(os.path.expanduser(str(repo)))
+    except (OSError, TypeError, ValueError):
+        return str(repo)
+
+
+def _resolve_commit(repo: str, base: str | None) -> str:
+    """Resolve *base* (default HEAD) to a commit id, failing closed."""
+    ref = "HEAD" if base in (None, "") else str(base)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise EnvError(f"cannot resolve base commit for {repo}: {e}") from e
+    if proc.returncode != 0 or not proc.stdout.strip():
+        detail = (proc.stderr or proc.stdout).strip()[:300]
+        raise EnvError(f"cannot resolve base commit {ref!r} for {repo}: {detail}")
+    return proc.stdout.strip()
+
+
 def _default_key_prefix(repo: str, base: str, task: str) -> str:
-    """Derive a stable idempotency prefix for one repo/base/task triple."""
-    payload = "\0".join((str(repo), str(base), str(task))).encode("utf-8")
+    """Derive a stable idempotency prefix for one repo/base/task triple.
+
+    The repository is canonicalised with realpath and the base ref is resolved
+    to its commit id, so ``--repo .``/``--base main`` and an absolute
+    path/commit pair produce the same key.
+    """
+    repo_norm = _canonical_repo_path(repo)
+    base_norm = "HEAD" if base in (None, "") else str(base)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_norm, "rev-parse", "--verify", f"{base_norm}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            base_norm = proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    payload = "\0".join((repo_norm, base_norm, str(task))).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()[:12]
     return f"bestof-{digest}"
+
+
+def _effective_runs_dir(runs_dir: str | None) -> Path:
+    if runs_dir:
+        return Path(runs_dir).expanduser().resolve()
+    env = os.environ.get("AGENTKIT_RUNS_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".agentkit" / "runs").resolve()
+
+
+def _reused_run_matches(run_id: str, runs_dir: str | None, repo: str, base: str) -> bool:
+    """Verify a reused run's stored repo/base match the requested identity."""
+    try:
+        brief_path = _effective_runs_dir(runs_dir) / run_id / "brief.json"
+        if not brief_path.is_file():
+            return True
+        brief = json.loads(brief_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(brief, dict):
+        return False
+    try:
+        brief_repo = Path(str(brief.get("repo", ""))).expanduser().resolve()
+        want_repo = Path(str(repo)).expanduser().resolve()
+    except (OSError, ValueError):
+        return False
+    if brief_repo != want_repo:
+        return False
+    base_sha = brief.get("base_sha")
+    if base_sha is None:
+        return str(brief.get("base") or "") == str(base)
+    return str(base_sha) == str(base)
 
 
 def _start_attempt(
@@ -238,6 +317,7 @@ def _start_attempt(
     wall_minutes: float | None,
     environment: str | None,
     env: dict[str, str],
+    runs_dir: str | None = None,
 ) -> tuple[dict, str | None]:
     cmd = base_cmd + [
         "run",
@@ -280,6 +360,16 @@ def _start_attempt(
             "launch_failed": True,
             "patch": None,
         }, str(detail)
+    if base is not None and not _reused_run_matches(run_id, runs_dir, repo, base):
+        return {
+            "i": i,
+            "run_id": run_id,
+            "state": "failed",
+            "reason": "env_error",
+            "verdict": None,
+            "launch_failed": True,
+            "patch": None,
+        }, "reused run repo/base does not match requested identity"
     return {
         "i": i,
         "run_id": run_id,
@@ -347,6 +437,7 @@ def _judge_attempts(
     base_cmd: list[str],
     env: dict[str, str],
     runs_dir: str | None,
+    task: str = "",
 ) -> dict | None:
     winner: dict | None = None
     for attempt in attempts:
@@ -360,7 +451,10 @@ def _judge_attempts(
             continue
         attempt["patch"] = patch_path
         try:
-            result = verify(str(repo), base, patch_path, list(checks), list(protected))
+            result = verify(
+                str(repo), base, patch_path, list(checks), list(protected),
+                brief=task,
+            )
             verdict = result.get("verdict") if isinstance(result, dict) else None
         except Exception:  # noqa: BLE001 - manager must still emit one JSON line
             verdict = None
@@ -388,14 +482,13 @@ def _next_command(winner: dict | None, repo: str, runs_dir: str | None, attempts
 
 
 def _run(ns) -> int:
-    base = ns.base
-    if base is None:
-        base = _resolve_head(ns.repo)
+    repo_real = _canonical_repo_path(ns.repo)
+    base = _resolve_commit(ns.repo, ns.base)
 
     prefix = (
         ns.key_prefix
         if ns.key_prefix is not None
-        else _default_key_prefix(ns.repo, base, ns.task)
+        else _default_key_prefix(repo_real, base, ns.task)
     )
     env = _child_env()
     base_cmd = _cli_prefix(ns.runs_dir)
@@ -406,13 +499,14 @@ def _run(ns) -> int:
         attempt, err = _start_attempt(
             i,
             base_cmd=base_cmd,
-            repo=ns.repo,
+            repo=repo_real,
             task=ns.task,
             key=f"{prefix}-{i}",
             base=base,
             wall_minutes=ns.wall_minutes,
             environment=ns.environment,
             env=env,
+            runs_dir=ns.runs_dir,
         )
         attempts.append(attempt)
         if err:
@@ -436,6 +530,7 @@ def _run(ns) -> int:
         base_cmd=base_cmd,
         env=env,
         runs_dir=ns.runs_dir,
+        task=ns.task,
     )
 
     out_attempts = [
