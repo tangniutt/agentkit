@@ -897,6 +897,18 @@ def _build_litellm_model(
     )
 
 
+def _import_error_module_name(exc: ImportError) -> str:
+    """Extract the actual missing module name from an import failure."""
+    name = getattr(exc, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    match = re.search(r"No module named ['\"]?([^'\"\s]+)", str(exc))
+    if match:
+        return match.group(1)
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
+
+
 def build_model(
     brief: dict,
     env: dict[str, str],
@@ -922,9 +934,15 @@ def build_model(
     if client != "minimal":
         try:
             return _build_litellm_model(brief, env, model_name, model_cfg, apply_model_config)
-        except ImportError:
-            if client == "litellm":
-                raise ModelError("litellm is not installed")
+        except ImportError as e:
+            missing = _import_error_module_name(e)
+            # auto mode falls back to the minimal client only when litellm
+            # itself is unavailable. Any other missing dependency on the
+            # vendor path must be reported instead of being mislabelled.
+            if client == "auto" and missing.split(".")[0] == "litellm":
+                pass
+            else:
+                raise ModelError(f"missing required module: {missing}") from e
         except Exception as e:  # noqa: BLE001
             raise ModelError(f"cannot initialise litellm model: {e}") from e
     context_window = int(brief.get("context_window") or env.get("AGENTKIT_CONTEXT_WINDOW") or 200000)
