@@ -246,30 +246,35 @@ def append_terminal_event(
 
 
 def _supervisor_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build the supervisor subprocess env, overlaying captured model env.
+    """Build the supervisor subprocess env: clean, never carrying credentials.
 
-    The worker scrubs secrets from its own ``os.environ`` before running bash
-    children.  It therefore hands the pre-scrub model environment to the
-    supervisor explicitly so an auto-restart can inherit credentials without
-    ever writing them to disk.  Only model-related variables are overlaid;
-    everything else comes from the current process environment.
+    The worker/guardian environments already hold non-secret config, so the
+    only thing handed to the supervisor out-of-band is the API key, over a
+    private pipe fd (see ``invoke_supervisor``).  Every secret-looking variable
+    is stripped so ``/proc/<supervisor>/environ`` cannot leak it.
     """
     base = dict(os.environ)
     if env:
         for key, value in env.items():
             upper = str(key).upper()
-            if upper.startswith("AGENTKIT_") or upper == "OPENAI_API_KEY":
+            if st.is_secret_env_name(key):
+                continue
+            if upper.startswith("AGENTKIT_"):
                 base[key] = value
     return st.worker_env(base)
 
 
 def invoke_supervisor(
-    store: RunStore, env: dict[str, str] | None = None
+    store: RunStore,
+    env: dict[str, str] | None = None,
+    *,
+    api_key: str | None = None,
 ) -> None:
     """Best-effort hook: never fail the worker/guardian/recovery that called it.
 
-    Failure is swallowed; the durable terminal event remains for a later
-    explicit ``agentkit supervise --once`` invocation.
+    The API key is handed to the supervisor over an inherited pipe fd, not in
+    its environment.  Failure is swallowed; the durable terminal event remains
+    for a later explicit ``agentkit supervise --once`` invocation.
     """
     try:
         cmd = [
@@ -281,16 +286,27 @@ def invoke_supervisor(
             "--runs-dir",
             str(store.runs_dir),
         ]
-        subprocess.run(
-            cmd,
-            cwd=str(st.next_dir_of_package()),
-            env=_supervisor_subprocess_env(env),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-            check=False,
-        )
+        read_fd = st.make_secret_pipe(api_key)
+        if read_fd is not None:
+            cmd += ["--api-key-fd", str(read_fd)]
+        try:
+            subprocess.run(
+                cmd,
+                cwd=str(st.next_dir_of_package()),
+                env=_supervisor_subprocess_env(env),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+                pass_fds=(read_fd,) if read_fd is not None else (),
+            )
+        finally:
+            if read_fd is not None:
+                try:
+                    os.close(read_fd)
+                except OSError:
+                    pass
     except Exception:
         return
 
@@ -627,6 +643,7 @@ def _run_sealed_check(
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
+            env=st.minimal_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1660,6 +1677,13 @@ def supervise_once(
     ``EnvError`` for the CLI to format); 2 is handled by argparse usage errors.
     """
     store.ensure()
+    # A user-invoked ``supervise --once`` may carry the key in its own env; hold
+    # it in memory (never forward it in a child env) so restarts/queued runs
+    # spawned from here can still reach the model.
+    if not st.get_process_api_key():
+        st.set_process_api_key(
+            os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+        )
     if inbox:
         inbox_dir = Path(inbox).expanduser().resolve()
     else:

@@ -401,9 +401,116 @@ def ensure_vendor_on_path() -> None:
         sys.path.insert(0, vs)
 
 
+# ---------------------------------------------------------------------------
+# secret handling (issue #58)
+#
+# The model API key must never be exposed to:
+#   * serialized trajectory/template context,
+#   * the exec environment of worker/daemon subprocesses (/proc/<pid>/environ),
+#   * sealed-check subprocess environments.
+# It travels only over a private inherited pipe file descriptor or in process
+# memory, never through an environment variable inherited by a child.
+# ---------------------------------------------------------------------------
+
+# Env-var names treated as secrets: never forwarded to any child environment.
+SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
+SECRET_ENV_EXACT = frozenset({"API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"})
+
+# Minimal whitelist for manager-sealed checks: no AGENTKIT_* and no secrets.
+# Only what an arbitrary build/test command legitimately needs to run.
+SEALED_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "PYTHONPATH",
+)
+
+# In-process API key holder. Set from an inherited pipe fd (or the process's
+# own environment for user-invoked CLI commands). Never written to disk and
+# never copied into a child's environment.
+_PROCESS_API_KEY: str | None = None
+
+
+def is_secret_env_name(name: object) -> bool:
+    """True for env names that look like credentials (*_API_KEY, *_TOKEN, ...)."""
+    upper = str(name).upper()
+    return upper in SECRET_ENV_EXACT or upper.endswith(SECRET_ENV_SUFFIXES)
+
+
+def scrub_secret_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of *base* (default os.environ) without secret env vars."""
+    src = os.environ if base is None else base
+    return {k: v for k, v in src.items() if not is_secret_env_name(k)}
+
+
+def minimal_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Minimal whitelist environment for sealed checks (no secrets, no AGENTKIT_*)."""
+    src = os.environ if base is None else base
+    return {k: v for k, v in src.items() if k in SEALED_ENV_ALLOWLIST}
+
+
+def set_process_api_key(key: str | None) -> None:
+    global _PROCESS_API_KEY
+    _PROCESS_API_KEY = key or None
+
+
+def get_process_api_key() -> str | None:
+    return _PROCESS_API_KEY
+
+
+def read_secret_fd(fd: int | None) -> str | None:
+    """Read a one-shot secret from an inherited pipe fd and close it."""
+    if fd is None:
+        return None
+    try:
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(int(fd), 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks).decode("utf-8", errors="replace")
+        return data or None
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(int(fd))
+        except OSError:
+            pass
+
+
+def make_secret_pipe(secret: str | None) -> int | None:
+    """Create a pipe pre-loaded with *secret*; return the read fd for pass_fds."""
+    if not secret:
+        return None
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, str(secret).encode("utf-8"))
+    finally:
+        os.close(write_fd)
+    return read_fd
+
+
 def worker_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for supervisor/worker subprocesses: puts the package root and vendor/ first."""
-    env = dict(os.environ if base is None else base)
+    """Environment for supervisor/worker subprocesses: clean, with package root + vendor first.
+
+    Secret-looking variables (AGENTKIT_API_KEY, OPENAI_API_KEY, *_TOKEN, *_SECRET,
+    ...) are stripped so a child's /proc/<pid>/environ never carries a credential.
+    The API key is handed to a worker over a private fd instead.
+    """
+    env = scrub_secret_env(base)
     nxt = str(next_dir_of_package())
     vendor = str(next_dir_of_package() / "vendor")
     parts = [nxt, vendor]

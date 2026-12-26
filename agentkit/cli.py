@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
+import subprocess
 import sys
 
 from . import dashboard as dashboard_mod
@@ -92,6 +94,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--once", action="store_true", help="drain pending terminal events and exit")
     sv.add_argument("--runs-dir", default=None)
     sv.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
+    # Private inherited pipe fd carrying the API key (never an env var/argv value).
+    sv.add_argument("--api-key-fd", dest="api_key_fd", type=int, default=None, help=argparse.SUPPRESS)
 
     ib = sub.add_parser("inbox", help="drain escalation cards")
     isub = ib.add_subparsers(dest="inbox_cmd")
@@ -261,10 +265,65 @@ def cmd_run_list(ns) -> int:
     return OK
 
 
+def _supervise_clean_intermediate(ns, store: RunStore) -> int:
+    """Run ``supervise --once`` via an env-scrubbed child (issue #58).
+
+    A user-invoked ``agentkit supervise`` may carry AGENTKIT_API_KEY in its
+    process environment.  Sealed checks run as children of the supervisor, so
+    we hand the key over a private pipe fd to an inner supervisor that starts
+    with a scrubbed env: its ``/proc/<pid>/environ`` (the sealed check's
+    ``$PPID``) can never yield the key.
+    """
+    key = os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    cmd = [
+        sys.executable,
+        "-m",
+        "agentkit",
+        "supervise",
+        "--once",
+        "--runs-dir",
+        str(store.runs_dir),
+    ]
+    inbox = getattr(ns, "inbox", None)
+    if inbox:
+        cmd += ["--inbox", str(inbox)]
+    read_fd = st.make_secret_pipe(key)
+    if read_fd is not None:
+        cmd += ["--api-key-fd", str(read_fd)]
+    try:
+        try:
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001 - captured stream without fileno
+            pass
+        proc = subprocess.run(
+            cmd,
+            cwd=str(st.next_dir_of_package()),
+            env=st.worker_env(),
+            stdin=subprocess.DEVNULL,
+            pass_fds=(read_fd,) if read_fd is not None else (),
+            check=False,
+        )
+        return proc.returncode
+    finally:
+        if read_fd is not None:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+
 def cmd_supervise(ns) -> int:
     if not getattr(ns, "once", False):
         raise UsageError("supervise requires --once (no daemon)")
+    # Key handed over by a worker/daemon over a private pipe fd (issue #58).
+    api_key = st.read_secret_fd(getattr(ns, "api_key_fd", None))
+    if api_key:
+        st.set_process_api_key(api_key)
     store = _store(ns)
+    if not api_key and len(st.scrub_secret_env()) != len(os.environ):
+        # Credentials are in this process env; run the supervisor in a clean
+        # intermediate so sealed checks cannot read them via /proc.
+        return _supervise_clean_intermediate(ns, store)
     out, rc = supervisor.supervise_once(store, inbox=getattr(ns, "inbox", None))
     emit(out)
     return rc
@@ -340,6 +399,13 @@ def cmd_doctor(ns) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # Remember any user-supplied credential in memory only (never passed on in
+    # a child environment) so-duty hooks launched from this process can hand it
+    # over a private fd.
+    if not st.get_process_api_key():
+        st.set_process_api_key(
+            os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+        )
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)

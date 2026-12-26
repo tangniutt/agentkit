@@ -55,11 +55,7 @@ DOCKER_CONFIG = "benchmarks/swebench.yaml"
 LOCAL_CONFIG = "mini.yaml"
 CONTAINER_ID_FILE = "container_id"
 CONTAINER_RECORD_FILE = "container.json"
-SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
-
-# Pre-scrub model environment preserved in memory for the supervisor hook.
-# It is passed to the supervisor subprocess only, never written to disk.
-_DUTY_SUBPROCESS_ENV: dict[str, str] | None = None
+SECRET_SUFFIXES = st.SECRET_ENV_SUFFIXES
 
 
 # ---------------------------------------------------------------------------
@@ -123,8 +119,7 @@ def one_line(obj: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _is_secret_env_name(name: str) -> bool:
-    upper = str(name).upper()
-    return any(upper.endswith(suffix) for suffix in SECRET_SUFFIXES)
+    return st.is_secret_env_name(name)
 
 
 def _environment_class(environment: Any) -> str:
@@ -350,8 +345,13 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
 
 
 def _invoke_supervisor(store: RunStore) -> None:
-    """Invoke the duty hook with the worker's pre-scrub model env (if any)."""
-    duty.invoke_supervisor(store, env=_DUTY_SUBPROCESS_ENV)
+    """Invoke the duty hook, handing over the in-memory API key over a private fd.
+
+    The key is never placed in the supervisor subprocess environment; it is
+    read from an inherited pipe fd only if the hook needs to launch a retry or
+    a queued brief.
+    """
+    duty.invoke_supervisor(store, api_key=st.get_process_api_key())
 
 
 def _finalize(
@@ -395,6 +395,9 @@ def _finalize(
 
 def _fail(store: RunStore, run_id: str, reason: str, detail: str = "", **fields) -> bool:
     if detail:
+        key = st.get_process_api_key()
+        if key and key in detail:
+            detail = detail.replace(key, "***REDACTED***")
         fields.setdefault("detail", detail[:2000])
     return _finalize(store, run_id, "failed", reason, "failed", reason, **fields)
 
@@ -712,6 +715,98 @@ def _api_key_from(env: dict[str, str]) -> str | None:
     return env.get("AGENTKIT_API_KEY") or env.get("OPENAI_API_KEY") or None
 
 
+_REDACTED = "***REDACTED***"
+_SECRET_FIELD_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "api-key",
+        "authorization",
+        "auth",
+        "token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "password",
+        "credential",
+        "credentials",
+    }
+)
+
+
+def redact_secrets(value: Any, secret: str | None = None) -> Any:
+    """Return a deep copy of *value* with credential fields/values redacted.
+
+    Used before serializing model configs or trajectories so an API key can
+    never be persisted into trajectory.json or be visible to template context
+    (issue #58).
+    """
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            low = str(k).strip().lower().replace("-", "_")
+            if low in _SECRET_FIELD_NAMES or st.is_secret_env_name(k):
+                if isinstance(v, (str, int, float)) and str(v):
+                    out[k] = _REDACTED
+                    continue
+            out[k] = redact_secrets(v, secret)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_secrets(v, secret) for v in value]
+    if isinstance(value, str) and secret and secret in value:
+        return value.replace(secret, _REDACTED)
+    return value
+
+
+class _SecretSafeLitellmModelMixin:
+    """Keep the API key out of mini's serializable pydantic model config.
+
+    ``LitellmModel`` stores ``model_kwargs`` (including ``api_key``) in a
+    pydantic model that vendor code serializes into trajectory.json and exposes
+    through template vars.  This wrapper keeps the key on a private attribute
+    and injects it into the completion call at query time only.
+    """
+
+    def _ak_store_key(self, api_key: str | None) -> None:
+        self._ak_api_key = api_key
+
+    def _ak_inject_key(self, kwargs: dict) -> dict:
+        key = getattr(self, "_ak_api_key", None)
+        if key:
+            kwargs = dict(kwargs)
+            kwargs.setdefault("api_key", key)
+        return kwargs
+
+    def _query(self, messages, **kwargs):  # type: ignore[override]
+        return super()._query(messages, **self._ak_inject_key(kwargs))
+
+    def get_template_vars(self, **kwargs):  # type: ignore[override]
+        return redact_secrets(
+            super().get_template_vars(**kwargs), getattr(self, "_ak_api_key", None)
+        )
+
+    def serialize(self):  # type: ignore[override]
+        return redact_secrets(
+            super().serialize(), getattr(self, "_ak_api_key", None)
+        )
+
+
+def _make_secret_safe_litellm_model(cls):
+    """Build an agentkit-owned subclass of the vendored LitellmModel (vendor untouched)."""
+
+    class SecretSafeLitellmModel(_SecretSafeLitellmModelMixin, cls):
+        def __init__(self, *, ak_api_key: str | None = None, **kwargs):
+            model_kwargs = dict(kwargs.get("model_kwargs") or {})
+            # The key must not live in the serializable pydantic config.
+            model_kwargs.pop("api_key", None)
+            model_kwargs.pop("api-key", None)
+            kwargs["model_kwargs"] = model_kwargs
+            super().__init__(**kwargs)
+            self._ak_store_key(ak_api_key)
+
+    return SecretSafeLitellmModel
+
+
 def _build_litellm_model(
     brief: dict,
     env: dict[str, str],
@@ -731,8 +826,9 @@ def _build_litellm_model(
     api_key = _api_key_from(env)
     if api_base:
         kwargs["api_base"] = api_base
-    if api_key:
-        kwargs["api_key"] = api_key
+    # api_key is passed separately and never enters model_kwargs.
+    kwargs.pop("api_key", None)
+    kwargs.pop("api-key", None)
     litellm_name = model_name if "/" in model_name else f"openai/{model_name}"
     context_window = int(brief.get("context_window") or env.get("AGENTKIT_CONTEXT_WINDOW") or 200000)
     extra: dict[str, Any] = {}
@@ -740,11 +836,13 @@ def _build_litellm_model(
         for key in ("observation_template", "format_error_template", "multimodal_regex"):
             if model_cfg.get(key) is not None:
                 extra[key] = model_cfg[key]
-    return LitellmModel(
+    safe_cls = _make_secret_safe_litellm_model(LitellmModel)
+    return safe_cls(
         model_name=litellm_name,
         model_kwargs=kwargs,
         cost_tracking="ignore_errors",
         context_window=context_window,
+        ak_api_key=api_key,
         **extra,
     )
 
@@ -794,12 +892,11 @@ def build_model(
 
 
 def scrub_env(env: dict[str, str] | None = None) -> list[str]:
-    """Remove *_API_KEY, *_TOKEN, *_SECRET from the process environment (used by bash children)."""
+    """Remove secret-looking vars from the process environment (used by bash children)."""
     env = os.environ if env is None else env
     removed = []
     for key in list(env.keys()):
-        upper = key.upper()
-        if upper.endswith("_API_KEY") or upper.endswith("_TOKEN") or upper.endswith("_SECRET"):
+        if st.is_secret_env_name(key):
             env.pop(key, None)
             removed.append(key)
     return removed
@@ -846,6 +943,19 @@ def _make_supervised_agent(
                 return super().step()
             finally:
                 _record_step(store, run_id, self.n_calls, self._ak_started_at)
+
+        def get_template_vars(self, **kwargs) -> dict:
+            # Defense in depth: template context must never carry a credential
+            # (issue #58), whatever the model/env contributes.
+            return redact_secrets(
+                super().get_template_vars(**kwargs), st.get_process_api_key()
+            )
+
+        def serialize(self, *extra_dicts) -> dict:
+            # Defense in depth: whatever the model/env/config serialize, never
+            # let a credential reach trajectory.json.
+            data = super().serialize(*extra_dicts)
+            return redact_secrets(data, st.get_process_api_key())
 
     agent = SupervisedAgent(
         model,
@@ -980,7 +1090,21 @@ def _patch_metadata_from_text(patch_text: str) -> dict:
     return {"files": files, "diffstat": diffstat}
 
 
-def worker_main(runs_dir: Path, run_id: str) -> int:
+def _read_api_key_fd(fd: int | None) -> str | None:
+    """Read the API key handed to this process over an inherited pipe fd."""
+    return st.read_secret_fd(fd)
+
+
+def _resolve_api_key() -> str | None:
+    """API key for launching a worker: live env first, else the in-memory fd copy."""
+    return (
+        os.environ.get("AGENTKIT_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or st.get_process_api_key()
+    )
+
+
+def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> int:
     st.ensure_vendor_on_path()
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
@@ -989,15 +1113,18 @@ def worker_main(runs_dir: Path, run_id: str) -> int:
         print(f"missing brief.json in {run_dir}", file=sys.stderr)
         return 1
     started_at = float(read_json(run_dir / "status.json").get("started_at", now()))
-    # env vars for mini's LitellmModel / minimal client are read before scrubbing
+
+    # The API key arrives over a private pipe fd (never via env), is held only
+    # in process memory, and is closed before any bash child can run.
+    api_key = _read_api_key_fd(api_key_fd) or _api_key_from(os.environ)
+    st.set_process_api_key(api_key)
+    # env vars for mini's LitellmModel / minimal client are read before scrubbing.
+    # The in-memory copy only exists in this dict (never in os.environ or on disk).
     env_snapshot = dict(os.environ)
+    if api_key and not _api_key_from(env_snapshot):
+        env_snapshot["AGENTKIT_API_KEY"] = api_key
     if brief.get("model"):
         os.environ.setdefault("AGENTKIT_MODEL", brief["model"])
-    # Preserve the model env in memory for the supervisor subprocess.  It must
-    # survive scrub_env() so auto-restarts inherit AGENTKIT_* credentials, while
-    # still never being exposed to worker bash children or written to disk.
-    global _DUTY_SUBPROCESS_ENV
-    _DUTY_SUBPROCESS_ENV = dict(os.environ)
 
     environment = brief.get("environment")
     if not isinstance(environment, dict):
@@ -1415,7 +1542,14 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
 # start
 # ---------------------------------------------------------------------------
 
-def _spawn_detached(cmd: list[str], cwd: Path | str, env: dict[str, str], log_path: Path) -> subprocess.Popen:
+def _spawn_detached(
+    cmd: list[str],
+    cwd: Path | str,
+    env: dict[str, str],
+    log_path: Path,
+    *,
+    pass_fds: tuple[int, ...] = (),
+) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as logf:
         return subprocess.Popen(
@@ -1427,7 +1561,45 @@ def _spawn_detached(cmd: list[str], cwd: Path | str, env: dict[str, str], log_pa
             stderr=subprocess.STDOUT,
             start_new_session=True,
             close_fds=True,
+            pass_fds=tuple(pass_fds),
         )
+
+
+def _spawn_worker(
+    store: RunStore,
+    run_id: str,
+    *,
+    api_key: str | None,
+) -> subprocess.Popen:
+    """Spawn a worker with a clean env; the API key travels over a private fd."""
+    env = st.worker_env()  # already scrubbed of secrets
+    worker_cmd = [
+        sys.executable,
+        "-m",
+        "agentkit.runner",
+        "--worker",
+        "--runs-dir",
+        str(store.runs_dir),
+        "--run-id",
+        run_id,
+    ]
+    read_fd = st.make_secret_pipe(api_key)
+    if read_fd is not None:
+        worker_cmd += ["--api-key-fd", str(read_fd)]
+    try:
+        return _spawn_detached(
+            worker_cmd,
+            st.next_dir_of_package(),
+            env,
+            store.run_dir(run_id) / "worker.log",
+            pass_fds=(read_fd,) if read_fd is not None else (),
+        )
+    finally:
+        if read_fd is not None:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
 
 
 def _check_disk(runs_dir: Path) -> None:
@@ -1552,18 +1724,11 @@ def start_run(
             atomic_write_json(run_dir / "status.json", status)
             append_event_raw(run_dir, "started", None)
 
-            env = st.worker_env()
-            worker_cmd = [
-                sys.executable,
-                "-m",
-                "agentkit.runner",
-                "--worker",
-                "--runs-dir",
-                str(store.runs_dir),
-                "--run-id",
-                run_id,
-            ]
-            proc = _spawn_detached(worker_cmd, st.next_dir_of_package(), env, run_dir / "worker.log")
+            # Resolve the key before spawning: live env (user CLI) or the
+            # in-memory copy handed to a supervisor via fd.  It is passed to
+            # the worker over a private pipe fd, never in its environment.
+            api_key = _resolve_api_key()
+            proc = _spawn_worker(store, run_id, api_key=api_key)
             with run_lock(run_dir):
                 cur = read_json(run_dir / "status.json") or status
                 if cur.get("state") == "running":
@@ -1579,7 +1744,8 @@ def start_run(
                 "--run-id",
                 run_id,
             ]
-            _spawn_detached(guardian_cmd, store.runs_dir, env, run_dir / "worker.log")
+            # The guardian never needs a credential; give it a scrubbed env.
+            _spawn_detached(guardian_cmd, store.runs_dir, st.worker_env(), run_dir / "worker.log")
             if key:
                 store.set_key(key, run_id)
         except EnvError:
@@ -1646,9 +1812,11 @@ def runner_cli(argv: list[str] | None = None) -> int:
     p.add_argument("--guardian", action="store_true")
     p.add_argument("--runs-dir", required=True)
     p.add_argument("--run-id", required=True)
+    # Private inherited pipe fd carrying the API key (never an env var/argv value).
+    p.add_argument("--api-key-fd", type=int, default=None)
     args = p.parse_args(argv)
     if args.worker:
-        return worker_main(Path(args.runs_dir), args.run_id)
+        return worker_main(Path(args.runs_dir), args.run_id, api_key_fd=args.api_key_fd)
     if args.guardian:
         return guardian_main(Path(args.runs_dir), args.run_id)
     return 2
