@@ -54,3 +54,25 @@ Verdicts are structured JSON with log paths, no inline log text.
 Notification wait/hook, resume, failure-capsule retry, memory,
 scheduler. Each returns only with measured evidence against the bare
 loop, after real v1 use.
+
+## Design-spec five boundaries (manager discipline)
+
+Requirement clarification and design stay with the manager/designer seat.
+Before any worker is dispatched on a new feature or big slice, the design
+spec must pin all five boundaries; missing any one means do not dispatch:
+
+1. **Business boundary** — what it does, what it does not do, who uses it,
+   what the user sees on failure.
+2. **Data structures** — core entities, fields, state machines, persisted
+   shapes (file/table/JSON shapes pinned exactly).
+3. **Interface contracts** — command/API signatures, input/output shapes,
+   exit codes and error semantics, idempotency and concurrency semantics.
+4. **Impact scope** — which modules change, the blacklist (what must not be
+   touched), compatibility/migration, rollback.
+5. **Acceptance criteria** — runnable checks (tests/commands with expected
+   output) that fail at baseline; worker self-check plus manager-held
+   hidden checks.
+
+Rationale: a fast coding model with every boundary pinned has no room to
+stop, deliberate, and decide on its own — it just outputs code, quickly and
+on-rails. Ambiguity left in the spec becomes wrong turns in the code.
