@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentkit"
-version = "0.4.0"
+version = "0.4.4"
 description = "Coding tool for agents: thin manager wrapper over vendored mini-SWE-agent"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,6 +16,9 @@ dependencies = [
   "python-dotenv",
   "platformdirs",
   "rich",
+  # vendor/minisweagent/models/utils/retry.py imports tenacity; it is pulled
+  # in by the LitellmModel path that agentkit uses for model building.
+  "tenacity",
 ]
 
 [project.optional-dependencies]
