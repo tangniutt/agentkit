@@ -122,7 +122,9 @@ def test_reconcile_deleted_events_writes_card_and_inbox_list_shows_it(tmp_path, 
     assert card["kind"] == "terminal"
     assert card["reason"] == "wall_limit"
     assert isinstance(card["paths"], dict)
-    assert card["recommended_next"] == "agentkit run result r-vanish"
+    # Custom runs-dir must be preserved so recommended_next is executable.
+    assert card["recommended_next"].startswith("agentkit run result r-vanish")
+    assert f"--runs-dir {runs_dir}" in card["recommended_next"]
     assert "WORKER_FREE_TEXT_MUST_NOT_LEAK" not in raw
 
 

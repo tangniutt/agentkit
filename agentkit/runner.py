@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -66,29 +67,78 @@ def now() -> float:
     return time.time()
 
 
+def _exact_number(value: object) -> str | None:
+    """Render a finite numeric value without rounding its stored magnitude."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    # repr() is the shortest round-tripping decimal for a float: 0.05 stays
+    # "0.05" and 1/3 stays "0.3333333333333333" (never rounded to whole min).
+    return repr(number)
+
+
 def retry_command(repo: str, run_dir: Path, extra: str = "") -> str:
-    """A directly executable shell command that re-runs the same task."""
-    brief_path = Path(run_dir) / "brief.json"
+    """A directly executable shell command that re-runs the same task.
+
+    Preserves the original run's --base, --group and exact --wall-minutes,
+    plus --runs-dir when the run lives outside the default runs dir.  The task
+    itself is read from the brief at execution time so it never bloats the
+    one-line JSON contract.
+    """
+    run_dir = Path(run_dir)
+    brief_path = run_dir / "brief.json"
     brief = shlex.quote(str(brief_path))
     task_expr = f'"$(jq -r .task {brief})"'
     cmd = f"agentkit run start --repo {shlex.quote(str(repo))} --task {task_expr}"
-    if extra:
-        cmd += " " + extra
     data = read_json(brief_path) or {}
+
+    base = data.get("base")
+    if isinstance(base, str) and base:
+        cmd += " --base " + shlex.quote(base)
+    group = data.get("group")
+    if isinstance(group, str) and group:
+        cmd += " --group " + shlex.quote(group)
+    wall_minutes = data.get("wall_minutes")
+    wall_text = _exact_number(wall_minutes)
+    if wall_text is None:
+        # Legacy/synthetic briefs may only carry wall_limit_s; preserve the
+        # value as an exact minute fraction rather than rounding it up.
+        wall_limit_s = data.get("wall_limit_s")
+        if isinstance(wall_limit_s, (int, float)) and not isinstance(wall_limit_s, bool):
+            number = float(wall_limit_s)
+            if math.isfinite(number) and number > 0:
+                wall_text = _exact_number(number / 60.0)
+    if wall_text is not None:
+        cmd += " --wall-minutes " + shlex.quote(wall_text)
+    model = data.get("model")
+    if isinstance(model, str) and model:
+        cmd += " --model " + shlex.quote(model)
+    target_files = data.get("target_files")
+    if isinstance(target_files, list) and target_files:
+        cmd += " --target-files " + shlex.quote(",".join(str(x) for x in target_files))
     if isinstance(data.get("environment"), dict):
         env_json = json.dumps(data["environment"], separators=(",", ":"), sort_keys=True)
         cmd += " --environment " + shlex.quote(env_json)
+    cmd += st.runs_dir_flag(run_dir.parent)
+    if extra:
+        cmd += " " + extra
     return cmd
 
 
 def next_for(store: RunStore, run_id: str, status: dict) -> str:
     state = status.get("state")
+    suffix = st.runs_dir_flag(store.runs_dir)
     if state == "running":
-        return f"agentkit run status {run_id}"
+        return f"agentkit run status {shlex.quote(run_id)}{suffix}"
     if state == "done":
-        return f"agentkit run result {run_id}"
+        return f"agentkit run result {shlex.quote(run_id)}{suffix}"
     # failed: result prints the reason + actionable retry command
-    return f"agentkit run result {run_id}"
+    return f"agentkit run result {shlex.quote(run_id)}{suffix}"
 
 
 def status_view(store: RunStore, run_id: str, status: dict) -> dict:
@@ -1376,6 +1426,41 @@ def _safe_save_trajectory(agent, run_dir: Path) -> None:
 # guardian (detached wall-clock killer + dead-pid watcher)
 # ---------------------------------------------------------------------------
 
+def _status_pid_start(status: dict) -> object:
+    """Read the recorded process start time, tolerating alias field names."""
+    for key in ("pid_start_time", "pid_start_ticks", "process_start_time"):
+        if key in status:
+            return status.get(key)
+    return None
+
+
+def _worker_pid_state(status: dict) -> str:
+    """Classify the recorded worker pid: missing/gone/reused/alive.
+
+    A live pid whose kernel start time differs from the recorded one is a
+    recycled pid: the original worker is gone, but the current process is a
+    stranger and must never be signalled.
+    """
+    pid = status.get("pid")
+    if pid is None:
+        return "missing"
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "gone"
+    if not pid_alive(pid):
+        return "gone"
+    recorded = _status_pid_start(status)
+    if recorded is not None and not isinstance(recorded, bool):
+        try:
+            expected = int(recorded)
+        except (TypeError, ValueError, OverflowError):
+            expected = None
+        if expected is not None:
+            current = st.process_start_time(pid)
+            if current is not None and current != expected:
+                return "reused"
+    return "alive"
+
+
 def guardian_main(runs_dir: Path, run_id: str) -> int:
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
@@ -1398,7 +1483,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     elapsed_s=int(max(0.0, t - started)),
                     detail=f"wall limit {wall}s exceeded; worker killed",
                 )
-                _kill_worker(pid)
+                _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
                 try:
@@ -1407,7 +1492,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     pass
                 append_event_raw(run_dir, "failed", "wall_limit")
                 settled = True
-            elif pid is not None and not pid_alive(pid):
+            elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
                 # double-check: maybe worker finalised just before dying
                 status2 = read_json(run_dir / "status.json")
                 if status2 and status2.get("state") == "running":
@@ -1418,7 +1503,8 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         elapsed_s=int(max(0.0, t - started)),
                         detail="worker process died without writing terminal status",
                     )
-                    _kill_worker(pid)
+                    # Identity already failed: no SIGKILL (stale/reused pid).
+                    _kill_worker(pid, _status_pid_start(status2))
                     _remove_recorded_container(run_dir)
                     atomic_write_json(run_dir / "status.json", status2)
                     try:
@@ -1454,17 +1540,19 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
         time.sleep(sleep_for)
 
 
-def _kill_worker(pid: int | None) -> None:
-    if not pid:
-        return
-    kill_tree(int(pid))
-    # leader may already be gone; kill its session group directly
-    try:
-        import signal
+def _kill_worker(pid: int | None, pid_start_time: object = None) -> bool:
+    """SIGKILL the recorded worker only if its start time still matches.
 
-        os.killpg(int(pid), signal.SIGKILL)
-    except OSError:
-        pass
+    Returns True when the identity was verified and the kill was issued.  A
+    missing or mismatched start time means the pid is stale or has been
+    recycled; never signal it.
+    """
+    if not pid or isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if not st.pid_start_matches(pid, pid_start_time):
+        return False
+    kill_tree(pid, expected_start_time=pid_start_time)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1515,7 +1603,7 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
                     elapsed_s=int(max(0.0, t - started)),
                     detail="wall limit exceeded (detected on status read)",
                 )
-                _kill_worker(pid)
+                _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
                 try:
@@ -1524,7 +1612,7 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
                     pass
                 append_event_raw(run_dir, "failed", "wall_limit")
                 healed = True
-            elif pid is not None and not pid_alive(pid):
+            elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
                 status.update(
                     state="failed",
                     reason="crash",
@@ -1532,7 +1620,8 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
                     elapsed_s=int(max(0.0, t - started)),
                     detail="worker process is gone (detected on status read)",
                 )
-                _kill_worker(pid)
+                # Never signal a stale/reused pid.
+                _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", status)
                 try:
@@ -1664,8 +1753,17 @@ def start_run(
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code)."""
     if not task or not task.strip():
         raise UsageError("--task must be non-empty")
-    if wall_minutes <= 0:
-        raise UsageError("--wall-minutes must be > 0")
+    if isinstance(wall_minutes, bool):
+        raise UsageError("--wall-minutes must be a finite number > 0")
+    try:
+        wall_value = float(wall_minutes)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise UsageError("--wall-minutes must be a finite number > 0") from e
+    if not math.isfinite(wall_value) or wall_value <= 0:
+        raise UsageError("--wall-minutes must be a finite number > 0")
+    wall_seconds_float = wall_value * 60.0
+    if not math.isfinite(wall_seconds_float):
+        raise UsageError("--wall-minutes is too large")
     if group is not None:
         if not isinstance(group, str) or not group.strip():
             raise UsageError("--group must be non-empty")
@@ -1686,7 +1784,7 @@ def start_run(
                     status = recover_status(store, existing, notify=False)
                 if status is not None:
                     state = status.get("state", "running")
-                    nxt = f"agentkit run status {existing}" if state == "running" else f"agentkit run result {existing}"
+                    nxt = next_for(store, existing, {"state": state})
                     return {"run_id": existing, "state": state, "next": nxt}, 0
 
         repo_root, _ = resolve_repo(repo)
@@ -1705,7 +1803,7 @@ def start_run(
         run_dir = store.run_dir(run_id)
         worktree = store.worktree_dir(run_id)
         started_at = now()
-        wall_seconds = max(1, int(round(float(wall_minutes) * 60)))
+        wall_seconds = max(1, int(round(wall_seconds_float)))
         target = [x.strip() for x in (target_files or []) if x.strip()]
 
         try:
@@ -1724,7 +1822,7 @@ def start_run(
                 "worktree": str(worktree),
                 "base_sha": base_sha,
                 "base": base or "HEAD",
-                "wall_minutes": float(wall_minutes),
+                "wall_minutes": wall_value,
                 "wall_limit_s": wall_seconds,
                 "step_limit": DEFAULT_STEP_LIMIT,
                 "model": model or os.environ.get("AGENTKIT_MODEL") or "",
@@ -1764,6 +1862,10 @@ def start_run(
                 cur = read_json(run_dir / "status.json") or status
                 if cur.get("state") == "running":
                     cur["pid"] = proc.pid
+                    # Identity for safe kill: pid + kernel start time.  A
+                    # later kill refuses unless both still match, so a
+                    # recycled pid can never be SIGKILLed.
+                    cur["pid_start_time"] = st.process_start_time(proc.pid)
                     atomic_write_json(run_dir / "status.json", cur)
             guardian_cmd = [
                 sys.executable,
@@ -1784,7 +1886,11 @@ def start_run(
         except OSError as e:
             raise EnvError(f"cannot start run: {e}") from e
 
-        return {"run_id": run_id, "state": "running", "next": f"agentkit run status {run_id}"}, 0
+        return {
+            "run_id": run_id,
+            "state": "running",
+            "next": "agentkit run status " + shlex.quote(run_id) + st.runs_dir_flag(store.runs_dir),
+        }, 0
 
 
 def _new_run_id(store: RunStore) -> str:
@@ -1804,11 +1910,12 @@ def _new_run_id(store: RunStore) -> str:
 def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
     if not store.run_dir(run_id).is_dir():
         raise EnvError(f"unknown run: {run_id}")
-    status = recover_status(store, run_id) or {}
     cancelled = False
-    if status.get("state") == "running":
-        with run_lock(store.run_dir(run_id)):
-            status = read_json(store.run_dir(run_id) / "status.json") or {}
+    run_dir = store.run_dir(run_id)
+    current = read_json(run_dir / "status.json") or {}
+    if current.get("state") == "running":
+        with run_lock(run_dir):
+            status = read_json(run_dir / "status.json") or {}
             if status.get("state") == "running":
                 t = now()
                 started = float(status.get("started_at") or t)
@@ -1820,19 +1927,23 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                     detail="cancelled by manager",
                 )
                 pid = status.get("pid")
-                _kill_worker(pid)
-                _remove_recorded_container(store.run_dir(run_id))
-                atomic_write_json(store.run_dir(run_id) / "status.json", status)
+                # Verify pid identity before SIGKILL; a stale/reused pid is
+                # left untouched.  The run itself is still durably cancelled.
+                _kill_worker(pid, _status_pid_start(status))
+                _remove_recorded_container(run_dir)
+                atomic_write_json(run_dir / "status.json", status)
                 try:
                     duty.append_terminal_event(store, run_id, status=status, locked=True)
                 except Exception:
                     pass
-                append_event_raw(store.run_dir(run_id), "cancelled", "cancelled")
+                append_event_raw(run_dir, "cancelled", "cancelled")
                 cancelled = True
         # Hook after releasing the per-run lock (issue #59).
         if cancelled:
             _invoke_supervisor(store)
-    status = read_json(store.run_dir(run_id) / "status.json") or status
+    else:
+        status = recover_status(store, run_id) or current
+    status = read_json(run_dir / "status.json") or status
     view = status_view(store, run_id, status)
     return view, 0
 

@@ -35,6 +35,7 @@ Captured sealed-check output goes only to ``<run_dir>/sealed-check.log``
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -143,8 +144,8 @@ def write_state(run_dir: Path, state: dict) -> None:
     atomic_write_json(state_path(run_dir), out)
 
 
-def _next_command(run_id: str) -> str:
-    return f"agentkit run result {run_id}"
+def _next_command(run_id: str, runs_dir: Path | str | None = None) -> str:
+    return f"agentkit run result {shlex.quote(run_id)}" + st.runs_dir_flag(runs_dir)
 
 
 def _read_events(events_path: Path) -> list[dict]:
@@ -205,7 +206,7 @@ def _build_terminal_event(
         "kind": TERMINAL_KIND,
         "state": state,
         "reason": reason,
-        "next": _next_command(run_id),
+        "next": _next_command(run_id, store.runs_dir),
         "paths": {"status": status_path, "patch": patch_path},
         "diffstat": diffstat,
     }
@@ -575,15 +576,19 @@ def _load_queue_brief(
         raise ValueError(f"queue brief has invalid base: {path.name}")
     wall = data.get("wall_minutes")
     if wall is not None:
+        if isinstance(wall, bool):
+            raise ValueError(
+                f"queue brief has invalid wall_minutes: {path.name}"
+            )
         try:
             wall = float(wall)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:
             raise ValueError(
                 f"queue brief has invalid wall_minutes: {path.name}"
             ) from e
-        if wall <= 0:
+        if not math.isfinite(wall) or wall <= 0:
             raise ValueError(
-                f"queue brief wall_minutes must be > 0: {path.name}"
+                f"queue brief wall_minutes must be a finite number > 0: {path.name}"
             )
     q_run_id = data.get("run_id")
     if q_run_id is not None and not isinstance(q_run_id, str):
@@ -721,7 +726,13 @@ def _start_restart(store: RunStore, brief: dict, state: dict) -> str:
     key = brief.get("key")
     retry_key = f"{key}-retry1" if isinstance(key, str) and key else None
     wall_minutes = brief.get("wall_minutes")
-    if not isinstance(wall_minutes, (int, float)) or wall_minutes <= 0:
+    wall_ok = not isinstance(wall_minutes, bool) and isinstance(wall_minutes, (int, float))
+    if wall_ok:
+        try:
+            wall_ok = math.isfinite(float(wall_minutes)) and wall_minutes > 0
+        except (TypeError, ValueError, OverflowError):
+            wall_ok = False
+    if not wall_ok:
         wall_minutes = runner.DEFAULT_WALL_MINUTES
     model = brief.get("model")
     if not isinstance(model, str) or not model:
@@ -1208,7 +1219,7 @@ def _group_ack(
                 retry_count,
                 diffstat,
                 paths,
-                _next_command(run_dir.name),
+                _next_command(run_dir.name, run_dir.parent),
                 kind=kind,
             )
         )
@@ -1536,7 +1547,7 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     if not isinstance(diffstat, str):
         diffstat = event.get("diffstat") if isinstance(event.get("diffstat"), str) else ""
     paths = _paths_for(run_dir, event, status)
-    recommended_next = _next_command(run_id)
+    recommended_next = _next_command(run_id, store.runs_dir)
 
     actions: list[str] = []
     card_path: str | None = None

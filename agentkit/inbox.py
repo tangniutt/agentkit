@@ -15,6 +15,7 @@ silently.
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 from . import supervisor as duty
@@ -33,7 +34,7 @@ def _card_path(inbox_dir: Path, run_id: str) -> Path:
     return inbox_dir / f"{run_id}.json"
 
 
-def _card_view(run_id: str, card: dict) -> dict:
+def _card_view(run_id: str, card: dict, runs_dir: Path | str | None = None) -> dict:
     """Template-built projection: codes and paths only, never free text."""
     paths = card.get("paths")
     if isinstance(paths, dict):
@@ -48,7 +49,7 @@ def _card_view(run_id: str, card: dict) -> dict:
         kind = duty.TERMINAL_KIND
     recommended = card.get("recommended_next")
     if not isinstance(recommended, str) or not recommended:
-        recommended = duty._next_command(run_id)
+        recommended = duty._next_command(run_id, runs_dir)
     values = {
         "run_id": run_id,
         "kind": kind,
@@ -73,7 +74,7 @@ def list_cards(store: RunStore, inbox: str | Path | None = None) -> tuple[dict, 
             run_id = card.get("run_id")
             if not isinstance(run_id, str) or not run_id:
                 run_id = path.stem
-            cards.append(_card_view(run_id, card))
+            cards.append(_card_view(run_id, card, store.runs_dir))
     return {"cards": cards, "count": len(cards)}, 0
 
 
@@ -111,7 +112,7 @@ def ack_card(
         "run_id": run_id,
         "action": "ack" if existed else "noop",
         "next": "agentkit inbox list --runs-dir "
-        + str(store.runs_dir),
+        + shlex.quote(str(store.runs_dir)),
     }, 0
 
 
@@ -277,6 +278,6 @@ def shadow(
         "missing": missing,
         "count": len(missing),
         "patrol_count": len(patrol_ids),
-        "next": "agentkit supervise --once --runs-dir " + str(store.runs_dir),
+        "next": "agentkit supervise --once --runs-dir " + shlex.quote(str(store.runs_dir)),
     }
     return out, (1 if missing else 0)

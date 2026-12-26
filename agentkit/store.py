@@ -17,6 +17,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -73,6 +74,30 @@ def default_runs_dir(override: str | None = None) -> Path:
     if env:
         return Path(env).expanduser().resolve()
     return (Path.home() / ".agentkit" / "runs").resolve()
+
+
+def _home_runs_dir() -> Path:
+    """The built-in default runs dir, independent of AGENTKIT_RUNS_DIR."""
+    return (Path.home() / ".agentkit" / "runs").resolve()
+
+
+def runs_dir_flag(runs_dir: Path | str | None) -> str:
+    """Return a quoted `` --runs-dir D`` suffix when D is not the default.
+
+    Every manager-facing ``next`` command must be directly executable.  When
+    the run lives outside the built-in default runs dir (``--runs-dir`` or
+    ``AGENTKIT_RUNS_DIR``), a copy-pasted command without the flag would look
+    in the wrong place, so include it.
+    """
+    if runs_dir is None:
+        return ""
+    try:
+        resolved = Path(runs_dir).expanduser().resolve()
+    except OSError:
+        resolved = Path(runs_dir).expanduser()
+    if resolved == _home_runs_dir():
+        return ""
+    return " --runs-dir " + shlex.quote(str(resolved))
 
 
 def atomic_write_json(path: Path, obj: dict) -> None:
@@ -205,7 +230,7 @@ def try_run_lock(run_dir: Path):
 
 def pid_alive(pid: int | None) -> bool:
     """True if pid exists and is not a zombie."""
-    if not pid or not isinstance(pid, int) or pid <= 0:
+    if not pid or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     try:
         os.kill(pid, 0)
@@ -224,6 +249,47 @@ def pid_alive(pid: int | None) -> bool:
     except (OSError, IndexError):
         pass
     return True
+
+
+def process_start_time(pid: int | None) -> int | None:
+    """Return the kernel process start time for *pid* (Linux field 22).
+
+    ``/proc/<pid>/stat`` reports starttime in clock ticks since boot.  Together
+    with the pid it uniquely identifies a process incarnation, so a stale pid
+    reused by an unrelated process is never mistaken for our worker.
+    """
+    if not pid or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        # Field 2 (comm) may contain spaces/parens; split after the final ')'.
+        after_comm = stat.rsplit(")", 1)[1].split()
+        # after_comm[0] is field 3 (state); field 22 is index 19.
+        if len(after_comm) < 20:
+            return None
+        return int(after_comm[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def pid_start_matches(pid: int | None, expected_start_time: object) -> bool:
+    """True only when *pid* is alive and its start time matches the recorded one.
+
+    A missing/invalid expected start time fails closed: without identity we do
+    not SIGKILL a possibly recycled pid.
+    """
+    if not pid or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if expected_start_time is None or isinstance(expected_start_time, bool):
+        return False
+    try:
+        expected = int(expected_start_time)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not pid_alive(pid):
+        return False
+    current = process_start_time(pid)
+    return current is not None and current == expected
 
 
 def _descendants(root_pid: int) -> list[int]:
@@ -252,9 +318,22 @@ def _descendants(root_pid: int) -> list[int]:
     return out
 
 
-def kill_tree(pid: int | None, grace: float = 0.0) -> None:
-    """SIGKILL a process, its process group and all its descendants."""
+def kill_tree(
+    pid: int | None,
+    grace: float = 0.0,
+    *,
+    expected_start_time: object = None,
+) -> None:
+    """SIGKILL a process, its process group and all its descendants.
+
+    When *expected_start_time* is supplied the kill is refused unless the
+    live process's kernel start time matches it.  Callers that manage a
+    detached worker must pass the start time recorded in status.json so a
+    recycled pid can never be killed.
+    """
     if not pid or pid <= 0:
+        return
+    if expected_start_time is not None and not pid_start_matches(pid, expected_start_time):
         return
     targets = set(_descendants(pid))
     targets.add(pid)

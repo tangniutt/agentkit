@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -35,6 +36,17 @@ class _Parser(argparse.ArgumentParser):
         if status:
             raise UsageError((message or "").strip() or "invalid usage")
         raise SystemExit(0)
+
+
+def _finite_float(text: str) -> float:
+    """argparse type that rejects NaN/Infinity with a usage error, not a crash."""
+    try:
+        value = float(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be a number") from e
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("must be a finite number")
+    return value
 
 
 def emit(obj: dict) -> int:
@@ -66,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--task", required=True)
     s.add_argument("--key", default=None)
     s.add_argument("--base", default=None)
-    s.add_argument("--wall-minutes", type=float, default=runner.DEFAULT_WALL_MINUTES)
+    s.add_argument("--wall-minutes", type=_finite_float, default=runner.DEFAULT_WALL_MINUTES)
     s.add_argument("--model", default=None)
     s.add_argument("--target-files", default=None)
     s.add_argument(
@@ -138,6 +150,10 @@ def _store(ns) -> RunStore:
     return RunStore(runs_dir)
 
 
+def _run_list_next(store: RunStore) -> str:
+    return "agentkit run list" + st.runs_dir_flag(store.runs_dir)
+
+
 def cmd_run_start(ns) -> int:
     store = _store(ns)
     target_files = None
@@ -165,10 +181,10 @@ def cmd_run_start(ns) -> int:
 def cmd_run_status(ns) -> int:
     store = _store(ns)
     if not store.run_dir(ns.run_id).is_dir():
-        return env_fail(f"unknown run: {ns.run_id}")
+        return env_fail(f"unknown run: {ns.run_id}", next_cmd=_run_list_next(store))
     status = runner.recover_status(store, ns.run_id)
     if status is None:
-        return env_fail(f"run {ns.run_id} has no status.json")
+        return env_fail(f"run {ns.run_id} has no status.json", next_cmd=_run_list_next(store))
     view = runner.status_view(store, ns.run_id, status)
     line = runner.one_line(view)
     if len(line) > 800:
@@ -185,18 +201,21 @@ def cmd_run_result(ns) -> int:
     store = _store(ns)
     run_dir = store.run_dir(ns.run_id)
     if not run_dir.is_dir():
-        return env_fail(f"unknown run: {ns.run_id}")
+        return env_fail(f"unknown run: {ns.run_id}", next_cmd=_run_list_next(store))
     status = runner.recover_status(store, ns.run_id)
     if status is None:
-        return env_fail(f"run {ns.run_id} has no status.json")
+        return env_fail(f"run {ns.run_id} has no status.json", next_cmd=_run_list_next(store))
     state = status.get("state")
     if state == "running":
-        emit({"run_id": ns.run_id, "state": "running", "next": f"agentkit run status {ns.run_id}"})
+        emit({"run_id": ns.run_id, "state": "running", "next": runner.next_for(store, ns.run_id, status)})
         return OK
     if state == "done":
         patch = run_dir / "patch.diff"
         if not patch.is_file():
-            return env_fail(f"run {ns.run_id} is done but patch.diff is missing")
+            return env_fail(
+                f"run {ns.run_id} is done but patch.diff is missing",
+                next_cmd=runner.next_for(store, ns.run_id, status),
+            )
         brief = read_json(run_dir / "brief.json") or {}
         emit(
             {
@@ -212,22 +231,10 @@ def cmd_run_result(ns) -> int:
     # failed
     brief = read_json(run_dir / "brief.json") or {}
     reason = status.get("reason") or "crash"
-    extra = ""
     if brief.get("repo"):
-        extra = f"--repo {shlex.quote(str(brief['repo']))} --task \"$(jq -r .task {shlex.quote(str(run_dir / 'brief.json'))})\""
-        if brief.get("model"):
-            extra += f" --model {shlex.quote(str(brief['model']))}"
-        if brief.get("wall_limit_s"):
-            extra += f" --wall-minutes {max(1, int(round(int(brief['wall_limit_s']) / 60)))}"
-        if brief.get("target_files"):
-            extra += " --target-files " + shlex.quote(",".join(brief["target_files"]))
-        if brief.get("environment"):
-            extra += " --environment " + shlex.quote(
-                json.dumps(brief["environment"], separators=(",", ":"), sort_keys=True)
-            )
-        nxt = f"agentkit run start {extra}"
+        nxt = runner.retry_command(str(brief["repo"]), run_dir)
     else:
-        nxt = "agentkit run list"
+        nxt = _run_list_next(store)
     out = runner.status_view(store, ns.run_id, status)
     out["state"] = "failed"
     out["reason"] = reason
@@ -445,9 +452,15 @@ def main(argv: list[str] | None = None) -> int:
         except UsageError as e:
             return usage_fail(str(e))
         except EnvError as e:
-            return env_fail(str(e), reason=e.reason)
+            next_cmd = "agentkit run list"
+            if hasattr(ns, "runs_dir") or hasattr(ns, "root_runs_dir"):
+                next_cmd = _run_list_next(_store(ns))
+            return env_fail(str(e), reason=e.reason, next_cmd=next_cmd)
         except OSError as e:
-            return env_fail(str(e))
+            next_cmd = "agentkit run list"
+            if hasattr(ns, "runs_dir") or hasattr(ns, "root_runs_dir"):
+                next_cmd = _run_list_next(_store(ns))
+            return env_fail(str(e), next_cmd=next_cmd)
     except UsageError as e:
         return usage_fail(str(e))
     except SystemExit as e:

@@ -333,10 +333,82 @@ def write_static(runs_dir: str | Path, out: str | Path) -> tuple[dict, int]:
     }, 0
 
 
-def _make_handler(runs_dir: str | Path, live: bool):
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _normalize_host_header(raw: str | None) -> str | None:
+    """Extract a normalized hostname from an HTTP Host header.
+
+    Returns None for malformed authority values (userinfo, paths, bad port,
+    multiple colons without IPv6 brackets).  Ports are syntactically checked
+    but not compared, since DNS rebinding is a hostname-confusion attack.
+    """
+    if not isinstance(raw, str):
+        return None
+    host = raw.strip()
+    if not host:
+        return None
+    if any(ch.isspace() for ch in host) or any(ch in host for ch in "/\\@"):
+        return None
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return None
+        name = host[1:end]
+        rest = host[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port = rest[1:]
+            if not port.isdigit():
+                return None
+    else:
+        if host.count(":") > 1:
+            return None
+        if ":" in host:
+            name, port = host.split(":", 1)
+            if not port.isdigit():
+                return None
+        else:
+            name = host
+    name = name.strip().lower().rstrip(".")
+    return name or None
+
+
+def _allowed_hostnames(bind_host: str) -> set[str]:
+    """Hostnames accepted by the live dashboard for a given bind address.
+
+    DNS rebinding relies on a browser sending the attacker's domain as Host
+    while resolving it to 127.0.0.1.  Accepting only loopback names and the
+    explicitly bound host defeats that.
+    """
+    allowed = set(_LOOPBACK_HOSTS)
+    raw = (bind_host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    raw = raw.lower().rstrip(".")
+    if raw and raw not in ("0.0.0.0", "::"):
+        allowed.add(raw)
+    else:
+        # Explicit wildcard bind: also permit the machine's own names.
+        try:
+            allowed.add(socket.gethostname().lower().rstrip("."))
+            allowed.add(socket.getfqdn().lower().rstrip("."))
+        except OSError:
+            pass
+    return {name for name in allowed if name}
+
+
+def _make_handler(
+    runs_dir: str | Path,
+    live: bool,
+    *,
+    allowed_hosts: set[str] | None = None,
+):
     from http.server import BaseHTTPRequestHandler
 
     root = str(Path(runs_dir).expanduser().resolve())
+    allowed = set(allowed_hosts or _allowed_hostnames("127.0.0.1"))
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status: int, content_type: str, body: bytes) -> None:
@@ -351,7 +423,20 @@ def _make_handler(runs_dir: str | Path, live: bool):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
+        def _host_ok(self) -> bool:
+            hostname = _normalize_host_header(self.headers.get("Host"))
+            if hostname is not None and hostname in allowed:
+                return True
+            self._send(
+                403,
+                "application/json; charset=utf-8",
+                b'{"error":"forbidden_host"}',
+            )
+            return False
+
         def do_GET(self):  # noqa: N802
+            if not self._host_ok():
+                return
             path = self.path.split("?", 1)[0]
             if path == "/":
                 state = collect_state(root)
@@ -394,7 +479,11 @@ def serve_runs(
     from http.server import ThreadingHTTPServer
 
     chosen = choose_port(port)
-    server = ThreadingHTTPServer((host, chosen), _make_handler(runs_dir, live=True))
+    allowed_hosts = _allowed_hostnames(host)
+    server = ThreadingHTTPServer(
+        (host, chosen),
+        _make_handler(runs_dir, live=True, allowed_hosts=allowed_hosts),
+    )
     bound_host, bound_port = server.server_address[:2]
     # The one-line JSON marker goes to stderr so stdout remains clean for the
     # installed `agentkit` console script (which wraps main() in sys.exit).
