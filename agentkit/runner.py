@@ -1683,15 +1683,26 @@ def _kill_worker(pid: int | None, pid_start_time: object = None) -> bool:
 DUTY_SETTLE_WAIT_S = 1.5
 
 
-def _wait_duty_settled(run_dir: Path, timeout: float = DUTY_SETTLE_WAIT_S) -> None:
-    """Bounded wait for a terminal run's supervisor-state to record acked_id."""
+def _wait_duty_settled(
+    run_dir: Path,
+    timeout: float = DUTY_SETTLE_WAIT_S,
+    *,
+    deadline: float | None = None,
+) -> None:
+    """Bounded wait for a terminal run's supervisor-state to record acked_id.
+
+    ``deadline`` (a ``time.monotonic()`` value) lets ``run list`` share one
+    total settle budget across every unacked terminal run instead of paying a
+    per-run wait.
+    """
     try:
         state = read_json(run_dir / "supervisor-state.json")
     except OSError:
         state = None
     if isinstance(state, dict) and state.get("acked_id"):
         return
-    deadline = time.monotonic() + max(0.0, timeout)
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, timeout)
     while time.monotonic() < deadline:
         time.sleep(0.05)
         state = read_json(run_dir / "supervisor-state.json")
@@ -1699,7 +1710,13 @@ def _wait_duty_settled(run_dir: Path, timeout: float = DUTY_SETTLE_WAIT_S) -> No
             return
 
 
-def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict | None:
+def recover_status(
+    store: RunStore,
+    run_id: str,
+    *,
+    notify: bool = True,
+    duty_deadline: float | None = None,
+) -> dict | None:
     run_dir = store.run_dir(run_id)
     healed = False
     with run_lock(run_dir):
@@ -1772,8 +1789,9 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
     if status.get("state") in ("done", "failed"):
         # Bounded courtesy wait (never the old 30 s lock block): a manager that
         # polls `run status` right after the transition usually observes the
-        # deterministic duty action already settled.
-        _wait_duty_settled(run_dir)
+        # deterministic duty action already settled.  A caller supplying a
+        # shared deadline (run list) gets one total budget, not one per run.
+        _wait_duty_settled(run_dir, deadline=duty_deadline)
     return status
 
 
@@ -1870,6 +1888,9 @@ def start_run(
     environment_class: str | None = None,
     stub_transcript: str | None = None,
     group: str | None = None,
+    sealed_checks: dict | None = None,
+    queue_claim: dict | None = None,
+    sealed_source_queue: str | None = None,
 ) -> tuple[dict, int]:
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code)."""
     if not task or not task.strip():
@@ -1956,6 +1977,15 @@ def start_run(
             }
             if group:
                 brief["group"] = group
+            if isinstance(sealed_checks, dict):
+                # A full queue brief may carry manager-sealed acceptance checks;
+                # the spec travels with the run so its completion is gated even
+                # after the queue item is consumed at launch.
+                brief["sealed_checks"] = sealed_checks
+            if isinstance(queue_claim, dict):
+                brief["queue_claim"] = queue_claim
+            if isinstance(sealed_source_queue, str) and sealed_source_queue:
+                brief["sealed_source_queue"] = sealed_source_queue
             if env_spec:
                 brief["environment"] = env_spec
             atomic_write_json(run_dir / "brief.json", brief)

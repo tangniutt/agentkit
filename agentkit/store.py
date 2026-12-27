@@ -405,6 +405,24 @@ def _brief_identity_matches(
     return True
 
 
+def _worktree_sealed_spec(spec: object) -> bool:
+    """True for a structurally valid sealed check that needs the worktree."""
+    if not isinstance(spec, dict) or spec.get("cwd") != "worktree":
+        return False
+    cmd = spec.get("cmd")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+        return False
+    timeout = spec.get("timeout_s")
+    if isinstance(timeout, bool):
+        return False
+    if not isinstance(timeout, (int, float)):
+        return False
+    try:
+        return float(timeout) > 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 class RunStore:
     def __init__(self, runs_dir: Path | str | None = None):
         self.runs_dir = default_runs_dir(str(runs_dir) if runs_dir else None)
@@ -531,31 +549,63 @@ class RunStore:
         return removed
 
     def _sealed_check_may_need_worktree(self, run_id: str) -> bool:
-        """True when this terminal run may still need its worktree.
+        """True when a terminal run still has a real pending worktree check.
 
-        A ``cwd:"worktree"`` sealed check runs from the supervisor after the run
-        is terminal.  Deleting the worktree first (janitor runs inside every
-        ``start_run`` — including the supervisor's own queue/restart launches)
-        makes the check fail on a correct patch.  Keep the worktree while the
-        run's duty has not settled (no acked duty state) or while a queue item
-        still references it (the queue item carries the sealed spec).
+        A ``cwd:"worktree"`` sealed check runs from the supervisor after the
+        run is terminal.  The worktree must be kept while such a check is
+        genuinely pending, but not forever:
+
+          * once the run's duty is acked (``acked_id``), the verdict/intent is
+            durable and the worktree is no longer needed — even if a stranded
+            queue item still names the run (issue #64);
+          * an unacked run with no matching ``cwd:"worktree"`` sealed item (or
+            a malformed/stranded one) does not pin its worktree forever;
+          * an inherited sealed spec stored on the run's own brief (full queue
+            brief or restarted run) is honoured while the run is unacked.
         """
         rd = self.run_dir(run_id)
         state = read_json(rd / "supervisor-state.json")
-        if not (isinstance(state, dict) and state.get("acked_id")):
+        if isinstance(state, dict) and state.get("acked_id"):
+            return False
+
+        brief = read_json(rd / "brief.json")
+        if not isinstance(brief, dict):
+            brief = {}
+
+        own_spec = brief.get("sealed_checks")
+        if _worktree_sealed_spec(own_spec):
             return True
+
         qdir = self.runs_dir / "queue"
         try:
             entries = list(qdir.iterdir()) if qdir.is_dir() else []
         except OSError:
             entries = []
+        brief_key = brief.get("key")
         for p in entries:
             if not p.is_file() or p.is_symlink() or p.suffix != ".json":
                 continue
             data = read_json(p)
             if not isinstance(data, dict):
                 continue
+            # Full briefs are for future runs, not this terminal run.
+            if (
+                isinstance(data.get("repo"), str)
+                and data.get("repo", "").strip()
+                and isinstance(data.get("task"), str)
+                and data.get("task", "").strip()
+            ):
+                continue
+            if not _worktree_sealed_spec(data.get("sealed_checks")):
+                continue
             if data.get("run_id") == run_id:
+                return True
+            if (
+                data.get("run_id") is None
+                and isinstance(data.get("key"), str)
+                and isinstance(brief_key, str)
+                and data.get("key") == brief_key
+            ):
                 return True
         return False
 

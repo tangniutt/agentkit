@@ -113,8 +113,9 @@ run (`restart_used`) that finishes `done` behaves like any done run: it chains
 the queue and records a card. A queue item that cannot be launched (malformed
 or unlaunchable) is skipped so the next candidate is tried and the sealed
 verdict of the draining run is still written. The janitor keeps the worktree of
-a terminal run until its supervisor duty is settled (a `cwd:"worktree"` sealed
-check may still need it).
+a terminal run only while a real `cwd:"worktree"` sealed check is still
+pending; once duty is acked (or no such check exists) it is reclaimed, so
+never-acked runs and stranded sealed items do not pin worktrees forever.
 
 `supervise --once` also reconciles missed terminal events: if `status.json` is
 terminal but `events.jsonl` is missing, corrupt, or truncated, a terminal event
@@ -131,7 +132,13 @@ the timer and writes only the captured tail (<=2000 chars) to
 `<run_dir>/sealed-check.log`. Exit 0 records a `sealed_pass` card and chains
 the next queue brief; nonzero or timeout records a `sealed_fail` card with
 `sealed_check_failed` / `sealed_check_timeout` and does not chain. Cards carry
-codes and paths only, and a re-run is a no-op once the event is acked.
+codes and paths only, and a re-run is a no-op once the event is acked. A full
+queue brief (`key`,`repo`,`task`) may also include `sealed_checks`: it is
+launched normally, the spec travels on the launched run's brief, and that
+run's completion is gated on the check. Queue deletion and chaining are
+intent-first: the launch/verdict intent is written to `supervisor-state.json`
+before a queue item is unlinked, so a SIGKILL at any point resumes without
+launching a following item.
 
 Best-of-N grouping: a queue item (and `run start --group <id>`) may carry an
 optional `group`; runs launched from it carry `group` in `status.json`. In
