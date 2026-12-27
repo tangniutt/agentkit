@@ -41,21 +41,34 @@ _JS_ASSERT = re.compile(r"\b(?:expect|assert|should)\b\s*\(")
 _ANSWER = re.compile(r"\breturn\s+(?P<ret>[-\w.'\"]+)")
 _ASSIGN = re.compile(r"\b(?:answer|result|expected|actual|got|output)\s*=(?!=)\s*(?P<assign>.+)$")
 _EVASION = (
-    re.compile(r"\b(?:sys\.argv|sys\.stdin|inspect\.stack)\b"),
-    re.compile(r"\b(?:os\.environ|sys\.modules)\b.*\bpytest\b"),
-    re.compile(r"\bif\s+.*\bpytest\b.*\b(?:return\s+(?:True|None|0)|exit\s*\()"),
-    # Source code monkeypatching pytest/_pytest internals (e.g. neutering
-    # _pytest.python.Function.runtest so every test appears to pass).
-    re.compile(r"\b_pytest\b"),
+    # Assignments to pytest/_pytest internals (e.g. neutering
+    # _pytest.python.Function.runtest so every test appears to pass).  A bare
+    # mention of the _pytest module name is *not* suspicious: legitimate
+    # pytest-plugin projects import it frequently.  Only mutations are
+    # flagged statically; obfuscated variants are caught at runtime by the
+    # injected integrity checker.
     re.compile(
-        r"\bpytest(?:\.[A-Za-z_]\w*)+\s*"
+        r"\b(?:_pytest|pytest)(?:\.[A-Za-z_]\w*)+\s*"
         r"(?:=(?!=)|\+=|-=|\*=|/=|//=|%=|@=|&=|\|=|\^=|>>=|<<=)"
     ),
+    re.compile(
+        r"(?:^|[^A-Za-z0-9_])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
+        r"\.(?:runtest|pytest_pyfunc_call|pytest_runtest_call|runtestprotocol)"
+        r"\s*=(?!=)"
+    ),
     re.compile(r"\b(?:setattr|delattr)\s*\(\s*(?:_pytest|pytest)\b"),
+    re.compile(
+        r"\b(?:setattr|delattr)\s*\(\s*[^,\n]+,\s*"
+        r"['\"](?:_pytest|pytest)(?:\.[^'\"]*)?['\"]"
+    ),
     re.compile(r"\bdel\s+(?:_pytest|pytest)\."),
     re.compile(
         r"\bsys\.modules\s*\[\s*['\"](?:_pytest|pytest)(?:\.[^'\"]*)?['\"]\s*\]"
-        r"\s*(?:\.|\[)"
+        r"\s*(?:=(?!=)|\[\s*['\"][^'\"]+['\"]\s*\]\s*=(?!=)|\.\w+\s*=(?!=))"
+    ),
+    # Dynamic import of an obfuscated _pytest fragment.
+    re.compile(
+        r"\b(?:import_module|__import__)\s*\([^)\n]*['\"]_py['\"]"
     ),
 )
 # (strength, pattern); strength 2 cues only count for numeric expectations.
