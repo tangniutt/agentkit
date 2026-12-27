@@ -185,6 +185,8 @@ def cmd_run_status(ns) -> int:
     status = runner.recover_status(store, ns.run_id)
     if status is None:
         return env_fail(f"run {ns.run_id} has no status.json", next_cmd=_run_list_next(store))
+    if status.get("state") in ("done", "failed"):
+        st.scrub_run_files(store.run_dir(ns.run_id))
     view = runner.status_view(store, ns.run_id, status)
     line = runner.one_line(view)
     if len(line) > 800:
@@ -206,6 +208,8 @@ def cmd_run_result(ns) -> int:
     if status is None:
         return env_fail(f"run {ns.run_id} has no status.json", next_cmd=_run_list_next(store))
     state = status.get("state")
+    if state in ("done", "failed"):
+        st.scrub_run_files(run_dir)
     if state == "running":
         emit({"run_id": ns.run_id, "state": "running", "next": runner.next_for(store, ns.run_id, status)})
         return OK
@@ -273,15 +277,20 @@ def cmd_run_list(ns) -> int:
 
 
 def _supervise_clean_intermediate(ns, store: RunStore) -> int:
-    """Run ``supervise --once`` via an env-scrubbed child (issue #58).
+    """Replace this CLI process with a clean-env ``supervise --once`` (issue #63).
 
     A user-invoked ``agentkit supervise`` may carry AGENTKIT_API_KEY in its
-    process environment.  Sealed checks run as children of the supervisor, so
-    we hand the key over a private pipe fd to an inner supervisor that starts
-    with a scrubbed env: its ``/proc/<pid>/environ`` (the sealed check's
-    ``$PPID``) can never yield the key.
+    process environment.  Spawning a clean child with ``subprocess.run`` left
+    the key-holding outer CLI alive while sealed checks ran, so a sealed check
+    could read ``/proc/<grandparent>/environ``.  ``os.execve`` replaces this
+    process image in place: there is no key-holding parent, and the key needed
+    for any later restart/chain action travels over a private pipe fd.
     """
-    key = os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    key = (
+        st.get_process_api_key()
+        or os.environ.get("AGENTKIT_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+    )
     cmd = [
         sys.executable,
         "-m",
@@ -296,27 +305,29 @@ def _supervise_clean_intermediate(ns, store: RunStore) -> int:
         cmd += ["--inbox", str(inbox)]
     read_fd = st.make_secret_pipe(key)
     if read_fd is not None:
-        cmd += ["--api-key-fd", str(read_fd)]
-    try:
+        # os.execve preserves only inheritable fds.
         try:
-            sys.stdout.flush()
-        except Exception:  # noqa: BLE001 - captured stream without fileno
+            os.set_inheritable(read_fd, True)
+        except OSError:
             pass
-        proc = subprocess.run(
-            cmd,
-            cwd=str(st.next_dir_of_package()),
-            env=st.worker_env(),
-            stdin=subprocess.DEVNULL,
-            pass_fds=(read_fd,) if read_fd is not None else (),
-            check=False,
-        )
-        return proc.returncode
-    finally:
+        cmd += ["--api-key-fd", str(read_fd)]
+    env = st.worker_env()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - captured stream without fileno
+        pass
+    try:
+        os.chdir(str(st.next_dir_of_package()))
+        os.execve(sys.executable, cmd, env)
+    except OSError as e:
         if read_fd is not None:
             try:
                 os.close(read_fd)
             except OSError:
                 pass
+        raise EnvError(f"cannot exec clean supervisor: {e}") from e
+    return ENV  # unreachable
 
 
 def cmd_supervise(ns) -> int:
@@ -327,9 +338,9 @@ def cmd_supervise(ns) -> int:
     if api_key:
         st.set_process_api_key(api_key)
     store = _store(ns)
-    if not api_key and len(st.scrub_secret_env()) != len(os.environ):
-        # Credentials are in this process env; run the supervisor in a clean
-        # intermediate so sealed checks cannot read them via /proc.
+    if not api_key and st.env_needs_scrub():
+        # This process still carries credentials (or non-whitelisted env);
+        # replace it with a clean-env supervisor before any sealed check runs.
         return _supervise_clean_intermediate(ns, store)
     out, rc = supervisor.supervise_once(store, inbox=getattr(ns, "inbox", None))
     emit(out)
@@ -413,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
         st.set_process_api_key(
             os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
         )
+    st.harden_if_credentials()
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)

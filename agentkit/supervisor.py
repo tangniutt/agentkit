@@ -39,6 +39,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -169,7 +170,8 @@ def _read_events(events_path: Path) -> list[dict]:
 
 def _append_event_line(events_path: Path, event: dict) -> None:
     events_path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n"
+    safe_event = st.redact_value(event)
+    data = json.dumps(safe_event, separators=(",", ":"), ensure_ascii=False) + "\n"
     with open(events_path, "a", encoding="utf-8") as f:
         f.write(data)
         f.flush()
@@ -287,7 +289,14 @@ def _supervisor_subprocess_env(env: dict[str, str] | None = None) -> dict[str, s
                 continue
             if upper.startswith("AGENTKIT_"):
                 base[key] = value
-    return st.worker_env(base)
+    extra_allow: set[str] = set()
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        extra_allow.update(
+            k
+            for k in base
+            if k.startswith("FAKE_DOCKER_") and not st.is_secret_env_name(k)
+        )
+    return st.worker_env(base, extra_allow=extra_allow)
 
 
 def invoke_supervisor(
@@ -295,6 +304,7 @@ def invoke_supervisor(
     env: dict[str, str] | None = None,
     *,
     api_key: str | None = None,
+    api_key_fd: int | None = None,
     wait_s: float | None = None,
 ) -> None:
     """Best-effort terminal hook: never fail (or block forever on) its caller.
@@ -319,7 +329,7 @@ def invoke_supervisor(
             "--runs-dir",
             str(store.runs_dir),
         ]
-        read_fd = st.make_secret_pipe(api_key)
+        read_fd = api_key_fd if api_key_fd is not None else st.make_secret_pipe(api_key)
         if read_fd is not None:
             cmd += ["--api-key-fd", str(read_fd)]
         proc: subprocess.Popen | None = None
@@ -502,6 +512,7 @@ def _write_card(
         "paths": dict(paths),
         "recommended_next": recommended_next,
     }
+    card = st.redact_value(card)
     atomic_write_json(card_path, card)
     return card_path
 
@@ -688,30 +699,56 @@ def _run_sealed_check(
     timed_out = False
     returncode: int | None = None
     output: bytes = b""
+    # Execute the sealed command through a tiny clean bridge (minimal env,
+    # fresh exec => dumpable=1, no key).  The bridge stays the sealed check's
+    # direct parent, is never key-holding, and keeps the key-holding
+    # supervisor (dumpable=0) out of /proc/<ppid>/environ reads.  The bridge
+    # is a session leader; timeout kills the whole process group.
+    bridge_code = (
+        "import subprocess, sys\n"
+        "raise SystemExit(subprocess.call(sys.argv[1:]))\n"
+    )
+    bridge_cmd = [sys.executable, "-c", bridge_code, *cmd]
+    proc: subprocess.Popen | None = None
     try:
-        proc = subprocess.run(
-            cmd,
+        proc = subprocess.Popen(
+            bridge_cmd,
             cwd=str(cwd),
             env=st.minimal_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
         )
-        returncode = int(proc.returncode)
-        output = proc.stdout or b""
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        output = (e.stdout or b"") if isinstance(e.stdout, bytes) else str(e.stdout or "").encode("utf-8", errors="replace")
-        if e.stderr:
-            err = e.stderr if isinstance(e.stderr, bytes) else str(e.stderr).encode("utf-8", errors="replace")
-            output += err
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            timed_out = True
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            try:
+                rest, _ = proc.communicate(timeout=5)
+                if rest:
+                    output = (output or b"") + rest
+            except subprocess.TimeoutExpired:
+                pass
+            if not output and e.stdout:
+                output = e.stdout if isinstance(e.stdout, bytes) else str(e.stdout).encode("utf-8", errors="replace")
+            if e.stderr:
+                err = e.stderr if isinstance(e.stderr, bytes) else str(e.stderr).encode("utf-8", errors="replace")
+                output = (output or b"") + err
+        returncode = int(proc.returncode) if proc.returncode is not None else None
     except (OSError, ValueError):
         return False, SEALED_CHECK_FAILED_REASON, None
 
     try:
-        log_path.write_text(_tail_text(output), encoding="utf-8")
+        log_path.write_text(st.redact_text(_tail_text(output)), encoding="utf-8")
     except OSError:
         pass
     if timed_out:
@@ -1851,6 +1888,7 @@ def supervise_once(
         st.set_process_api_key(
             os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
         )
+    st.harden_if_credentials()
     if inbox:
         inbox_dir = Path(inbox).expanduser().resolve()
     else:

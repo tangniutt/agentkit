@@ -19,7 +19,7 @@ import shlex
 from pathlib import Path
 
 from . import supervisor as duty
-from .store import EnvError, RunStore, read_json
+from .store import EnvError, RunStore, read_json, redact_value
 
 CARD_FIELDS = ("run_id", "kind", "reason", "paths", "recommended_next")
 
@@ -71,6 +71,7 @@ def list_cards(store: RunStore, inbox: str | Path | None = None) -> tuple[dict, 
             card = read_json(path)
             if not isinstance(card, dict):
                 continue
+            card = redact_value(card)
             run_id = card.get("run_id")
             if not isinstance(run_id, str) or not run_id:
                 run_id = path.stem
