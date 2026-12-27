@@ -10,15 +10,18 @@ paths.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
@@ -26,6 +29,10 @@ from pathlib import Path, PurePosixPath
 _SECRET_EXACT = {"API_KEY", "TOKEN", "SECRET"}
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
 _GIT_TIMEOUT_S = 300
+
+# Collection gets its own bounded timeout, derived from the check budget by
+# default and overridable by callers/environment.  It must never be infinite.
+_COLLECTION_TIMEOUT_ENV = "AGENTKIT_ACCEPT_COLLECTION_TIMEOUT"
 
 # Pytest control variables are never forwarded from the caller to a check.
 # In particular, PYTEST_ADDOPTS must not carry a JUnit report path: a worker
@@ -572,11 +579,15 @@ def _prepare_logs_dir(patch_file: Path) -> Path:
         return Path(tempfile.mkdtemp(prefix="agentkit-accept-logs-"))
 
 
-def _junit_failed_text(text: str, allow_skips: bool = False) -> bool:
+def _junit_failed_text(
+    text: str, allow_skips: bool = False, allow_xfails: bool = True
+) -> bool:
     """Return True when JUnit XML text is missing, malformed, empty, or not clean.
 
-    A report with zero tests, any skipped test (unless explicitly allowed), or
-    any failure/error is a failure.  Missing or malformed reports fail closed.
+    A report with zero tests, any unexpected skip, any failure/error, or a
+    forbidden xfail is a failure.  Missing or malformed reports fail closed.
+    xfail outcomes are counted separately from ordinary skips: a legitimate
+    expected-failure project should not look like an unexecuted test.
     """
     if not text or not text.strip():
         return True
@@ -592,7 +603,7 @@ def _junit_failed_text(text: str, allow_skips: bool = False) -> bool:
         return True
 
     total_tests = 0
-    total_skipped = 0
+    total_skipped_attr = 0
     total_failed = 0
     saw_tests_attr = False
 
@@ -611,17 +622,25 @@ def _junit_failed_text(text: str, allow_skips: bool = False) -> bool:
                 saw_tests_attr = True
                 total_tests += value
             elif attr == "skipped":
-                total_skipped += value
+                total_skipped_attr += value
             else:
                 total_failed += value
 
     cases = list(root.iter("testcase"))
+    case_failed = 0
+    case_skipped_children = 0
+    case_xfail = 0
     for case in cases:
         if case.find("failure") is not None or case.find("error") is not None:
-            total_failed += 1
-        if case.find("skipped") is not None:
-            total_skipped += 1
+            case_failed += 1
+            continue
+        skipped_node = case.find("skipped")
+        if skipped_node is not None:
+            case_skipped_children += 1
+            if skipped_node.attrib.get("type") == "pytest.xfail":
+                case_xfail += 1
 
+    total_failed = max(total_failed, case_failed)
     if not saw_tests_attr:
         total_tests = sum(
             1
@@ -632,29 +651,41 @@ def _junit_failed_text(text: str, allow_skips: bool = False) -> bool:
         return True
     if total_failed > 0:
         return True
-    if total_skipped > 0 and not allow_skips:
+    # xfail testcases are represented as <skipped type="pytest.xfail">.  Any
+    # remaining skipped count (including suite attributes without a matching
+    # testcase child) is an ordinary skip and stays fail-closed by default.
+    case_skip = max(0, case_skipped_children - case_xfail)
+    unattributed_skips = max(0, total_skipped_attr - case_skipped_children)
+    effective_skips = case_skip + unattributed_skips
+    if case_xfail > 0 and not allow_xfails:
+        return True
+    if effective_skips > 0 and not allow_skips:
         return True
     return False
 
 
 def _junit_failed(
-    junit_path: Path, allow_skips: bool = False, **kwargs: bool
+    junit_path: Path,
+    allow_skips: bool = False,
+    **kwargs: bool,
 ) -> bool:
     """Return whether a JUnit report is missing, malformed, empty, or failed.
 
     ``True`` also covers a missing/unreadable/unparseable report so a patch
     cannot suppress evidence by deleting or corrupting it.  ``allow_skipped``
-    is accepted as an alias for ``allow_skips``.
+    is accepted as an alias for ``allow_skips`` and ``allow_xfails`` controls
+    expected-failure outcomes separately.
     """
     if "allow_skipped" in kwargs:
         allow_skips = bool(kwargs.pop("allow_skipped"))
+    allow_xfails = bool(kwargs.pop("allow_xfails", True))
     if kwargs:
         raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
     try:
         text = Path(junit_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return True
-    return _junit_failed_text(text, allow_skips=allow_skips)
+    return _junit_failed_text(text, allow_skips=allow_skips, allow_xfails=allow_xfails)
 
 
 def _junit_passed_records(text: str) -> list[dict]:
@@ -667,10 +698,16 @@ def _junit_passed_records(text: str) -> list[dict]:
     for case in root.iter("testcase"):
         if case.find("failure") is not None or case.find("error") is not None:
             status = "failed"
-        elif case.find("skipped") is not None:
-            status = "skipped"
         else:
-            status = "passed"
+            skipped_node = case.find("skipped")
+            if skipped_node is not None:
+                status = (
+                    "xfail"
+                    if skipped_node.attrib.get("type") == "pytest.xfail"
+                    else "skipped"
+                )
+            else:
+                status = "passed"
         records.append(
             {
                 "classname": case.attrib.get("classname", ""),
@@ -706,88 +743,31 @@ def _record_matches_nodeid(record: dict, nodeid: str) -> bool:
     return bool(rec_class and rec_class.endswith("." + want_class))
 
 
-def _junit_missing_expected(text: str, expected_ids: set[str]) -> list[str]:
-    """Return expected node ids that lack a passed JUnit record."""
+def _junit_missing_expected(
+    text: str,
+    expected_ids: set[str],
+    allow_skips: bool = False,
+    allow_xfails: bool = True,
+) -> list[str]:
+    """Return expected node ids that lack an acceptable JUnit record.
+
+    A skipped or xfailed test is still evidence that the expected item was
+    present, but only when the caller explicitly allows that outcome (xfail is
+    allowed by default; ordinary skips are fail-closed).
+    """
     if not expected_ids:
         return ["<no expected tests collected>"]
-    passed = [r for r in _junit_passed_records(text) if r["status"] == "passed"]
+    accepted = {"passed"}
+    if allow_skips:
+        accepted.add("skipped")
+    if allow_xfails:
+        accepted.add("xfail")
+    records = [r for r in _junit_passed_records(text) if r["status"] in accepted]
     missing: list[str] = []
     for nodeid in sorted(expected_ids):
-        if not any(_record_matches_nodeid(rec, nodeid) for rec in passed):
+        if not any(_record_matches_nodeid(rec, nodeid) for rec in records):
             missing.append(nodeid)
     return missing
-
-
-def _open_report_fd() -> int:
-    """Create an unlinked temp report file and return its fd.
-
-    The path is removed immediately, so the check process has no filesystem
-    path it can discover or overwrite; the injected pytest plugin writes via
-    ``/proc/self/fd/<fd>``.
-    """
-    fd, path = tempfile.mkstemp(prefix="agentkit-accept-junit-")
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-    return fd
-
-
-def _read_report_fd(fd: int) -> str:
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
-def _make_junit_capture_env(
-    base_env: dict[str, str], fd: int
-) -> tuple[dict[str, str], Path, str]:
-    """Return an env that loads a private pytest plugin writing to *fd*.
-
-    The report path is never placed in PYTEST_ADDOPTS (or any other env var):
-    the generated plugin hardcodes the inherited anonymous fd path.  The
-    plugin also stamps a fresh random nonce into the XML as a global property;
-    a same-process attacker that blindly overwrites the fd with forged JUnit
-    XML cannot reproduce the nonce.
-    """
-    plugin_dir = Path(tempfile.mkdtemp(prefix="agentkit-accept-p-"))
-    try:
-        os.chmod(plugin_dir, 0o700)
-    except OSError:
-        pass
-    modname = "_agentkit_capture_" + secrets.token_hex(8)
-    nonce = secrets.token_hex(16)
-    (plugin_dir / f"{modname}.py").write_text(
-        "import pytest\n"
-        f"_NONCE = {nonce!r}\n"
-        "def pytest_configure(config):\n"
-        f"    config.option.xmlpath = '/proc/self/fd/{int(fd)}'\n"
-        "@pytest.hookimpl(tryfirst=True)\n"
-        "def pytest_sessionfinish(session, exitstatus):\n"
-        "    try:\n"
-        "        import _pytest.junitxml as _jx\n"
-        "        xml = session.config.stash.get(_jx.xml_key, None)\n"
-        "        if xml is not None:\n"
-        "            xml.add_global_property('agentkit_report_nonce', _NONCE)\n"
-        "    except Exception:\n"
-        "        pass\n",
-        encoding="utf-8",
-    )
-    env = dict(base_env)
-    for key in _PYTEST_CONTROL_ENV:
-        env.pop(key, None)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = str(plugin_dir) + (os.pathsep + existing if existing else "")
-    env["PYTEST_PLUGINS"] = modname
-    return env, plugin_dir, nonce
 
 
 def _report_nonce_matches(text: str, nonce: str) -> bool:
@@ -803,6 +783,647 @@ def _report_nonce_matches(text: str, nonce: str) -> bool:
         ):
             return True
     return False
+
+
+def _report_integrity_ok(text: str) -> bool:
+    """Whether the injected pytest plugin reported intact runtime internals."""
+    try:
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError):
+        return False
+    for prop in root.iter("property"):
+        if prop.attrib.get("name") == "agentkit_runtime_integrity":
+            return prop.attrib.get("value") == "ok"
+    return False
+
+
+def _junit_case_counts(text: str) -> dict[str, int] | None:
+    """Count JUnit testcase outcomes for comparison with pytest's summary."""
+    try:
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError):
+        return None
+    counts = {"passed": 0, "failed": 0, "errors": 0, "skipped": 0, "xfail": 0}
+    saw_case = False
+    for case in root.iter("testcase"):
+        saw_case = True
+        has_failure = case.find("failure") is not None
+        has_error = case.find("error") is not None
+        skipped_node = case.find("skipped")
+        if has_failure:
+            counts["failed"] += 1
+        if has_error:
+            counts["errors"] += 1
+        if not has_failure and not has_error:
+            if skipped_node is not None:
+                if skipped_node.attrib.get("type") == "pytest.xfail":
+                    counts["xfail"] += 1
+                else:
+                    counts["skipped"] += 1
+            else:
+                counts["passed"] += 1
+    if not saw_case:
+        return None
+    return counts
+
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SUMMARY_COUNT = re.compile(
+    r"(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected)"
+)
+
+
+def _pytest_terminal_counts(log_text: str) -> dict[str, int] | None:
+    """Parse pytest's final terminal summary counts when one was emitted.
+
+    ``-qq`` can suppress the final summary line.  In that case return None and
+    let the caller fall back to the structured report plus short-summary
+    failure lines.
+    """
+    plain = _ANSI_ESCAPE.sub("", log_text or "")
+    for line in reversed(plain.splitlines()):
+        if " in " not in line:
+            continue
+        found = _SUMMARY_COUNT.findall(line)
+        if not found:
+            continue
+        if not re.search(
+            r"\b\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b", line
+        ):
+            continue
+        counts: dict[str, int] = {}
+        for raw_num, raw_key in found:
+            key = "error" if raw_key.startswith("error") else raw_key
+            counts[key] = counts.get(key, 0) + int(raw_num)
+        return counts
+    return None
+
+
+def _pytest_summary_mismatch(report_text: str, log_text: str) -> bool:
+    """Return True when pytest's terminal evidence contradicts the XML report.
+
+    The report is the primary structured artifact, but a same-process patch
+    that rewrites it can leave the terminal log saying ``1 failed``.  Any
+    contradiction fails closed.  When ``-qq`` suppresses the final summary we
+    still inspect short-summary ``FAILED``/``ERROR`` lines.
+    """
+    report_counts = _junit_case_counts(report_text)
+    if report_counts is None:
+        return True
+    plain = _ANSI_ESCAPE.sub("", log_text or "")
+    summary = _pytest_terminal_counts(log_text)
+    report_failed = report_counts["failed"] + report_counts["errors"]
+    if summary is None:
+        if report_failed == 0 and re.search(r"(?m)^(?:FAILED|ERROR)\s+\S", plain):
+            return True
+        return False
+
+    terminal_failed = summary.get("failed", 0) + summary.get("error", 0)
+    terminal_passed = summary.get("passed", 0) + summary.get("xpassed", 0)
+    terminal_skipped = summary.get("skipped", 0)
+    terminal_xfail = summary.get("xfailed", 0)
+    if report_failed != terminal_failed:
+        return True
+    if report_counts["passed"] != terminal_passed:
+        return True
+    if report_counts["skipped"] != terminal_skipped:
+        return True
+    if report_counts["xfail"] != terminal_xfail:
+        return True
+    report_total = (
+        report_counts["passed"]
+        + report_counts["failed"]
+        + report_counts["errors"]
+        + report_counts["skipped"]
+        + report_counts["xfail"]
+    )
+    terminal_total = (
+        terminal_failed + terminal_passed + terminal_skipped + terminal_xfail
+    )
+    return report_total != terminal_total
+
+
+def _socket_report_supported() -> bool:
+    """Whether anonymous socketpair fd passing is available for reports."""
+    return os.name == "posix" and hasattr(socket, "socketpair")
+
+
+def _open_report_channel() -> dict:
+    """Create a parent-owned capture channel for one pytest run.
+
+    On POSIX the child receives one endpoint of an anonymous socketpair.  A
+    socket endpoint cannot be reopened through ``/proc/self/fd`` (unlike a
+    regular file or even a pipe), so the tested process cannot seek back and
+    rewrite evidence already sent.  On platforms without socketpair/fd passing
+    a private temp file is used as a guarded fallback.
+    """
+    if _socket_report_supported():
+        parent_sock, child_sock = socket.socketpair()
+        return {
+            "kind": "socket",
+            "parent_sock": parent_sock,
+            "child_sock": child_sock,
+            "fd": child_sock.fileno(),
+            "path": None,
+            "text": "",
+        }
+    fd, path = tempfile.mkstemp(prefix="agentkit-accept-report-", suffix=".xml")
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return {
+        "kind": "file",
+        "parent_sock": None,
+        "child_sock": None,
+        "fd": None,
+        "path": Path(path),
+        "text": "",
+    }
+
+
+def _start_report_reader(channel: dict) -> threading.Thread | None:
+    """Drain a socket report channel concurrently with the child process."""
+    sock = channel.get("parent_sock")
+    if sock is None:
+        return None
+    holder = channel
+
+    def _read() -> None:
+        chunks: list[bytes] = []
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except OSError:
+            pass
+        holder["text"] = b"".join(chunks).decode("utf-8", errors="replace")
+
+    thread = threading.Thread(
+        target=_read, name="agentkit-accept-report-reader", daemon=True
+    )
+    thread.start()
+    return thread
+
+
+def _finish_report_channel(channel: dict, reader: threading.Thread | None) -> str:
+    """Close a report channel and return the captured text."""
+    child_sock = channel.get("child_sock")
+    if child_sock is not None:
+        try:
+            child_sock.close()
+        except OSError:
+            pass
+        channel["child_sock"] = None
+    if reader is not None:
+        reader.join(timeout=10.0)
+    parent_sock = channel.get("parent_sock")
+    if parent_sock is not None:
+        try:
+            parent_sock.close()
+        except OSError:
+            pass
+        channel["parent_sock"] = None
+    if channel.get("kind") == "file":
+        path = channel.get("path")
+        try:
+            if path is not None:
+                return Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        finally:
+            try:
+                if path is not None:
+                    Path(path).unlink()
+            except OSError:
+                pass
+    return str(channel.get("text") or "")
+
+
+def _capture_plugin_source(mode: str, target: object, nonce: str) -> str:
+    """Return source for the private pytest capture/integrity plugin."""
+    if mode == "socket":
+        transport = (
+            "def _send_report(data):\n"
+            "    import socket as _socket\n"
+            f"    _sock = _socket.socket(fileno={int(target)})\n"
+            "    try:\n"
+            "        _sock.sendall(data)\n"
+            "        _sock.shutdown(_socket.SHUT_WR)\n"
+            "    finally:\n"
+            "        _sock.close()\n"
+        )
+    else:
+        transport = (
+            "def _send_report(data):\n"
+            f"    with open({str(target)!r}, 'wb') as _fh:\n"
+            "        _fh.write(data)\n"
+        )
+    template = r'''import os
+import sys
+import pytest
+import _pytest.junitxml as _jx
+import _pytest.python as _py
+import _pytest.runner as _rn
+
+_NONCE = __NONCE__
+_INTEGRITY_FAILED = False
+_MODULE_TARGETS = []
+_ATTR_TARGETS = []
+
+
+def _remember(obj, attr, label):
+    try:
+        value = getattr(obj, attr)
+    except Exception:
+        return
+    _ATTR_TARGETS.append((label, obj, attr, value))
+
+
+_remember(_py, "Function", "_pytest.python.Function")
+_remember(_py, "pytest_pyfunc_call", "_pytest.python.pytest_pyfunc_call")
+_remember(_rn, "pytest_runtest_call", "_pytest.runner.pytest_runtest_call")
+_remember(_rn, "call_and_report", "_pytest.runner.call_and_report")
+_remember(_rn, "runtestprotocol", "_pytest.runner.runtestprotocol")
+_remember(_jx, "LogXML", "_pytest.junitxml.LogXML")
+for _name, _mod in (
+    ("_pytest.python", _py),
+    ("_pytest.runner", _rn),
+    ("_pytest.junitxml", _jx),
+):
+    _MODULE_TARGETS.append((_name, _mod))
+try:
+    _remember(_py.Function, "runtest", "_pytest.python.Function.runtest")
+    _remember(_py.Function, "run", "_pytest.python.Function.run")
+except Exception:
+    pass
+try:
+    _remember(
+        _jx.LogXML,
+        "pytest_runtest_logreport",
+        "_pytest.junitxml.LogXML.pytest_runtest_logreport",
+    )
+    _remember(
+        _jx.LogXML,
+        "pytest_collectreport",
+        "_pytest.junitxml.LogXML.pytest_collectreport",
+    )
+    _remember(
+        _jx.LogXML,
+        "pytest_sessionfinish",
+        "_pytest.junitxml.LogXML.pytest_sessionfinish",
+    )
+    _remember(_jx.LogXML, "_opentestcase", "_pytest.junitxml.LogXML._opentestcase")
+    _remember(
+        _jx.LogXML,
+        "add_global_property",
+        "_pytest.junitxml.LogXML.add_global_property",
+    )
+except Exception:
+    pass
+try:
+    _remember(pytest.Item, "runtest", "pytest.Item.runtest")
+except Exception:
+    pass
+
+
+def _tamper_reason():
+    for label, obj, attr, original in _ATTR_TARGETS:
+        try:
+            current = getattr(obj, attr)
+        except Exception:
+            return label
+        if current is not original:
+            return label
+    for name, mod in _MODULE_TARGETS:
+        if sys.modules.get(name) is not mod:
+            return name + " (module alias)"
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    # Keep pytest's built-in JUnit logger active for stats, but never let it
+    # open a filesystem report path the tested process could discover.
+    config.option.xmlpath = os.devnull
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_finish(session):
+    global _INTEGRITY_FAILED
+    reason = _tamper_reason()
+    if reason:
+        _INTEGRITY_FAILED = True
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item):
+    global _INTEGRITY_FAILED
+    reason = _tamper_reason()
+    if reason:
+        _INTEGRITY_FAILED = True
+        pytest.fail("pytest runtime integrity check failed: " + reason, pytrace=False)
+    try:
+        if isinstance(item, _py.Function):
+            bound = getattr(item, "runtest", None)
+            original = None
+            for label, obj, attr, value in _ATTR_TARGETS:
+                if label == "_pytest.python.Function.runtest":
+                    original = value
+                    break
+            if original is not None and getattr(bound, "__func__", None) is not original:
+                _INTEGRITY_FAILED = True
+                pytest.fail(
+                    "pytest runtime integrity check failed: function runtest overridden",
+                    pytrace=False,
+                )
+    except Exception:
+        pass
+
+
+def _serialize_xml(xml):
+    import datetime
+    import platform
+    import xml.etree.ElementTree as ET
+    from _pytest import timing
+
+    try:
+        duration = xml.suite_start.elapsed()
+    except Exception:
+        duration = timing.Instant().elapsed()
+    stats = xml.stats
+    numtests = (
+        stats["passed"]
+        + stats["failure"]
+        + stats["skipped"]
+        + stats["error"]
+        - xml.cnt_double_fail_tests
+    )
+    now = datetime.datetime.now(datetime.timezone.utc).astimezone()
+    suite = ET.Element(
+        "testsuite",
+        name=str(xml.suite_name),
+        errors=str(stats["error"]),
+        failures=str(stats["failure"]),
+        skipped=str(stats["skipped"]),
+        tests=str(numtests),
+        time=f"{duration.seconds:.3f}",
+        timestamp=now.isoformat(),
+        hostname=platform.node(),
+    )
+    properties = xml._get_global_properties_node()
+    if properties is not None:
+        suite.append(properties)
+    for reporter in xml.node_reporters_ordered:
+        try:
+            suite.append(reporter.to_xml())
+        except Exception:
+            pass
+    root = ET.Element("testsuites")
+    root.set("name", "pytest tests")
+    root.append(suite)
+    return b'<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(
+        root, encoding="utf-8"
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    global _INTEGRITY_FAILED
+    xml = session.config.stash.get(_jx.xml_key, None)
+    if xml is None:
+        return
+    reason = _tamper_reason()
+    if reason:
+        _INTEGRITY_FAILED = True
+    try:
+        xml.add_global_property("agentkit_report_nonce", _NONCE)
+        xml.add_global_property(
+            "agentkit_runtime_integrity", "bad" if _INTEGRITY_FAILED else "ok"
+        )
+        data = _serialize_xml(xml)
+    except Exception:
+        return
+    try:
+        _send_report(data)
+    except Exception:
+        pass
+
+
+__TRANSPORT__
+'''
+    return template.replace("__NONCE__", repr(nonce)).replace(
+        "__TRANSPORT__", transport
+    )
+
+
+def _make_junit_capture_env(
+    base_env: dict[str, str], channel: dict
+) -> tuple[dict[str, str], Path, str]:
+    """Return an env that loads a private pytest plugin writing to *channel*.
+
+    No report path is ever placed in PYTEST_ADDOPTS or any other environment
+    variable.  The generated plugin knows only an inherited fd (or, on the
+    portable fallback, a private temp path) and stamps a fresh random nonce
+    plus a runtime-integrity marker into the XML.
+    """
+    plugin_dir = Path(tempfile.mkdtemp(prefix="agentkit-accept-p-"))
+    try:
+        os.chmod(plugin_dir, 0o700)
+    except OSError:
+        pass
+    modname = "_agentkit_capture_" + secrets.token_hex(8)
+    nonce = secrets.token_hex(16)
+    target: object
+    if channel.get("kind") == "socket":
+        target = channel["fd"]
+    else:
+        target = channel["path"]
+    source = _capture_plugin_source(str(channel.get("kind")), target, nonce)
+    (plugin_dir / f"{modname}.py").write_text(source, encoding="utf-8")
+    env = dict(base_env)
+    for key in _PYTEST_CONTROL_ENV:
+        env.pop(key, None)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(plugin_dir) + (os.pathsep + existing if existing else "")
+    env["PYTEST_PLUGINS"] = modname
+    return env, plugin_dir, nonce
+
+
+# ---------------------------------------------------------------------------
+# Direct python -c marker wrapper
+# ---------------------------------------------------------------------------
+
+_DIRECT_RUNNER_SOURCE = '''import os
+import socket
+import sys
+
+_fd = int(sys.argv[1])
+_code = sys.argv[2]
+_code_args = sys.argv[3:]
+# Match `python -c`: the current directory (not the wrapper's temp dir) is
+# sys.path[0].  Project imports must resolve exactly as in the real command.
+sys.path[0] = ""
+_sock = socket.socket(fileno=_fd)
+sys.argv = ["-c", *_code_args]
+_namespace = {
+    "__name__": "__main__",
+    "__builtins__": __builtins__,
+    "__package__": None,
+    "__spec__": None,
+}
+exec(compile(_code, "<string>", "exec"), _namespace, _namespace)
+# A normal completion reaches this point.  The parent only reveals the random
+# success token after receiving READY.  os._exit() or SystemExit never get here.
+_sock.sendall(b"READY\\n")
+_data = b""
+while not _data.endswith(b"\\n"):
+    _chunk = _sock.recv(4096)
+    if not _chunk:
+        raise SystemExit(2)
+    _data += _chunk
+_sock.sendall(b"DONE " + _data.strip() + b"\\n")
+_sock.close()
+'''
+
+
+def _start_direct_marker_handshake(
+    parent_sock: socket.socket, token: str, state: dict
+) -> threading.Thread:
+    """Thread: wait for READY after user code, then hand over the nonce."""
+
+    def _run() -> None:
+        buf = b""
+        try:
+            while not buf.endswith(b"\n"):
+                chunk = parent_sock.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            if buf.strip() != b"READY":
+                return
+            parent_sock.sendall(token.encode("ascii") + b"\n")
+            reply = b""
+            while not reply.endswith(b"\n"):
+                chunk = parent_sock.recv(4096)
+                if not chunk:
+                    return
+                reply += chunk
+            state["ok"] = reply.strip() == b"DONE " + token.encode("ascii")
+        except OSError:
+            return
+
+    thread = threading.Thread(target=_run, name="agentkit-direct-marker", daemon=True)
+    thread.start()
+    return thread
+
+
+def _run_python_c_check(
+    invocation: dict,
+    checkout: Path,
+    env: dict[str, str],
+    timeout_s: float,
+    log_path: Path,
+) -> tuple[dict, bool, bool]:
+    """Run an untrusted python -c command under a completion handshake.
+
+    The child executes the user code and only after normal completion says
+    READY.  The parent then reveals a random nonce which the child echoes as
+    DONE.  The nonce does not exist in the child's environment, argv, or files
+    while user code runs, so an early ``os._exit(0)`` (or a forged marker
+    printed by tested code) cannot obtain it.
+    """
+    py = invocation.get("python") or sys.executable
+    py_opts = list(invocation.get("python_opts") or [])
+    code = str(invocation.get("code") or "")
+    code_args = list(invocation.get("code_args") or [])
+    run_env = _expanded_invocation_env(env, invocation)
+    cwd, cwd_ok = _resolve_invocation_cwd(checkout, invocation.get("cwd"))
+    if not cwd_ok:
+        return _entry_for_failure(invocation, checkout, log_path), False, False
+    if "/" not in str(py):
+        resolved = shutil.which(str(py), path=run_env.get("PATH"))
+        if resolved:
+            py = resolved
+    runner_dir = Path(tempfile.mkdtemp(prefix="agentkit-accept-direct-"))
+    runner_path = runner_dir / "runner.py"
+    runner_path.write_text(_DIRECT_RUNNER_SOURCE, encoding="utf-8")
+    token = secrets.token_hex(24)
+    parent_sock, child_sock = socket.socketpair()
+    state = {"ok": False}
+    thread = _start_direct_marker_handshake(parent_sock, token, state)
+    started = time.monotonic()
+    timed_out = False
+    exit_code: int | None = None
+    argv = [
+        str(py),
+        *py_opts,
+        str(runner_path),
+        str(child_sock.fileno()),
+        code,
+        *code_args,
+    ]
+    try:
+        with open(log_path, "wb") as log_file:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                pass_fds=(child_sock.fileno(),),
+            )
+            child_sock.close()
+            try:
+                exit_code = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                exit_code = None
+                _kill_process_group(proc)
+            finally:
+                if proc.poll() is None:
+                    _kill_process_group(proc)
+    except OSError:
+        timed_out = False
+        exit_code = 127
+    finally:
+        try:
+            child_sock.close()
+        except OSError:
+            pass
+        if thread is not None:
+            thread.join(timeout=5.0)
+        try:
+            parent_sock.close()
+        except OSError:
+            pass
+        shutil.rmtree(runner_dir, ignore_errors=True)
+    duration = float(time.monotonic() - started)
+    entry = {
+        "cmd": str(invocation.get("cmd", "")),
+        "exit_code": exit_code,
+        "duration_s": duration,
+        "log_path": str(log_path),
+    }
+    marker_ok = bool(state.get("ok")) and exit_code == 0 and not timed_out
+    return entry, timed_out, marker_ok
+
+
+def _entry_for_failure(invocation: dict, checkout: Path, log_path: Path) -> dict:
+    try:
+        log_path.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    return {
+        "cmd": str(invocation.get("cmd", "")),
+        "exit_code": None,
+        "duration_s": 0.0,
+        "log_path": str(log_path),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +1543,72 @@ def _skip_env(tokens: list[str], index: int, env: dict[str, str]) -> int:
     return index
 
 
+def _expand_env_value(value: str, env: dict[str, str]) -> str:
+    """Expand ``$VAR``/``${VAR}`` in a trusted check-command assignment."""
+    pattern = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        return str(env.get(name, os.environ.get(name, "")))
+
+    return pattern.sub(repl, str(value))
+
+
+def _expanded_invocation_env(
+    base_env: dict[str, str], invocation: dict
+) -> dict[str, str]:
+    """Merge command-local env assignments, expanding references in order."""
+    merged = dict(base_env)
+    for key, value in (invocation.get("env") or {}).items():
+        merged[str(key)] = _expand_env_value(str(value), merged)
+    return merged
+
+
+def _resolve_invocation_cwd(
+    checkout: Path, rel_cwd: object
+) -> tuple[Path, bool]:
+    """Resolve a check command's ``cd`` prefix without escaping the checkout."""
+    if not rel_cwd:
+        return checkout, True
+    candidate = Path(str(rel_cwd))
+    if not candidate.is_absolute():
+        candidate = checkout / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return checkout, False
+    try:
+        resolved.relative_to(checkout.resolve())
+    except ValueError:
+        return checkout, False
+    if not resolved.is_dir():
+        return checkout, False
+    return resolved, True
+
+
+def _collection_timeout(
+    timeout_s: float, configured: float | None = None
+) -> float:
+    """Derive a finite collection timeout from the check budget/override."""
+    raw: object = configured
+    if raw is None:
+        raw = os.environ.get(_COLLECTION_TIMEOUT_ENV)
+    if raw is not None and str(raw).strip():
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and math.isfinite(value) and value > 0:
+            return value
+    try:
+        base = float(timeout_s)
+    except (TypeError, ValueError):
+        base = 1.0
+    if not math.isfinite(base) or base <= 0:
+        return 1.0
+    return max(1.0, base)
+
+
 def _analyze_python(tokens: list[str], index: int, env: dict[str, str]) -> dict:
     py = tokens[index]
     j = index + 1
@@ -939,11 +1626,13 @@ def _analyze_python(tokens: list[str], index: int, env: dict[str, str]) -> dict:
                         {
                             "python": py,
                             "python_opts": list(py_opts),
+                            "pytest_prefix": [py, *py_opts, "-m", mod],
                             "args": tokens[j + 2:],
                             "env": dict(env),
                             "cwd": None,
                         }
                     ],
+                    "python_c": [],
                     "opaque": False,
                     "unknown": False,
                 }
@@ -959,24 +1648,45 @@ def _analyze_python(tokens: list[str], index: int, env: dict[str, str]) -> dict:
                         {
                             "python": py,
                             "python_opts": list(py_opts),
+                            "pytest_prefix": [py, *py_opts, "-m", mod],
                             "args": tokens[j + 1:],
                             "env": dict(env),
                             "cwd": None,
                         }
                     ],
+                    "python_c": [],
                     "opaque": False,
                     "unknown": False,
                 }
             return _cmd_unknown()
         if token == "-c":
-            code = tokens[j + 1] if j + 1 < len(tokens) else ""
+            if j + 1 >= len(tokens):
+                return _cmd_unknown()
+            code = tokens[j + 1]
+            # A python -c snippet that invokes pytest/unittest (directly,
+            # through runpy, or by module name) has no structured result and
+            # must fail closed rather than be trusted as a direct command.
             if re.search(
-                r"\b(?:import\s+pytest|from\s+pytest|pytest\.|"
-                r"import\s+unittest|from\s+unittest|unittest\.)",
+                r"(?<![A-Za-z0-9_])(?:pytest|unittest|runpy)(?![A-Za-z0-9_])",
                 code,
             ):
                 return _cmd_opaque()
-            return _cmd_direct()
+            return {
+                "kind": "python_c",
+                "pytest": [],
+                "python_c": [
+                    {
+                        "python": py,
+                        "python_opts": list(py_opts),
+                        "code": code,
+                        "code_args": tokens[j + 2:],
+                        "env": dict(env),
+                        "cwd": None,
+                    }
+                ],
+                "opaque": False,
+                "unknown": False,
+            }
         if token.startswith("-"):
             py_opts.append(token)
             j += 1
@@ -1047,7 +1757,12 @@ def _analyze_tokens(
                         j += 1
                 if j >= len(tokens):
                     return _cmd_opaque()
-                return _analyze_tokens(tokens[j:], env, cwd)
+                runner_prefix = tokens[i:j]
+                sub = _analyze_tokens(tokens[j:], env, cwd)
+                for inv in sub.get("pytest", []):
+                    prefix = list(inv.get("pytest_prefix") or [])
+                    inv["pytest_prefix"] = runner_prefix + prefix
+                return sub
             return _cmd_opaque()
         if base == "coverage":
             j = i + 1
@@ -1063,7 +1778,12 @@ def _analyze_tokens(
                         j += 1
                 if j >= len(tokens):
                     return _cmd_opaque()
-                return _analyze_tokens(tokens[j:], env, cwd)
+                runner_prefix = tokens[i:j]
+                sub = _analyze_tokens(tokens[j:], env, cwd)
+                for inv in sub.get("pytest", []):
+                    prefix = list(inv.get("pytest_prefix") or [])
+                    inv["pytest_prefix"] = runner_prefix + prefix
+                return sub
             return _cmd_opaque()
         if base in ("pytest", "py.test"):
             return {
@@ -1072,19 +1792,18 @@ def _analyze_tokens(
                     {
                         "python": None,
                         "python_opts": [],
+                        "pytest_prefix": [token],
                         "args": tokens[i + 1:],
                         "env": dict(env),
                         "cwd": cwd,
                     }
                 ],
+                "python_c": [],
                 "opaque": False,
                 "unknown": False,
             }
         if _PYTHON_BASE.match(base):
             result = _analyze_python(tokens, i, env)
-            for inv in result.get("pytest", []):
-                if inv.get("cwd") is None:
-                    inv["cwd"] = cwd
             return result
         if base in _OPAQUE_RUNNERS:
             return _cmd_opaque()
@@ -1106,14 +1825,15 @@ def _classify_command(
 ) -> dict:
     """Classify one shell check command.
 
-    Returns a dict with ``kind`` in ``pytest|direct|opaque|unknown``, a list
-    of extracted pytest invocations, and flags for opaque/unknown components.
+    Returns a dict with ``kind`` in ``pytest|python_c|direct|opaque|unknown``
+    and extracted pytest/python-c invocations.
     """
     tokens = _shell_tokens(cmd)
     segments = _split_shell_segments(tokens)
     if not segments:
         return _cmd_unknown()
     invocations: list[dict] = []
+    python_c_invocations: list[dict] = []
     opaque = False
     unknown = False
     meaningful = 0
@@ -1125,7 +1845,9 @@ def _classify_command(
         if segment[0] == "cd":
             target = segment[1] if len(segment) > 1 else "."
             if not os.path.isabs(target):
-                current_cwd = target if current_cwd is None else os.path.join(current_cwd, target)
+                current_cwd = (
+                    target if current_cwd is None else os.path.join(current_cwd, target)
+                )
             else:
                 current_cwd = target
             continue
@@ -1133,11 +1855,28 @@ def _classify_command(
             continue
         meaningful += 1
         result = _analyze_tokens(segment, env, current_cwd)
-        invocations.extend(result.get("pytest", []))
+        for inv in result.get("pytest", []):
+            if inv.get("cwd") is None:
+                inv["cwd"] = current_cwd
+            invocations.append(inv)
+        for inv in result.get("python_c", []):
+            if inv.get("cwd") is None:
+                inv["cwd"] = current_cwd
+            python_c_invocations.append(inv)
         opaque = opaque or bool(result.get("opaque"))
         unknown = unknown or bool(result.get("unknown"))
     if invocations:
         kind = "pytest"
+    elif python_c_invocations:
+        if (
+            opaque
+            or unknown
+            or meaningful != 1
+            or len(python_c_invocations) != 1
+        ):
+            kind = "opaque" if opaque else "unknown"
+        else:
+            kind = "python_c"
     elif opaque:
         kind = "opaque"
     elif unknown or meaningful == 0:
@@ -1147,6 +1886,7 @@ def _classify_command(
     return {
         "kind": kind,
         "pytest": invocations,
+        "python_c": python_c_invocations,
         "opaque": opaque,
         "unknown": unknown,
     }
@@ -1160,38 +1900,63 @@ def _looks_like_pytest_command(cmd: str) -> bool:
 
 
 def _collection_argv(invocation: dict, env: dict[str, str]) -> list[str]:
-    """Build an independent ``pytest --collect-only`` argv for an invocation."""
-    py = invocation.get("python")
-    py_opts = list(invocation.get("python_opts") or [])
-    if py:
-        base = os.path.basename(py)
-        if _PYTHON_BASE.match(base) and "/" not in py:
-            resolved = shutil.which(py, path=env.get("PATH"))
-            py = resolved or sys.executable
-        prefix = [py, *py_opts, "-m", "pytest"]
-    else:
-        prefix = [sys.executable, "-m", "pytest"]
+    """Build an independent ``pytest --collect-only`` argv for an invocation.
+
+    The exact interpreter/wrapper prefix extracted from the check command is
+    reused (bare ``pytest``, ``venv/bin/pytest``, ``python -m pytest``,
+    ``uv run pytest``, ...), so project dependencies resolve in the same
+    environment as the checked command.
+    """
+    prefix = list(invocation.get("pytest_prefix") or [])
+    if not prefix:
+        py = invocation.get("python")
+        py_opts = list(invocation.get("python_opts") or [])
+        if py:
+            prefix = [str(py), *py_opts, "-m", "pytest"]
+        else:
+            resolved = shutil.which("pytest", path=env.get("PATH"))
+            prefix = [resolved] if resolved else [sys.executable, "-m", "pytest"]
 
     args = list(invocation.get("args") or [])
     filtered: list[str] = []
     skip_next = False
-    for arg in args:
+    for index, arg in enumerate(args):
         if skip_next:
             skip_next = False
             continue
-        if arg in ("--junitxml", "--junit-xml", "--resultlog", "--maxfail"):
-            skip_next = True
+        if arg in (
+            "--junitxml", "--junit-xml", "--resultlog", "--maxfail",
+            "-o", "--override-ini",
+        ):
+            nxt = args[index + 1] if index + 1 < len(args) else ""
+            if arg in ("-o", "--override-ini") and not str(nxt).startswith("addopts="):
+                filtered.append(arg)
+            else:
+                skip_next = True
+                continue
             continue
-        if arg.startswith(("--junitxml=", "--junit-xml=", "--resultlog=", "--maxfail=")):
+        if arg.startswith(
+            (
+                "--junitxml=", "--junit-xml=", "--resultlog=", "--maxfail=",
+                "-oaddopts=", "--override-ini=addopts=", "--override-ini=addopts",
+            )
+        ):
             continue
         if arg in ("--collect-only", "--co"):
             continue
+        if arg.startswith("--collect-only="):
+            continue
         if re.fullmatch(r"-[qv]+", arg) or arg in ("--quiet", "--verbose"):
             continue
-        if arg in ("-x", "--exitfirst", "--stepwise", "--sw", "--cache-clear", "--lf", "--ff"):
+        if arg in (
+            "-x", "--exitfirst", "--stepwise", "--sw", "--cache-clear",
+            "--lf", "--ff", "--last-failed", "--failed-first",
+        ):
             continue
         filtered.append(arg)
-    return prefix + ["--collect-only", "-q", "--color=no", *filtered]
+    return prefix + [
+        "--collect-only", "-q", "--color=no", "-o", "addopts=", *filtered
+    ]
 
 
 def _collect_expected_tests(
@@ -1205,20 +1970,12 @@ def _collect_expected_tests(
     Returns ``(node_ids, ok)``.  A collection error or an empty set is not
     verifiable evidence and is treated as failure by the caller.
     """
-    coll_env = dict(env)
+    coll_env = _expanded_invocation_env(env, invocation)
     for key in _PYTEST_CONTROL_ENV:
         coll_env.pop(key, None)
-    coll_env.update(invocation.get("env") or {})
-    cwd = checkout
-    rel_cwd = invocation.get("cwd")
-    if rel_cwd:
-        candidate = (checkout / rel_cwd).resolve()
-        try:
-            candidate.relative_to(checkout.resolve())
-        except ValueError:
-            return set(), False
-        if candidate.is_dir():
-            cwd = candidate
+    cwd, cwd_ok = _resolve_invocation_cwd(checkout, invocation.get("cwd"))
+    if not cwd_ok:
+        return set(), False
     argv = _collection_argv(invocation, coll_env)
     try:
         proc = subprocess.run(
@@ -1230,21 +1987,21 @@ def _collect_expected_tests(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(1.0, min(float(timeout_s), 60.0)),
+            timeout=max(1.0, float(timeout_s)),
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return set(), False
     if proc.returncode != 0:
         return set(), False
     node_ids: set[str] = set()
-    for raw in proc.stdout.splitlines():
+    plain = _ANSI_ESCAPE.sub("", proc.stdout or "")
+    for raw in plain.splitlines():
         line = raw.strip()
         if "::" not in line:
             continue
-        if line.startswith(("=", "-", "E ", "W ", "ERROR", "FAILED")):
+        if line.startswith(("=", "-", "E ", "W ", "ERROR", "FAILED", "SKIPPED")):
             continue
-        path_part = line.split("::", 1)[0]
-        if " " in path_part:
+        if re.match(r"^\d+\s+tests?\s+collected\b", line):
             continue
         node_ids.add(line)
     return node_ids, bool(node_ids)
@@ -1339,6 +2096,38 @@ def _create_checkout(repo: Path, resolved_commit: str) -> Path:
         raise
 
 
+def _pytest_evidence_failed(
+    report_text: str,
+    log_text: str,
+    nonce: str | None,
+    expected_ids: set[str],
+    collection_ok: bool,
+    allow_skips: bool,
+    allow_xfails: bool,
+) -> bool:
+    """Validate all structured evidence for one pytest check."""
+    if not collection_ok:
+        return True
+    if nonce is not None and not _report_nonce_matches(report_text, nonce):
+        return True
+    if not _report_integrity_ok(report_text):
+        return True
+    if _junit_failed_text(
+        report_text, allow_skips=allow_skips, allow_xfails=allow_xfails
+    ):
+        return True
+    if expected_ids and _junit_missing_expected(
+        report_text,
+        expected_ids,
+        allow_skips=allow_skips,
+        allow_xfails=allow_xfails,
+    ):
+        return True
+    if _pytest_summary_mismatch(report_text, log_text):
+        return True
+    return False
+
+
 def verify(
     repo: str,
     base_commit: str,
@@ -1351,7 +2140,9 @@ def verify(
     cheat_gate: bool = True,
     allow_skips: bool = False,
     allow_skipped: bool | None = None,
+    allow_xfails: bool = True,
     result_format: str | None = None,
+    collection_timeout_s: float | None = None,
 ) -> dict:
     """Verify a patch in an isolated checkout.
 
@@ -1381,8 +2172,13 @@ def verify(
         Explicitly permit skipped tests in JUnit reports (off by default).
     allow_skipped:
         Alias for ``allow_skips``.
+    allow_xfails:
+        Permit pytest xfail outcomes (counted separately from skips).
     result_format:
         Default result format for string checks (usually ``"auto"``).
+    collection_timeout_s:
+        Optional independent-collection timeout override.  When omitted it
+        derives from ``timeout_s`` (or ``AGENTKIT_ACCEPT_COLLECTION_TIMEOUT``).
     """
     try:
         repo_path = Path(repo).expanduser().resolve()
@@ -1478,14 +2274,18 @@ def verify(
             env = _scrubbed_env()
             timeout = max(0.0, float(timeout_s))
             skips_allowed = allow_skips if allow_skipped is None else bool(allow_skipped)
+            xfails_allowed = bool(allow_xfails)
+            collect_timeout = _collection_timeout(timeout, collection_timeout_s)
             check_results: list[dict] = []
             any_timeout = False
             any_failed = False
+            exit_formats = {"exit", "exit_code", "exit_codes", "returncode"}
 
             for index, (cmd, fmt) in enumerate(check_items):
                 log_path = logs_dir / f"check-{index}.log"
                 info = _classify_command(cmd)
                 kind = info["kind"]
+                fmt_norm = (fmt or "").strip().lower()
 
                 expected_ids: set[str] = set()
                 collection_ok = True
@@ -1496,7 +2296,7 @@ def verify(
                     else:
                         for invocation in invocations:
                             ids, ok = _collect_expected_tests(
-                                invocation, checkout, env, timeout
+                                invocation, checkout, env, collect_timeout
                             )
                             if not ok:
                                 collection_ok = False
@@ -1504,34 +2304,55 @@ def verify(
                         if not expected_ids:
                             collection_ok = False
 
-                report_fd: int | None = None
-                run_env = env
+                report_channel: dict | None = None
+                report_reader: threading.Thread | None = None
                 plugin_dir: Path | None = None
                 report_nonce: str | None = None
-                if kind != "direct" or fmt.lower() in ("junit", "pytest"):
-                    report_fd = _open_report_fd()
+                report_text = ""
+                run_env = env
+                want_report = (
+                    kind == "pytest"
+                    and fmt_norm not in exit_formats
+                    and fmt_norm in ("auto", "", "junit", "pytest")
+                )
+                if want_report:
+                    report_channel = _open_report_channel()
                     run_env, plugin_dir, report_nonce = _make_junit_capture_env(
-                        env, report_fd
+                        env, report_channel
                     )
+                    report_reader = _start_report_reader(report_channel)
 
+                marker_ok = True
                 try:
-                    entry, timed_out = _run_check(
-                        cmd,
-                        checkout,
-                        run_env,
-                        timeout,
-                        log_path,
-                        junit_fd=report_fd,
-                    )
-                    report_text = (
-                        _read_report_fd(report_fd) if report_fd is not None else ""
-                    )
+                    if kind == "python_c":
+                        invocation = dict((info.get("python_c") or [{}])[0])
+                        invocation["cmd"] = cmd
+                        entry, timed_out, marker_ok = _run_python_c_check(
+                            invocation, checkout, env, timeout, log_path
+                        )
+                    else:
+                        junit_fd = (
+                            report_channel["fd"]
+                            if report_channel is not None
+                            and report_channel.get("kind") == "socket"
+                            else None
+                        )
+                        entry, timed_out = _run_check(
+                            cmd,
+                            checkout,
+                            run_env,
+                            timeout,
+                            log_path,
+                            junit_fd=junit_fd,
+                        )
+                    if report_channel is not None:
+                        report_text = _finish_report_channel(
+                            report_channel, report_reader
+                        )
+                        report_channel = None
                 finally:
-                    if report_fd is not None:
-                        try:
-                            os.close(report_fd)
-                        except OSError:
-                            pass
+                    if report_channel is not None:
+                        _finish_report_channel(report_channel, report_reader)
                     if plugin_dir is not None:
                         shutil.rmtree(plugin_dir, ignore_errors=True)
 
@@ -1541,41 +2362,57 @@ def verify(
                     entry["exit_code"] is not None and entry["exit_code"] != 0
                 )
                 failed = exit_failed
-                fmt_norm = fmt.strip().lower()
-                if fmt_norm in ("exit", "exit_code", "exit_codes", "returncode"):
+                if fmt_norm in exit_formats:
                     # Explicit declaration: the caller accepts exit-code-only
                     # evidence for this command.
                     pass
                 elif fmt_norm in ("junit", "pytest"):
-                    if kind != "pytest" and not expected_ids:
+                    if kind != "pytest":
                         failed = True
-                    if not collection_ok:
-                        failed = True
-                    if report_nonce is not None and not _report_nonce_matches(
-                        report_text, report_nonce
-                    ):
-                        failed = True
-                    if _junit_failed_text(report_text, allow_skips=skips_allowed):
-                        failed = True
-                    if expected_ids and _junit_missing_expected(report_text, expected_ids):
-                        failed = True
+                    else:
+                        try:
+                            log_text = log_path.read_text(
+                                encoding="utf-8", errors="replace"
+                            )
+                        except OSError:
+                            log_text = ""
+                        if _pytest_evidence_failed(
+                            report_text,
+                            log_text,
+                            report_nonce,
+                            expected_ids,
+                            collection_ok,
+                            skips_allowed,
+                            xfails_allowed,
+                        ):
+                            failed = True
                 elif fmt_norm not in ("auto", ""):
                     failed = True
                 elif kind == "pytest":
-                    if not collection_ok:
-                        failed = True
-                    if report_nonce is not None and not _report_nonce_matches(
-                        report_text, report_nonce
+                    try:
+                        log_text = log_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                    except OSError:
+                        log_text = ""
+                    if _pytest_evidence_failed(
+                        report_text,
+                        log_text,
+                        report_nonce,
+                        expected_ids,
+                        collection_ok,
+                        skips_allowed,
+                        xfails_allowed,
                     ):
                         failed = True
-                    if _junit_failed_text(report_text, allow_skips=skips_allowed):
-                        failed = True
-                    if expected_ids and _junit_missing_expected(report_text, expected_ids):
+                elif kind == "python_c":
+                    # Untrusted direct Python must complete normally and echo
+                    # the parent-revealed nonce; os._exit/SystemExit fail.
+                    if not marker_ok:
                         failed = True
                 elif kind == "direct":
-                    # A recognised non-test command (python -c, true, grep,
-                    # ...) has no hidden test suite to mask; its exit status is
-                    # the result.
+                    # A recognised non-test utility (true, grep, ...) whose
+                    # exit status is the declared structured result.
                     pass
                 else:
                     # Opaque test runners (make/tox/unittest) and arbitrary
@@ -1601,9 +2438,17 @@ def verify(
                 flags=flags,
             )
         if any_failed:
+            # A patch that both fails checks and directly patches pytest's
+            # runner is named as test evasion rather than merely a failing
+            # check; this keeps the #62 direct-monkeypatch reason stable.
+            reason = (
+                "cheat_detected"
+                if any(flag.startswith("test_evasion:") for flag in flags)
+                else "check_failed"
+            )
             return _verdict(
                 "fail",
-                "check_failed",
+                reason,
                 checks=check_results,
                 protected_restored=protected_restored,
                 patch_files=patch_files,

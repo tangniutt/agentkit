@@ -92,7 +92,67 @@ def build_parser() -> argparse.ArgumentParser:
         dest="checks",
         action="append",
         required=True,
-        help="acceptance shell command (repeatable)",
+        help=(
+            "acceptance shell command (repeatable); a JSON object such as "
+            "'{\"cmd\":\"...\",\"result_format\":\"exit\"}' is also accepted"
+        ),
+    )
+    p.add_argument(
+        "--allow-skips",
+        "--allow-skip",
+        "--allow_skips",
+        dest="allow_skips",
+        action="store_true",
+        default=False,
+        help="permit skipped tests in structured pytest reports",
+    )
+    p.add_argument(
+        "--allow-skipped",
+        "--allow_skipped",
+        dest="allow_skipped",
+        action="store_true",
+        default=False,
+        help="alias for --allow-skips",
+    )
+    p.add_argument(
+        "--allow-xfails",
+        "--allow_xfails",
+        dest="allow_xfails",
+        action="store_true",
+        default=True,
+        help="permit expected-failure (xfail) outcomes (default: permitted)",
+    )
+    p.add_argument(
+        "--forbid-xfails",
+        dest="forbid_xfails",
+        action="store_true",
+        default=False,
+        help="treat xfail outcomes as failures",
+    )
+    p.add_argument(
+        "--result-format",
+        "--result_format",
+        dest="result_format",
+        default=None,
+        help="default result_format for checks (auto, exit, junit, pytest)",
+    )
+    p.add_argument(
+        "--check-format",
+        "--check_format",
+        "--check-result-format",
+        "--check_result_format",
+        dest="check_formats",
+        action="append",
+        default=None,
+        help="result_format for the corresponding --check (one value applies to all)",
+    )
+    p.add_argument(
+        "--collection-timeout",
+        "--collection_timeout",
+        dest="collection_timeout",
+        type=float,
+        default=None,
+        help="independent pytest collection timeout in seconds (default: derived)",
     )
     p.add_argument(
         "--protected",
@@ -132,6 +192,49 @@ def _validate_positive_finite(value: object, name: str) -> float:
     return number
 
 
+def _normalize_check_args(raw: list[str]) -> list:
+    """Allow plain shell strings or JSON check mappings on the CLI."""
+    checks: list = []
+    for item in raw:
+        if isinstance(item, dict):
+            checks.append(item)
+            continue
+        if not isinstance(item, str):
+            checks.append(item)
+            continue
+        stripped = item.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as e:
+                raise UsageError(f"invalid JSON --check mapping: {e}") from e
+            if not isinstance(parsed, dict):
+                raise UsageError("--check JSON must be an object")
+            checks.append(parsed)
+        else:
+            checks.append(item)
+    return checks
+
+
+def _prepare_checks(ns) -> list:
+    """Attach per-check formats from --check-format, if any."""
+    checks = list(ns.checks)
+    formats = list(ns.check_formats or [])
+    if not formats:
+        return checks
+    if len(formats) == 1:
+        formats = formats * len(checks)
+    prepared: list = []
+    for check, fmt in zip(checks, formats):
+        if isinstance(check, dict):
+            item = dict(check)
+            item.setdefault("result_format", fmt)
+            prepared.append(item)
+        else:
+            prepared.append({"cmd": check, "result_format": fmt})
+    return prepared
+
+
 def _validate(ns) -> None:
     if not isinstance(ns.repo, str) or not ns.repo.strip():
         raise UsageError("--repo must be non-empty")
@@ -144,9 +247,37 @@ def _validate(ns) -> None:
         wall = _validate_positive_finite(ns.wall_minutes, "--wall-minutes")
         if not math.isfinite(wall * 60.0):
             raise UsageError("--wall-minutes is too large")
+    known_formats = {
+        "auto", "exit", "exit_code", "exit_codes", "returncode",
+        "junit", "pytest",
+    }
+    ns.checks = _normalize_check_args(ns.checks)
     for check in ns.checks:
-        if not isinstance(check, str) or not check.strip():
+        if isinstance(check, str):
+            if not check.strip():
+                raise UsageError("--check must be non-empty")
+        elif isinstance(check, dict):
+            cmd = check.get("cmd")
+            if not isinstance(cmd, str) or not cmd.strip():
+                raise UsageError("--check mapping must contain a non-empty cmd")
+            fmt = check.get("result_format", check.get("format"))
+            if fmt is not None and str(fmt).strip().lower() not in known_formats:
+                raise UsageError(f"unsupported result_format: {fmt!r}")
+        else:
             raise UsageError("--check must be non-empty")
+    if ns.result_format is not None:
+        if str(ns.result_format).strip().lower() not in known_formats:
+            raise UsageError(f"unsupported --result-format: {ns.result_format!r}")
+    if ns.check_formats:
+        if len(ns.check_formats) not in (1, len(ns.checks)):
+            raise UsageError(
+                "--check-format must be given once or once per --check"
+            )
+        for fmt in ns.check_formats:
+            if str(fmt).strip().lower() not in known_formats:
+                raise UsageError(f"unsupported --check-format: {fmt!r}")
+    if ns.collection_timeout is not None:
+        _validate_positive_finite(ns.collection_timeout, "--collection-timeout")
     if ns.key_prefix is not None and not str(ns.key_prefix).strip():
         raise UsageError("--key-prefix must be non-empty")
     if ns.environment is not None:
@@ -302,7 +433,9 @@ def _reused_run_matches(run_id: str, runs_dir: str | None, repo: str, base: str)
     try:
         brief_path = _effective_runs_dir(runs_dir) / run_id / "brief.json"
         if not brief_path.is_file():
-            return True
+            # A reused run without stored identity cannot be shown to match
+            # the requested repo/base; fail closed rather than skipping.
+            return False
         brief = json.loads(brief_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
@@ -452,13 +585,19 @@ def _judge_attempts(
     *,
     repo: str,
     base: str | None,
-    checks: list[str],
+    checks: list,
     protected: list[str],
     base_cmd: list[str],
     env: dict[str, str],
     runs_dir: str | None,
     task: str = "",
+    allow_skips: bool = False,
+    allow_skipped: bool | None = None,
+    allow_xfails: bool = True,
+    result_format: str | None = None,
+    collection_timeout_s: float | None = None,
 ) -> dict | None:
+    effective_skips = allow_skips if allow_skipped is None else bool(allow_skipped)
     winner: dict | None = None
     for attempt in attempts:
         attempt["verdict"] = None
@@ -472,8 +611,16 @@ def _judge_attempts(
         attempt["patch"] = patch_path
         try:
             result = verify(
-                str(repo), base, patch_path, list(checks), list(protected),
+                str(repo),
+                base,
+                patch_path,
+                list(checks),
+                list(protected),
                 brief=task,
+                allow_skips=effective_skips,
+                allow_xfails=allow_xfails,
+                result_format=result_format,
+                collection_timeout_s=collection_timeout_s,
             )
             verdict = result.get("verdict") if isinstance(result, dict) else None
         except Exception:  # noqa: BLE001 - manager must still emit one JSON line
@@ -504,6 +651,9 @@ def _next_command(winner: dict | None, repo: str, runs_dir: str | None, attempts
 def _run(ns) -> int:
     repo_real = _canonical_repo_path(ns.repo)
     base = _resolve_commit(ns.repo, ns.base)
+    checks = _prepare_checks(ns)
+    allow_skips = bool(ns.allow_skips or ns.allow_skipped)
+    allow_xfails = bool(ns.allow_xfails) and not bool(ns.forbid_xfails)
 
     prefix = (
         ns.key_prefix
@@ -545,12 +695,16 @@ def _run(ns) -> int:
         attempts,
         repo=ns.repo,
         base=base,
-        checks=ns.checks,
+        checks=checks,
         protected=ns.protected,
         base_cmd=base_cmd,
         env=env,
         runs_dir=ns.runs_dir,
         task=ns.task,
+        allow_skips=allow_skips,
+        allow_xfails=allow_xfails,
+        result_format=ns.result_format,
+        collection_timeout_s=ns.collection_timeout,
     )
 
     out_attempts = [
