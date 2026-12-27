@@ -297,6 +297,21 @@ open(out, "w").write(json.dumps(info))
 '''
 
 
+def _assert_proc_environ_does_not_contain(pid: int, secret: str) -> None:
+    """Assert a worker environ has no secret when the kernel lets us read it.
+
+    ``PR_SET_DUMPABLE=0`` makes ``/proc/<pid>/environ`` unreadable to the same
+    uid (PermissionError), and a pid race can make it disappear.  In those
+    cases the environ is unobservable, which is the hardened outcome rather
+    than a leak.  If the file *is* readable, the fake key must be absent.
+    """
+    try:
+        env_bytes = Path(f"/proc/{pid}/environ").read_bytes()
+    except (FileNotFoundError, PermissionError):
+        return
+    assert secret.encode() not in env_bytes
+
+
 def test_worker_and_daemon_environ_never_contains_api_key(tmp_path, repo):
     probe_out = tmp_path / "worker_probe.json"
     probe_script = tmp_path / "probe.py"
@@ -345,11 +360,7 @@ def test_worker_and_daemon_environ_never_contains_api_key(tmp_path, repo):
     status = json.loads((runs_dir2 / out["run_id"] / "status.json").read_text())
     pid = status.get("pid")
     if pid:
-        try:
-            env_bytes = Path(f"/proc/{pid}/environ").read_bytes()
-            assert SECRET.encode() not in env_bytes
-        except FileNotFoundError:
-            pass
+        _assert_proc_environ_does_not_contain(pid, SECRET)
 
 
 def test_guardian_process_environ_never_contains_api_key(tmp_path, repo, monkeypatch):

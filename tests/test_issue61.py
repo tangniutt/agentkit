@@ -15,8 +15,12 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import re
-import tomllib
 from pathlib import Path
+
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 import pytest
 
