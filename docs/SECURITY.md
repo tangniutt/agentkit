@@ -18,6 +18,9 @@
 - The janitor only deletes its own run dirs/worktrees (marker-checked,
   symlink-refusing whitelist). Nothing else on disk is touched.
 - Docker runs are killed with their container; no orphan containers.
+- Local worker commands run in a per-command session; agentkit reaps that
+  session after each command and on cancel/wall-kill, so `nohup`/`&`
+  background processes do not survive run end.
 
 ## Acceptance cannot be gamed by editing tests
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -118,17 +119,31 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _validate_positive_finite(value: object, name: str) -> float:
+    """Validate one numeric option before any run is started."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UsageError(f"{name} must be a finite number > 0")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise UsageError(f"{name} must be a finite number > 0") from e
+    if not math.isfinite(number) or number <= 0:
+        raise UsageError(f"{name} must be a finite number > 0")
+    return number
+
+
 def _validate(ns) -> None:
     if not isinstance(ns.repo, str) or not ns.repo.strip():
         raise UsageError("--repo must be non-empty")
     if not isinstance(ns.task, str) or not ns.task.strip():
         raise UsageError("--task must be non-empty")
-    if ns.n < 1:
-        raise UsageError("--n must be >= 1")
-    if ns.poll_seconds <= 0:
-        raise UsageError("--poll-seconds must be > 0")
-    if ns.wall_minutes is not None and ns.wall_minutes <= 0:
-        raise UsageError("--wall-minutes must be > 0")
+    if isinstance(ns.n, bool) or not isinstance(ns.n, int) or ns.n < 1:
+        raise UsageError("--n must be a positive integer")
+    _validate_positive_finite(ns.poll_seconds, "--poll-seconds")
+    if ns.wall_minutes is not None:
+        wall = _validate_positive_finite(ns.wall_minutes, "--wall-minutes")
+        if not math.isfinite(wall * 60.0):
+            raise UsageError("--wall-minutes is too large")
     for check in ns.checks:
         if not isinstance(check, str) or not check.strip():
             raise UsageError("--check must be non-empty")
@@ -410,7 +425,12 @@ def _poll_until_terminal(attempts: list[dict], base_cmd: list[str], env: dict[st
                 still_pending.append(attempt)
         pending = still_pending
         if pending:
-            time.sleep(poll_seconds)
+            try:
+                time.sleep(poll_seconds)
+            except OverflowError:
+                # Valid finite but platform-unrepresentable sleep duration:
+                # fall back to a short poll instead of crashing with no JSON.
+                time.sleep(0.1)
 
 
 def _fetch_patch(base_cmd: list[str], run_id: str, env: dict[str, str], runs_dir: str | None) -> str | None:

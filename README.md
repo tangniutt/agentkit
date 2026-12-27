@@ -72,7 +72,7 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 | `inbox ack [--runs-dir D] <run_id> [--inbox DIR]` | 0 | `{"acked":bool,"run_id",…}` (idempotent; missing card = `acked:false`) |
 | `inbox shadow [--runs-dir D] [--inbox DIR] --patrol-file F` | 0 empty / 1 missing | `{"missing":[run_ids,…]}` |
 | `dashboard --runs-dir D --out FILE` | 0 / 3 | `{"out","runs","cards"}`; writes one self-contained read-only HTML snapshot |
-| `dashboard --runs-dir D --serve [--port 8765] [--host 127.0.0.1]` | 0 | foreground stdlib server; `GET /` page, `GET /api/state` the same snapshot as JSON |
+| `dashboard --runs-dir D --serve [--port 8765] [--host 127.0.0.1] [--allow-host H]` | 0 | foreground stdlib server; `GET /` page, `GET /api/state` the same snapshot as JSON |
 
 Exit codes: **0** ok/done, **1** failed, **2** usage error, **3** environment
 error (missing/non-git repo, disk full, unknown run id, docker failure). Every
@@ -87,7 +87,28 @@ failure JSON carries `reason` (one of `step_limit`, `wall_limit`, `model_error`,
 - Terminal states only `done` / `failed`. `done` requires a non-empty extracted
   patch; empty → `failed/empty_submission`. A guardian enforces the wall clock
   (kills the process group, removes the container) and detects worker death;
-  `run status` also self-heals on read.
+  `run status` also self-heals on read. The guardian is spawned before the
+  worker and the idempotency key is recorded before either child starts, so a
+  manager killed immediately after worker spawn cannot leave an unsupervised
+  worker or make a same-key rerun launch a second one. After a worker dies, any
+  children still in its process group (docker exec, git, shell helpers) are
+  reaped by process group; pid-reuse safety checks still apply to live pids.
+- Local worker bash commands run in a per-command session (vendored
+  LocalEnvironment behavior). agentkit reaps that command session when the
+  command returns and kills it on cancel/wall-kill, so **`nohup`/`&` background
+  processes are killed and do not survive command completion, cancel, or run
+  end**. Do not rely on detached background daemons persisting across commands.
+- `dashboard --serve --host 0.0.0.0` (or another non-loopback bind) accepts the
+  machine's actual interface IPs and hostname in the Host header; additional
+  names can be opted in with repeatable `--allow-host`. A loopback bind stays
+  strict and accepts only loopback Host headers, preserving DNS-rebinding
+  protection.
+- The failed-result retry `next` passes the original run's `brief.json` to
+  `run start --task-brief`, so the task text (including trailing newlines) is
+  preserved exactly without a `jq` dependency. The retry command remains one
+  copy-paste executable shell line and still carries `--runs-dir`.
+- `run status` keeps its one-line JSON bounded by truncating free-text status
+  fields when necessary; the executable `next` command is never truncated.
 - Parallelism is the manager's job: start N runs (own worktrees), split and
   merge yourself. Best-of-N + outer acceptance to pick the winner is the
   intended pattern; there is no in-tool subagent tree.
@@ -214,7 +235,8 @@ stable prefix from the task hash.
 
 `brief.json`, `status.json` (atomic tmp+rename), `events.jsonl` (append-only),
 `trajectory.json`, `patch.diff`, `worker.log`, `sealed-check.log`,
-`supervisor-state.json`. Worktrees under `<runs_dir>/worktrees/<run_id>/`,
+`supervisor-state.json`, and a transient `active-command.json` while a local
+command session is running. Worktrees under `<runs_dir>/worktrees/<run_id>/`,
 queue items under `<runs_dir>/queue/`, cards under `<runs_dir>/inbox/`, and
 best-of-N winner pointers under `<runs_dir>/groups/<group_id>.json`. A janitor
 removes only marker-carrying paths strictly inside the runs dir; symlinks and

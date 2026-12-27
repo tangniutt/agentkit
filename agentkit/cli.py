@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from . import dashboard as dashboard_mod
 from . import doctor as doctor_mod
@@ -50,6 +51,21 @@ def _finite_float(text: str) -> float:
     return value
 
 
+def _secret_fd_arg(text: str) -> int:
+    """argparse type for a private inherited pipe fd.
+
+    fd 0/1/2 are stdin/stdout/stderr and must never be read or closed, and a
+    huge integer would raise OverflowError deep in os.read (issue #65).
+    """
+    try:
+        value = int(text)
+    except (TypeError, ValueError) as e:
+        raise argparse.ArgumentTypeError("must be an integer file descriptor") from e
+    if value < 3 or value > 2_147_483_647:
+        raise argparse.ArgumentTypeError("must be an inherited pipe fd >= 3")
+    return value
+
+
 def emit(obj: dict) -> int:
     sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -66,6 +82,59 @@ def env_fail(msg: str, reason: str = "env_error", next_cmd: str = "agentkit run 
     return ENV
 
 
+STATUS_LINE_LIMIT = 800
+
+
+def _bounded_status_view(
+    view: dict,
+    *,
+    free_fields: tuple[str, ...] = ("reason",),
+    limit: int = STATUS_LINE_LIMIT,
+) -> tuple[dict, str]:
+    """Keep the one-line status under *limit* without touching executable next.
+
+    The previous code cut ``next`` to 200 chars when the line exceeded 800,
+    which routinely severed a trailing ``--runs-dir`` and made the command
+    unusable (issue #65).  Free-text/status fields (``reason``, ``detail``) are
+    truncated instead; ``next`` is never modified by this helper.
+    """
+    line = runner.one_line(view)
+    if len(line) <= limit:
+        return view, line
+    for field in free_fields:
+        value = view.get(field)
+        if isinstance(value, str) and value:
+            base = dict(view)
+            base[field] = None
+            if len(runner.one_line(base)) <= limit:
+                lo, hi = 0, len(value)
+                best = None
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    candidate = value[:mid]
+                    if mid < len(value) and mid > 0:
+                        candidate = candidate + "..."
+                    probe = dict(view)
+                    probe[field] = candidate
+                    if len(runner.one_line(probe)) <= limit:
+                        best = candidate
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                view[field] = best if best else None
+            else:
+                view[field] = None
+            line = runner.one_line(view)
+        elif value is not None and not isinstance(value, str):
+            view[field] = None
+            line = runner.one_line(view)
+        if len(line) <= limit:
+            break
+    # Never truncate next: an executable command is worth more than the
+    # soft length bound if a caller chose an extremely long runs-dir path.
+    return view, line
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(prog="agentkit", description="Thin manager wrapper over mini-SWE-agent")
     p.add_argument("--runs-dir", dest="root_runs_dir", default=None, help="runs directory (default ~/.agentkit/runs or AGENTKIT_RUNS_DIR)")
@@ -76,7 +145,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = rsub.add_parser("start", help="start a run")
     s.add_argument("--repo", required=True)
-    s.add_argument("--task", required=True)
+    s.add_argument("--task", default=None)
+    s.add_argument(
+        "--task-brief",
+        dest="task_brief",
+        default=None,
+        help="read exact task text from a brief.json (used by retry commands)",
+    )
     s.add_argument("--key", default=None)
     s.add_argument("--base", default=None)
     s.add_argument("--wall-minutes", type=_finite_float, default=runner.DEFAULT_WALL_MINUTES)
@@ -108,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--runs-dir", default=None)
     sv.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
     # Private inherited pipe fd carrying the API key (never an env var/argv value).
-    sv.add_argument("--api-key-fd", dest="api_key_fd", type=int, default=None, help=argparse.SUPPRESS)
+    sv.add_argument("--api-key-fd", dest="api_key_fd", type=_secret_fd_arg, default=None, help=argparse.SUPPRESS)
 
     ib = sub.add_parser("inbox", help="drain escalation cards")
     isub = ib.add_subparsers(dest="inbox_cmd")
@@ -133,6 +208,13 @@ def build_parser() -> argparse.ArgumentParser:
     db.add_argument("--serve", action="store_true", help="serve the dashboard over localhost")
     db.add_argument("--port", type=int, default=None, help="port for --serve (default 8765; 0 picks a free port)")
     db.add_argument("--host", default="127.0.0.1")
+    db.add_argument(
+        "--allow-host",
+        dest="allow_hosts",
+        action="append",
+        default=None,
+        help="extra Host header value to accept when serving (repeatable)",
+    )
 
     doc = sub.add_parser("doctor", help="diagnose local manager setup")
     doc.add_argument("--runs-dir", default=None)
@@ -157,13 +239,27 @@ def _run_list_next(store: RunStore) -> str:
 
 def cmd_run_start(ns) -> int:
     store = _store(ns)
+    task = ns.task
+    task_brief = getattr(ns, "task_brief", None)
+    if task_brief:
+        if task is not None:
+            raise UsageError("--task and --task-brief are mutually exclusive")
+        brief_path = Path(task_brief).expanduser()
+        if not brief_path.is_file():
+            raise EnvError(f"task brief not found: {brief_path}")
+        brief = read_json(brief_path)
+        if not isinstance(brief, dict) or not isinstance(brief.get("task"), str):
+            raise UsageError("task brief must be a JSON object with a string task")
+        task = brief["task"]
+    if task is None:
+        raise UsageError("--task is required")
     target_files = None
     if ns.target_files:
         target_files = [x.strip() for x in ns.target_files.split(",") if x.strip()]
     out, rc = runner.start_run(
         store,
         repo=ns.repo,
-        task=ns.task,
+        task=task,
         key=ns.key,
         base=ns.base,
         wall_minutes=ns.wall_minutes,
@@ -181,19 +277,16 @@ def cmd_run_start(ns) -> int:
 
 def cmd_run_status(ns) -> int:
     store = _store(ns)
-    if not store.run_dir(ns.run_id).is_dir():
+    run_dir = store.checked_run_dir(ns.run_id)
+    if not run_dir.is_dir():
         return env_fail(f"unknown run: {ns.run_id}", next_cmd=_run_list_next(store))
     status = runner.recover_status(store, ns.run_id)
     if status is None:
         return env_fail(f"run {ns.run_id} has no status.json", next_cmd=_run_list_next(store))
     if status.get("state") in ("done", "failed"):
-        st.scrub_run_files(store.run_dir(ns.run_id))
+        st.scrub_run_files(run_dir)
     view = runner.status_view(store, ns.run_id, status)
-    line = runner.one_line(view)
-    if len(line) > 800:
-        # paths/diffstat only; keep hard bound without worker text
-        view["next"] = view["next"][:200]
-        line = runner.one_line(view)
+    view, _line = _bounded_status_view(view)
     emit(view)
     if status.get("state") == "failed":
         return ENV if status.get("reason") == "env_error" else FAILED
@@ -202,7 +295,7 @@ def cmd_run_status(ns) -> int:
 
 def cmd_run_result(ns) -> int:
     store = _store(ns)
-    run_dir = store.run_dir(ns.run_id)
+    run_dir = store.checked_run_dir(ns.run_id)
     if not run_dir.is_dir():
         return env_fail(f"unknown run: {ns.run_id}", next_cmd=_run_list_next(store))
     status = runner.recover_status(store, ns.run_id)
@@ -246,12 +339,14 @@ def cmd_run_result(ns) -> int:
     out["next"] = nxt
     if status.get("detail"):
         out["detail"] = str(status["detail"])[:300]
+    out, _line = _bounded_status_view(out, free_fields=("detail", "reason"))
     emit(out)
     return ENV if reason == "env_error" else FAILED
 
 
 def cmd_run_cancel(ns) -> int:
     store = _store(ns)
+    store.checked_run_dir(ns.run_id)
     out, rc = runner.cancel_run(store, ns.run_id)
     emit(out)
     return rc
@@ -340,7 +435,12 @@ def cmd_supervise(ns) -> int:
     if not getattr(ns, "once", False):
         raise UsageError("supervise requires --once (no daemon)")
     # Key handed over by a worker/daemon over a private pipe fd (issue #58).
-    api_key = st.read_secret_fd(getattr(ns, "api_key_fd", None))
+    # Validate before reading: fd 1 used to be read+closed, swallowing stdout,
+    # and huge ints raised OverflowError (issue #65).
+    fd = getattr(ns, "api_key_fd", None)
+    if fd is not None and not st.secret_fd_ready(fd):
+        raise UsageError("--api-key-fd must be an open inherited pipe fd >= 3")
+    api_key = st.read_secret_fd(fd)
     if api_key:
         st.set_process_api_key(api_key)
     store = _store(ns)
@@ -361,6 +461,7 @@ def cmd_inbox_list(ns) -> int:
 
 
 def cmd_inbox_ack(ns) -> int:
+    st.validate_run_id(ns.run_id)
     store = _store(ns)
     out, rc = inbox_mod.ack_card(
         store, ns.run_id, inbox=getattr(ns, "inbox", None)
@@ -389,8 +490,16 @@ def cmd_dashboard(ns) -> int:
         return rc
     if ns.port is not None and (ns.port < 0 or ns.port > 65535):
         raise UsageError("--port must be between 0 and 65535")
+    allow_hosts: list[str] = []
+    for raw in getattr(ns, "allow_hosts", None) or []:
+        normalized = dashboard_mod._normalize_host_header(raw)
+        if normalized is None:
+            raise UsageError(f"invalid --allow-host: {raw!r}")
+        allow_hosts.append(normalized)
     port = 8765 if ns.port is None else ns.port
-    return dashboard_mod.serve_runs(store.runs_dir, host=ns.host, port=port)
+    return dashboard_mod.serve_runs(
+        store.runs_dir, host=ns.host, port=port, allow_hosts=allow_hosts
+    )
 
 
 def cmd_accept_gate(ns) -> int:
