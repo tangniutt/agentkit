@@ -236,21 +236,56 @@ def test_wall_recovery_reaps_same_pgid_child_after_worker_death(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _machine_ipv4() -> str:
-    for info in socket.getaddrinfo(socket.gethostname(), None):
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            continue
-        if ip.version == 4 and not ip.is_loopback:
-            return ip.compressed
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def _non_loopback_ipv4(value: object) -> str | None:
+    """Return a compressed non-loopback IPv4 literal, or None."""
     try:
+        ip = ipaddress.ip_address(str(value).split("%", 1)[0])
+    except ValueError:
+        return None
+    if ip.version == 4 and not ip.is_loopback:
+        return ip.compressed
+    return None
+
+
+def _machine_ipv4() -> str | None:
+    """Best-effort machine IPv4; never let unresolvable hostnames crash tests.
+
+    Hostname resolution can raise ``socket.gaierror`` (an ``OSError``) on
+    containers whose hostname is absent from DNS / /etc/hosts.  Fall through to
+    the UDP route probe; if that also fails or only yields loopback, return
+    ``None`` so callers exercise the explicit ``--allow-host`` path instead of
+    silently skipping it.
+    """
+    try:
+        hostname = socket.gethostname()
+    except OSError:
+        hostname = ""
+    if hostname:
+        try:
+            infos = socket.getaddrinfo(hostname, None)
+        except OSError:
+            infos = []
+        for info in infos:
+            candidate = _non_loopback_ipv4(info[4][0])
+            if candidate is not None:
+                return candidate
+
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.connect(("192.0.2.1", 9))
-        return sock.getsockname()[0]
+        candidate = _non_loopback_ipv4(sock.getsockname()[0])
+        if candidate is not None:
+            return candidate
+    except OSError:
+        pass
     finally:
-        sock.close()
-    raise AssertionError("no non-loopback IPv4 address available")
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return None
 
 
 def _start_dashboard(runs_dir: Path, *extra: str):
@@ -313,10 +348,17 @@ def test_dashboard_wildcard_bind_allows_machine_ip_and_explicit_host(tmp_path):
         runs_dir, "--host", "0.0.0.0", "--allow-host", "dashboard.example"
     )
     try:
-        status, body = _get_with_host(port, machine_ip)
-        assert status == 200 and "r-dash" in body, (status, body)
+        if machine_ip is not None:
+            status, body = _get_with_host(port, machine_ip)
+            assert status == 200 and "r-dash" in body, (status, body)
+        else:
+            # No interface IP could be determined; wildcard bind still must not
+            # accept an unrelated non-loopback Host.
+            status, _ = _get_with_host(port, "192.0.2.1")
+            assert status == 403
         status, _ = _get_with_host(port, "localhost")
         assert status == 200
+        # Explicit --allow-host remains exercised even when machine IP is unknown.
         status, _ = _get_with_host(port, "dashboard.example")
         assert status == 200
         status, _ = _get_with_host(port, "evil.example")
@@ -332,11 +374,14 @@ def test_dashboard_loopback_bind_stays_strict(tmp_path):
         {"run_id": "r-dash", "state": "done", "reason": None, "step": 1, "elapsed_s": 1},
     )
     machine_ip = _machine_ipv4()
+    # If no machine IP could be determined, still probe a fixed non-loopback
+    # literal: a loopback bind must reject it too.
+    bad_ips = [machine_ip] if machine_ip is not None else ["192.0.2.1"]
     proc, port = _start_dashboard(runs_dir, "--host", "127.0.0.1")
     try:
         status, _ = _get_with_host(port, "localhost")
         assert status == 200
-        for bad_host in (machine_ip, "evil.example"):
+        for bad_host in (*bad_ips, "evil.example"):
             status, body = _get_with_host(port, bad_host)
             assert status == 403, (bad_host, status, body)
             assert "r-dash" not in body

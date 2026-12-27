@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import __version__
 from . import dashboard as dashboard_mod
 from . import doctor as doctor_mod
 from . import inbox as inbox_mod
@@ -138,6 +139,7 @@ def _bounded_status_view(
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(prog="agentkit", description="Thin manager wrapper over mini-SWE-agent")
     p.add_argument("--runs-dir", dest="root_runs_dir", default=None, help="runs directory (default ~/.agentkit/runs or AGENTKIT_RUNS_DIR)")
+    p.add_argument("--version", action="store_true", help="show version and exit")
     sub = p.add_subparsers(dest="cmd")
 
     run = sub.add_parser("run", help="manage runs")
@@ -543,6 +545,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)
+        if ns.version:
+            if ns.cmd is not None:
+                raise UsageError("--version cannot be combined with a command")
+            sys.stdout.write(f"{__version__}\n")
+            sys.stdout.flush()
+            return OK
         if ns.cmd == "doctor":
             handler = cmd_doctor
         elif ns.cmd == "accept-gate":
