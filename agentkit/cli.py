@@ -13,6 +13,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 
 from . import dashboard as dashboard_mod
 from . import doctor as doctor_mod
@@ -260,12 +261,17 @@ def cmd_run_list(ns) -> int:
     store = _store(ns)
     runs = []
     if store.runs_dir.is_dir():
+        # Share ONE duty-settle budget across the list.  A per-run wait made a
+        # list of N unacked terminal runs take N * 1.5 s (issue #64).
+        duty_deadline = time.monotonic() + runner.DUTY_SETTLE_WAIT_S
         for entry in sorted(store.runs_dir.iterdir()):
             if not entry.is_dir() or entry.is_symlink():
                 continue
             if not (entry / "status.json").is_file():
                 continue
-            status = runner.recover_status(store, entry.name)
+            status = runner.recover_status(
+                store, entry.name, duty_deadline=duty_deadline
+            )
             if not status:
                 continue
             elapsed = int(status.get("elapsed_s", 0) or 0)

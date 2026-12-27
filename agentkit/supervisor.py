@@ -42,6 +42,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -63,11 +64,20 @@ ACTION_ESCALATE = "escalate"
 ACTION_SEALED_CHECK = "sealed_check"
 
 # A model_error caused by rate-limit/quota exhaustion must not be retried
-# into a daily cap.  This is detected only from the run's recorded error
-# text; the text itself is never copied into events or cards.
+# into a daily cap.  Classification prefers structured HTTP status / error
+# type fields; free text is only checked for known quota signatures, never
+# for a bare "429" that could simply be a request id (issue #64).
 _QUOTA_ERROR_RE = re.compile(
-    r"rate[\s_-]*limit|quota|too[\s_-]*many[\s_-]*requests"
-    r"|resource[\s_-]*exhausted|throttl|(?<!\d)429(?!\d)",
+    r"rate[\s_-]*limit|too[\s_-]*many[\s_-]*requests|resource[\s_-]*exhausted"
+    r"|throttl|\bquota\b|credit balance (?:is )?too low|insufficient credits?"
+    r"|out of credits|billing[\s_-]*(?:hard[\s_-]*)?limit"
+    r"|exceeded your current quota",
+    re.IGNORECASE,
+)
+_QUOTA_HTTP_STATUS_RE = re.compile(
+    r"(?:http(?:[\s_-]*(?:status|code))?|status(?:[\s_-]*code)?"
+    r"|error(?:[\s_-]*code)?|response(?:[\s_-]*code)?)"
+    r"\s*[:=]?\s*(?:HTTP\s*)?(429|402)\b",
     re.IGNORECASE,
 )
 
@@ -76,6 +86,7 @@ SEALED_FAIL_KIND = "sealed_fail"
 SEALED_CHECK_FAILED_REASON = "sealed_check_failed"
 SEALED_CHECK_TIMEOUT_REASON = "sealed_check_timeout"
 SEALED_LOG_NAME = "sealed-check.log"
+SEALED_PID_NAME = "sealed-check.pid"
 SEALED_LOG_TAIL_CHARS = 2000
 
 GROUP_WINNER_KIND = "group_winner"
@@ -130,11 +141,17 @@ def read_state(run_dir: Path) -> dict:
             state["retry_count"] = 0
         state["restart_used"] = bool(data.get("restart_used"))
         state["next_started"] = bool(data.get("next_started"))
+        intent = data.get("next_intent")
+        if isinstance(intent, dict):
+            state["next_intent"] = intent
     return state
 
 
 def write_state(run_dir: Path, state: dict) -> None:
-    # Keep exactly the five contracted duty-state fields.
+    # Keep the five contracted duty-state fields.  An in-flight queue intent is
+    # persisted as an optional sixth field only while a done run is between
+    # launching the next item and acknowledging its own terminal event; it is
+    # what lets a SIGKILLed supervisor resume without launching a second item.
     out = {
         "acked_id": state.get("acked_id"),
         "actions": list(state.get("actions") or []),
@@ -142,6 +159,9 @@ def write_state(run_dir: Path, state: dict) -> None:
         "restart_used": bool(state.get("restart_used")),
         "next_started": bool(state.get("next_started")),
     }
+    intent = state.get("next_intent")
+    if isinstance(intent, dict):
+        out["next_intent"] = st.redact_value(intent)
     atomic_write_json(state_path(run_dir), out)
 
 
@@ -256,9 +276,40 @@ def append_terminal_event(
 # return immediately and no sealed-check child becomes an orphan.
 HOOK_SYNC_WAIT_S = 2.0
 
-# Live detached supervisor processes (kept so Popen does not warn/clean them
-# up while they still settle a run).
+# Live detached supervisor processes.  Each one gets a daemon reaper thread so
+# a long-lived caller never accumulates zombies after a short synchronous grace.
 _DETACHED_SUPERVISORS: list[subprocess.Popen] = []
+_DETACHED_SUPERVISORS_LOCK = threading.Lock()
+
+
+def _reap_detached_supervisors() -> None:
+    """Drop already-finished detached processes from the live list.
+
+    A reaper thread normally calls ``wait()`` and removes the process; this is
+    a cheap belt-and-braces sweep for callers that invoke us repeatedly.
+    """
+    with _DETACHED_SUPERVISORS_LOCK:
+        alive: list[subprocess.Popen] = []
+        for proc in _DETACHED_SUPERVISORS:
+            try:
+                if proc.poll() is None:
+                    alive.append(proc)
+            except Exception:
+                continue
+        _DETACHED_SUPERVISORS[:] = alive
+
+
+def _reap_detached_supervisor(proc: subprocess.Popen) -> None:
+    try:
+        proc.wait()
+    except Exception:
+        pass
+    finally:
+        with _DETACHED_SUPERVISORS_LOCK:
+            try:
+                _DETACHED_SUPERVISORS.remove(proc)
+            except ValueError:
+                pass
 
 
 @contextmanager
@@ -319,6 +370,7 @@ def invoke_supervisor(
     Failure is swallowed; the durable terminal event remains for a later
     explicit ``agentkit supervise --once`` invocation.
     """
+    _reap_detached_supervisors()
     try:
         cmd = [
             sys.executable,
@@ -358,8 +410,17 @@ def invoke_supervisor(
             proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             # Async settlement: the supervisor keeps its own session and will
-            # finish the pass (sealed checks include) on its own.
-            _DETACHED_SUPERVISORS.append(proc)
+            # finish the pass (sealed checks include) on its own.  Reap it
+            # asynchronously so a long-lived caller never collects zombies.
+            with _DETACHED_SUPERVISORS_LOCK:
+                _DETACHED_SUPERVISORS.append(proc)
+            thread = threading.Thread(
+                target=_reap_detached_supervisor,
+                args=(proc,),
+                name="agentkit-supervisor-reaper",
+                daemon=True,
+            )
+            thread.start()
         except Exception:
             pass
     except Exception:
@@ -660,6 +721,33 @@ def _resolve_sealed_cwd(store: RunStore, run_dir: Path, raw_cwd: object) -> Path
     raise ValueError("sealed_checks cwd must be 'worktree' or an absolute path")
 
 
+def _sealed_pid_path(run_dir: Path) -> Path:
+    return run_dir / SEALED_PID_NAME
+
+
+def _reap_stale_sealed_check(run_dir: Path) -> None:
+    """Kill a still-live sealed check left by a SIGKILLed supervisor.
+
+    The bridge also watches a parent-death pipe and kills its own process
+    group, but a rerun can race ahead of the bridge's 50 ms poll.  The pid
+    marker closes that window: if the old check is still alive with the same
+    kernel start time, its process group is killed before a second one starts.
+    """
+    marker = _sealed_pid_path(run_dir)
+    data = read_json(marker)
+    if isinstance(data, dict):
+        pid = data.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                st.kill_tree(pid, expected_start_time=data.get("start_time"))
+            except Exception:
+                pass
+    try:
+        marker.unlink()
+    except OSError:
+        pass
+
+
 def _run_sealed_check(
     store: RunStore, run_dir: Path, spec: dict
 ) -> tuple[bool, str, int | None]:
@@ -667,7 +755,16 @@ def _run_sealed_check(
 
     Codes only ever enter cards.  Captured stdout/stderr is written only to
     ``<run_dir>/sealed-check.log``, truncated to its tail of <=2000 chars.
+
+    The check runs under a tiny clean bridge in its own session.  On timeout
+    the whole process group is SIGKILLed (even if the bridge leader itself
+    already exited).  The bridge also watches a pipe whose write end belongs to
+    the supervisor: if the supervisor is SIGKILLed, the pipe closes and the
+    bridge kills its process group, so no orphan check survives and a rerun
+    does not launch a duplicate live check.
     """
+    _reap_stale_sealed_check(run_dir)
+
     cmd = spec.get("cmd")
     if (
         not isinstance(cmd, list)
@@ -703,35 +800,90 @@ def _run_sealed_check(
     # fresh exec => dumpable=1, no key).  The bridge stays the sealed check's
     # direct parent, is never key-holding, and keeps the key-holding
     # supervisor (dumpable=0) out of /proc/<ppid>/environ reads.  The bridge
-    # is a session leader; timeout kills the whole process group.
+    # is a session leader; timeout kills the whole process group, and the
+    # parent-death pipe makes the bridge kill its group if we die first.
     bridge_code = (
-        "import subprocess, sys\n"
-        "raise SystemExit(subprocess.call(sys.argv[1:]))\n"
+        "import os, select, signal, subprocess, sys\n"
+        "watch_fd = int(sys.argv[1])\n"
+        "cmd = sys.argv[2:]\n"
+        "def kill_group():\n"
+        "    try:\n"
+        "        os.killpg(os.getpgrp(), signal.SIGKILL)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "p = subprocess.Popen(cmd)\n"
+        "while True:\n"
+        "    rc = p.poll()\n"
+        "    if rc is not None:\n"
+        "        raise SystemExit(rc)\n"
+        "    try:\n"
+        "        ready, _, _ = select.select([watch_fd], [], [], 0.05)\n"
+        "    except (OSError, ValueError):\n"
+        "        break\n"
+        "    if ready:\n"
+        "        try:\n"
+        "            data = os.read(watch_fd, 1)\n"
+        "        except OSError:\n"
+        "            data = b''\n"
+        "        if not data:\n"
+        "            kill_group()\n"
+        "            raise SystemExit(137)\n"
+        "raise SystemExit(p.wait())\n"
     )
-    bridge_cmd = [sys.executable, "-c", bridge_code, *cmd]
+    watch_r = -1
+    watch_w = -1
     proc: subprocess.Popen | None = None
     try:
-        proc = subprocess.Popen(
-            bridge_cmd,
-            cwd=str(cwd),
-            env=st.minimal_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        try:
+            watch_r, watch_w = os.pipe()
+        except OSError:
+            return False, SEALED_CHECK_FAILED_REASON, None
+        bridge_cmd = [sys.executable, "-c", bridge_code, str(watch_r), *cmd]
+        try:
+            proc = subprocess.Popen(
+                bridge_cmd,
+                cwd=str(cwd),
+                env=st.minimal_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                pass_fds=(watch_r,),
+            )
+        except (OSError, ValueError):
+            return False, SEALED_CHECK_FAILED_REASON, None
+        # Parent keeps only the write end; when this process dies (including
+        # SIGKILL) the kernel closes it and the bridge sees EOF.
+        try:
+            os.close(watch_r)
+        except OSError:
+            pass
+        watch_r = -1
+        try:
+            atomic_write_json(
+                _sealed_pid_path(run_dir),
+                {
+                    "pid": proc.pid,
+                    "start_time": st.process_start_time(proc.pid),
+                },
+            )
+        except OSError:
+            pass
         try:
             output, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as e:
             timed_out = True
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+            # The bridge leader may already have exited while a grandchild
+            # still holds stdout open.  killpg(proc.pid) still reaches every
+            # process that inherited the bridge's process group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                st.kill_tree(proc.pid)
+            except Exception:
+                pass
             try:
                 rest, _ = proc.communicate(timeout=5)
                 if rest:
@@ -746,6 +898,21 @@ def _run_sealed_check(
         returncode = int(proc.returncode) if proc.returncode is not None else None
     except (OSError, ValueError):
         return False, SEALED_CHECK_FAILED_REASON, None
+    finally:
+        if watch_r >= 0:
+            try:
+                os.close(watch_r)
+            except OSError:
+                pass
+        if watch_w >= 0:
+            try:
+                os.close(watch_w)
+            except OSError:
+                pass
+        try:
+            _sealed_pid_path(run_dir).unlink()
+        except OSError:
+            pass
 
     try:
         log_path.write_text(st.redact_text(_tail_text(output)), encoding="utf-8")
@@ -756,8 +923,22 @@ def _run_sealed_check(
     return returncode == 0, (SEALED_CHECK_FAILED_REASON if returncode else ""), returncode
 
 
-def _start_restart(store: RunStore, brief: dict, state: dict) -> str:
-    """Launch the single allowed retry run and initialize inherited duty state."""
+def _start_restart(
+    store: RunStore,
+    brief: dict,
+    state: dict,
+    *,
+    run_id: str | None = None,
+    sealed_spec: dict | None = None,
+    sealed_qfile: Path | None = None,
+) -> str:
+    """Launch the single allowed retry run and initialize inherited duty state.
+
+    The retry inherits any manager-sealed acceptance association from the
+    original run (issue #64): its brief carries the spec and, for a queued
+    association item, the source queue path.  Chaining from the retry is then
+    gated on that check and the original item is consumed instead of stranded.
+    """
     from . import runner  # local import avoids a module cycle
 
     key = brief.get("key")
@@ -786,6 +967,10 @@ def _start_restart(store: RunStore, brief: dict, state: dict) -> str:
     stub_transcript = brief.get("stub_transcript")
     if not isinstance(stub_transcript, str) or not stub_transcript:
         stub_transcript = None
+    group = brief.get("group")
+    if not isinstance(group, str) or not group.strip():
+        group = None
+    spec = sealed_spec if isinstance(sealed_spec, dict) else None
 
     out, rc = runner.start_run(
         store,
@@ -798,22 +983,55 @@ def _start_restart(store: RunStore, brief: dict, state: dict) -> str:
         target_files=target_files,
         environment=environment,
         stub_transcript=stub_transcript,
+        group=group,
+        sealed_checks=spec,
+        sealed_source_queue=str(sealed_qfile) if sealed_qfile is not None else None,
     )
     new_run_id = out.get("run_id") if isinstance(out, dict) else None
     if rc != 0 or not new_run_id:
         raise RuntimeError("restart launch failed")
 
-    retry_count = int(state.get("retry_count") or 0) + 1
-    retry_state = {
-        "acked_id": None,
-        "actions": [],
-        "retry_count": retry_count,
-        "restart_used": True,
-        "next_started": False,
-    }
-    # The supervisor flock is held while this is written, so a fast retry
-    # worker's hook cannot observe the retry run before inheritance is set.
-    write_state(store.run_dir(str(new_run_id)), retry_state)
+    retry_dir = store.run_dir(str(new_run_id))
+    if spec is not None or sealed_qfile is not None:
+        # Patch the retry brief even when ``start_run`` returned an already
+        # existing run (the previous supervisor may have been SIGKILLed after
+        # creating it but before recording the association).
+        try:
+            retry_brief = read_json(retry_dir / "brief.json")
+            if isinstance(retry_brief, dict):
+                changed = False
+                if spec is not None and not isinstance(retry_brief.get("sealed_checks"), dict):
+                    retry_brief["sealed_checks"] = spec
+                    changed = True
+                if sealed_qfile is not None:
+                    src = str(sealed_qfile)
+                    if retry_brief.get("sealed_source_queue") != src:
+                        retry_brief["sealed_source_queue"] = src
+                        changed = True
+                if changed:
+                    atomic_write_json(retry_dir / "brief.json", retry_brief)
+        except OSError:
+            pass
+
+    # If a previous SIGKILLed pass already launched *and* settled this retry
+    # (its own hook may run once the flock is released), never re-arm it by
+    # overwriting a durable ack.  Only initialize fresh duty state.
+    try:
+        settled = read_state(retry_dir)
+    except OSError:
+        settled = {}
+    if not settled.get("acked_id") and not settled.get("next_started"):
+        retry_count = int(state.get("retry_count") or 0) + 1
+        retry_state = {
+            "acked_id": None,
+            "actions": [],
+            "retry_count": retry_count,
+            "restart_used": True,
+            "next_started": False,
+        }
+        # The supervisor flock is held while this is written, so a fast retry
+        # worker's hook cannot observe the retry run before inheritance is set.
+        write_state(retry_dir, retry_state)
     return str(new_run_id)
 
 
@@ -824,24 +1042,139 @@ def _consume_queue_file(qfile: Path) -> None:
         pass
 
 
-def _is_sealed_association(data: object) -> bool:
-    """True for a queue item that is not a launchable plain brief.
+def _is_launchable_brief(data: object) -> bool:
+    """True for a queue item that carries a real launchable brief.
 
-    A sealed association item (``sealed_checks`` and/or ``run_id`` with no
-    repo/task) belongs to its own run's drain and is never launched as the
-    next brief.
+    A full brief carrying ``sealed_checks`` is still launchable: the spec is
+    stored on the launched run and gates that run's own completion.
     """
     if not isinstance(data, dict):
         return False
+    repo = data.get("repo")
+    task = data.get("task")
+    return (
+        isinstance(repo, str)
+        and bool(repo.strip())
+        and isinstance(task, str)
+        and bool(task.strip())
+    )
+
+
+def _is_sealed_association(data: object) -> bool:
+    """True for a queue item that is not a launchable brief.
+
+    A sealed association item (``sealed_checks`` and/or ``run_id`` with no
+    repo/task) belongs to its own run's drain and is never launched as the
+    next brief.  A full brief (repo+task) with ``sealed_checks`` is *not* an
+    association: it is launched and its spec is inherited by the new run.
+    """
+    if not isinstance(data, dict):
+        return False
+    if _is_launchable_brief(data):
+        return False
     if isinstance(data.get("sealed_checks"), dict):
         return True
-    has_brief = (
-        isinstance(data.get("repo"), str)
-        and bool(data.get("repo", "").strip())
-        and isinstance(data.get("task"), str)
-        and bool(data.get("task", "").strip())
-    )
-    return data.get("run_id") is not None and not has_brief
+    return data.get("run_id") is not None
+
+
+def _queue_association(
+    store: RunStore, run_id: str, brief: dict | None = None
+) -> Path | None:
+    """Find the bare sealed-association queue item belonging to *run_id*.
+
+    Matches an explicit ``run_id`` first, then (when the item has no run_id)
+    the run's original key.  Full launchable briefs are never associations.
+    """
+    qfiles = _queue_files(store)
+    if not qfiles:
+        return None
+    for qfile in qfiles:
+        data = read_json(qfile)
+        if not isinstance(data, dict) or _is_launchable_brief(data):
+            continue
+        if data.get("run_id") == run_id and isinstance(data.get("sealed_checks"), dict):
+            return qfile
+    if isinstance(brief, dict):
+        key = brief.get("key")
+        if isinstance(key, str) and key:
+            for qfile in qfiles:
+                data = read_json(qfile)
+                if not isinstance(data, dict) or _is_launchable_brief(data):
+                    continue
+                if (
+                    data.get("run_id") is None
+                    and data.get("key") == key
+                    and isinstance(data.get("sealed_checks"), dict)
+                ):
+                    return qfile
+    return None
+
+
+def _sealed_for_run(
+    store: RunStore, run_id: str, brief: dict
+) -> tuple[dict | None, Path | None]:
+    """Resolve (sealed spec, source queue item) for one run.
+
+    The spec may travel on the run's own brief (full queue briefs and restarted
+    runs inherit it) or live in a bare queue association matched by run_id/key.
+    """
+    spec = brief.get("sealed_checks") if isinstance(brief, dict) else None
+    source_qfile: Path | None = None
+    raw_source = brief.get("sealed_source_queue") if isinstance(brief, dict) else None
+    if isinstance(raw_source, str) and raw_source:
+        candidate = Path(raw_source)
+        if candidate.is_file() and not candidate.is_symlink():
+            source_qfile = candidate
+    if isinstance(spec, dict):
+        return spec, source_qfile
+    qfile = _queue_association(store, run_id, brief)
+    if qfile is None:
+        return None, None
+    raw = read_json(qfile)
+    if isinstance(raw, dict) and isinstance(raw.get("sealed_checks"), dict):
+        return raw["sealed_checks"], qfile
+    return None, None
+
+
+def _existing_key_run(store: RunStore, key: object) -> str | None:
+    """Return the existing run id indexed by *key*, without repo/base checks."""
+    if not isinstance(key, str) or not key:
+        return None
+    data = read_json(store.keys_file)
+    if not isinstance(data, dict):
+        return None
+    rid = data.get(key)
+    if not isinstance(rid, str) or not rid:
+        return None
+    if not store.run_dir(rid).is_dir():
+        return None
+    return rid
+
+
+def _stamp_launched_run(
+    store: RunStore,
+    run_id: str,
+    claim: dict,
+    sealed_checks: dict | None,
+) -> None:
+    """Persist queue ownership/spec on a reused idempotent run directory."""
+    run_dir = store.run_dir(run_id)
+    brief = read_json(run_dir / "brief.json")
+    if not isinstance(brief, dict):
+        return
+    changed = False
+    if isinstance(sealed_checks, dict) and not isinstance(brief.get("sealed_checks"), dict):
+        brief["sealed_checks"] = sealed_checks
+        changed = True
+    existing = brief.get("queue_claim")
+    if not isinstance(existing, dict):
+        brief["queue_claim"] = claim
+        changed = True
+    if changed:
+        try:
+            atomic_write_json(run_dir / "brief.json", brief)
+        except OSError:
+            pass
 
 
 def _launch_next_brief(
@@ -850,15 +1183,20 @@ def _launch_next_brief(
     exclude: Path | None = None,
     current_run_id: str | None = None,
     errors: list[str] | None = None,
+    consume: bool = True,
 ) -> tuple[str | None, Path | None]:
-    """Launch the first launchable queue brief and consume it once.
+    """Launch the first launchable queue brief and (optionally) consume it once.
 
     Returns ``(new_run_id, consumed_path)`` or ``(None, None)``.  Sealed
     association items (a ``run_id`` and/or ``sealed_checks`` with no brief)
     are skipped — they belong to their own run's drain and are not next
-    briefs.  A malformed or unlaunchable head is reported to ``errors`` and
-    skipped so the next candidate is tried: one bad head cannot wedge every
-    later done run (the bad item stays on disk for the manager to inspect).
+    briefs.  Full briefs carrying ``sealed_checks`` are launchable and the
+    spec is stored on the launched run.
+
+    With ``consume=False`` the queue item stays on disk so the caller can
+    persist its launch intent/verdict first; the launch itself is idempotent
+    via the brief key.  A malformed or unlaunchable head is reported to
+    ``errors`` and skipped so one bad head cannot wedge every later done run.
     Never raises for a bad queue item.
     """
     from . import runner  # local import avoids a module cycle
@@ -869,6 +1207,14 @@ def _launch_next_brief(
         data = read_json(qfile)
         if _is_sealed_association(data):
             continue
+        if not _is_launchable_brief(data):
+            # Let _load_queue_brief report the precise malformed-head reason.
+            try:
+                _load_queue_brief(qfile)
+            except ValueError as e:
+                if errors is not None:
+                    errors.append(f"queue {qfile.name}: {e}")
+            continue
         try:
             brief = _load_queue_brief(qfile)
         except ValueError as e:
@@ -878,15 +1224,46 @@ def _launch_next_brief(
         wall_minutes = brief["wall_minutes"]
         if wall_minutes is None:
             wall_minutes = runner.DEFAULT_WALL_MINUTES
+        key = brief.get("key")
+        existing_id = _existing_key_run(store, key)
+        if existing_id is not None:
+            existing_brief = read_json(store.run_dir(existing_id) / "brief.json")
+            claim = (
+                existing_brief.get("queue_claim")
+                if isinstance(existing_brief, dict)
+                else None
+            )
+            if isinstance(claim, dict):
+                owner = claim.get("parent_run_id")
+                source = claim.get("queue_file")
+                if owner is not None and owner != current_run_id:
+                    if errors is not None:
+                        errors.append(
+                            f"queue {qfile.name}: duplicate key {key} already claimed"
+                        )
+                    continue
+                if source is not None and source != qfile.name:
+                    if errors is not None:
+                        errors.append(
+                            f"queue {qfile.name}: duplicate key {key} already claimed"
+                        )
+                    continue
+        claim = {
+            "parent_run_id": current_run_id,
+            "queue_file": qfile.name,
+            "key": key if isinstance(key, str) else None,
+        }
         try:
             out, rc = runner.start_run(
                 store,
                 repo=brief["repo"],
                 task=brief["task"],
-                key=brief["key"],
+                key=key,
                 base=brief["base"],
                 wall_minutes=float(wall_minutes),
                 group=brief.get("group"),
+                sealed_checks=brief.get("sealed_checks"),
+                queue_claim=claim,
             )
         except Exception as e:  # noqa: BLE001 - never wedge on a bad head
             if errors is not None:
@@ -897,13 +1274,20 @@ def _launch_next_brief(
             if errors is not None:
                 errors.append(f"queue {qfile.name}: launch failed")
             continue
-        _consume_queue_file(qfile)
         if current_run_id is not None and str(new_run_id) == current_run_id:
             # An idempotent key hit returned the draining run itself: that is
             # not the next brief (issue #59 info) — keep looking.
             if errors is not None:
                 errors.append(f"queue {qfile.name}: self-launch")
             continue
+        _stamp_launched_run(
+            store,
+            str(new_run_id),
+            claim,
+            brief.get("sealed_checks"),
+        )
+        if consume:
+            _consume_queue_file(qfile)
         return str(new_run_id), qfile
     return None, None
 
@@ -1199,28 +1583,66 @@ def _group_pending_run_dirs(
     return _group_snapshot(store, group_id)[1]
 
 
-def _group_sealed_spec_for_run(store: RunStore, run_id: str, brief: dict) -> tuple[dict | None, Path | None]:
+def _group_sealed_spec_for_run(
+    store: RunStore, run_id: str, brief: dict
+) -> tuple[dict | None, Path | None]:
     """Find the sealed_checks spec and its queue file association for a run.
 
-    Mirrors the S3 matching rule: a sealed queue item matches by ``run_id``,
-    or by ``key`` when it has no ``run_id`` association.
+    A spec may live on the run's own brief (a full queue brief carrying
+    sealed_checks, or a restart that inherited the original association) or in
+    a bare queue item matched by ``run_id``/``key``.
     """
-    qfile = _queue_item(store, run_id)
+    if isinstance(brief, dict) and isinstance(brief.get("sealed_checks"), dict):
+        raw_source = brief.get("sealed_source_queue")
+        qfile: Path | None = None
+        if isinstance(raw_source, str) and raw_source:
+            candidate = Path(raw_source)
+            if candidate.is_file() and not candidate.is_symlink():
+                qfile = candidate
+        return brief["sealed_checks"], qfile
+    qfile = _queue_association(store, run_id, brief)
     if qfile is None:
         return None, None
     raw = read_json(qfile)
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not isinstance(raw.get("sealed_checks"), dict):
         return None, None
-    sealed = raw.get("sealed_checks")
-    if not isinstance(sealed, dict):
-        return None, None
-    if raw.get("run_id") == run_id:
-        return sealed, qfile
-    if raw.get("run_id") is None:
-        brief_key = brief.get("key") if isinstance(brief, dict) else None
-        if raw.get("key") == brief_key:
-            return sealed, qfile
-    return None, None
+    return raw["sealed_checks"], qfile
+
+
+def _consume_settled_group_sealed_items(store: RunStore, group_id: str) -> None:
+    """Delete sealed queue associations after their member's verdict is durable.
+
+    Called at the END of a group settlement (winner file + every member card
+    and supervisor-state already written) and again on a no-pending pass so a
+    crash between the last state write and cleanup cannot strand an item.
+    """
+    members = _group_members(store, group_id)
+    if not members:
+        return
+    member_set = set(members)
+    keys = {}
+    for mid in members:
+        brief = read_json(store.run_dir(mid) / "brief.json")
+        if isinstance(brief, dict) and isinstance(brief.get("key"), str):
+            keys.setdefault(brief["key"], []).append(mid)
+    for qfile in _queue_files(store):
+        data = read_json(qfile)
+        if not isinstance(data, dict) or _is_launchable_brief(data):
+            continue
+        if not isinstance(data.get("sealed_checks"), dict):
+            continue
+        matched: list[str] = []
+        rid = data.get("run_id")
+        if isinstance(rid, str) and rid in member_set:
+            matched.append(rid)
+        elif rid is None and isinstance(data.get("key"), str):
+            matched.extend(keys.get(data["key"], []))
+        if not matched:
+            continue
+        if any(
+            read_state(store.run_dir(mid)).get("acked_id") for mid in matched
+        ):
+            _consume_queue_file(qfile)
 
 
 def _group_ack(
@@ -1309,6 +1731,10 @@ def _settle_group(
     """
     member_states, pending = _group_snapshot(store, group_id)
     if not pending:
+        # A prior pass may have been SIGKILLed after writing state/cards but
+        # before deleting the sealed associations.  Cleanup is idempotent and
+        # only touches items whose member already has a durable ack.
+        _consume_settled_group_sealed_items(store, group_id)
         return []
     for run_dir, _status, _event, _reconciled in pending:
         _backfill_run_group(store, run_dir, group_id)
@@ -1319,7 +1745,6 @@ def _settle_group(
     passed: dict[str, bool] = {}
     check_rc: dict[str, int | None] = {}
     check_reason: dict[str, str] = {}
-    consumed: set[Path] = set()
     for run_dir, status, _event, _reconciled in pending:
         run_id = run_dir.name
         brief = read_json(run_dir / "brief.json") or {}
@@ -1335,10 +1760,10 @@ def _settle_group(
             passed[run_id] = bool(ok)
             check_rc[run_id] = rc
             check_reason[run_id] = why or ""
-            if qfile is not None:
-                consumed.add(qfile)
-    for qfile in consumed:
-        _consume_queue_file(qfile)
+    # Deliberately NO queue deletion here: the winner file, all member cards
+    # and all supervisor states must be durable first (issue #64).  Deleting
+    # the sealed items here made a crash before winner selection look like
+    # every check had failed on rerun.
 
     # Phase 2: pick the winner.  An existing winner file is immutable.
     winner = _read_group_winner(store, group_id)
@@ -1489,6 +1914,10 @@ def _settle_group(
                 )
             )
 
+    # Phase 4: winner + cards + states are all durable; now it is safe to
+    # delete the sealed queue items.  A crash before here leaves the items in
+    # place so the next pass can reproduce the same verdict/winner.
+    _consume_settled_group_sealed_items(store, group_id)
     return results
 
 
@@ -1502,27 +1931,220 @@ def _group_ids_in_run(store: RunStore) -> list[str]:
     return sorted(gids)
 
 
-def _is_quota_error(status: dict, event: dict | None = None) -> bool:
-    """True when the run's recorded error text indicates quota/rate limiting.
+def _quota_type_token(value: str) -> bool:
+    """True when an error type/code/class name denotes a quota failure."""
+    norm = re.sub(r"[^a-z0-9]", "", value.lower())
+    if not norm:
+        return False
+    tokens = (
+        "ratelimit",
+        "toomanyrequests",
+        "insufficientquota",
+        "quotaexceeded",
+        "resourceexhausted",
+        "throttl",
+        "creditbalance",
+        "insufficientcredit",
+        "outofcredits",
+        "billinghardlimit",
+    )
+    return any(token in norm for token in tokens)
 
-    Only in-memory status/event fields are inspected; the free text is never
-    copied to a terminal event or escalation card.
+
+def _quota_from_text(text: str, depth: int = 0) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    if _QUOTA_ERROR_RE.search(text) or _QUOTA_HTTP_STATUS_RE.search(text):
+        return True
+    for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)\b", text):
+        if _quota_type_token(match.group(0)):
+            return True
+    # A provider detail may embed the structured JSON error object verbatim.
+    if depth < 3 and "{" in text and "}" in text:
+        start = text.find("{")
+        end = text.rfind("}")
+        if end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+            except (TypeError, ValueError):
+                pass
+            else:
+                if _quota_from_structured(parsed, depth + 1):
+                    return True
+    return False
+
+
+def _quota_from_structured(value: object, depth: int = 0) -> bool:
+    """Walk structured status/error fields for HTTP quota signals."""
+    if depth > 8:
+        return False
+    status_keys = {
+        "status_code",
+        "http_status",
+        "http_status_code",
+        "status",
+        "code",
+        "error_code",
+    }
+    type_keys = {"type", "error_type", "name", "exception", "class", "code", "error_code"}
+    text_keys = {"detail", "message", "error", "reason", "description", "title", "text"}
+    if isinstance(value, dict):
+        for key, item in value.items():
+            lk = str(key).lower().replace("-", "_")
+            if lk in status_keys:
+                if isinstance(item, int) and not isinstance(item, bool) and item in (429, 402):
+                    return True
+                if isinstance(item, str):
+                    token = item.strip()
+                    if token in ("429", "402"):
+                        return True
+                    if _quota_type_token(token):
+                        return True
+            if lk in type_keys and isinstance(item, str) and _quota_type_token(item):
+                return True
+            if isinstance(item, (dict, list)):
+                if _quota_from_structured(item, depth + 1):
+                    return True
+            elif isinstance(item, str) and lk in text_keys:
+                if _quota_from_text(item, depth + 1):
+                    return True
+        return False
+    if isinstance(value, list):
+        return any(_quota_from_structured(item, depth + 1) for item in value)
+    return False
+
+
+def _is_quota_error(status: dict, event: dict | None = None) -> bool:
+    """True when the run's recorded error indicates quota/rate limiting.
+
+    Structured fields (``status_code``/``http_status``/``type``/``code`` and
+    embedded JSON error bodies) are authoritative.  A bare ``429`` inside free
+    text is not matched unless it is tied to an HTTP-status expression, and
+    explicit quota phrases such as ``credit balance is too low`` are honoured.
+    Only in-memory status/event fields are inspected; free text is never copied
+    to a terminal event or escalation card.
     """
-    parts: list[str] = []
     for record in (status, event or {}):
+        if not isinstance(record, dict):
+            continue
+        if _quota_from_structured(record):
+            return True
         for key in ("detail", "error", "message"):
             value = record.get(key)
-            if value is None:
-                continue
-            if isinstance(value, str):
-                if value:
-                    parts.append(value)
-                continue
-            try:
-                parts.append(json.dumps(value, ensure_ascii=False))
-            except (TypeError, ValueError):
-                parts.append(str(value))
-    return bool(_QUOTA_ERROR_RE.search("\n".join(parts)))
+            if isinstance(value, str) and _quota_from_text(value):
+                return True
+    return False
+
+
+def _intent_state(
+    actions: list[str],
+    retry_count: int,
+    restart_used: bool,
+    intent: dict,
+) -> dict:
+    """Build the pre-ack supervisor state carrying an in-flight queue intent."""
+    return {
+        "acked_id": None,
+        "actions": list(actions),
+        "retry_count": int(retry_count or 0),
+        "restart_used": bool(restart_used),
+        "next_started": False,
+        "next_intent": intent,
+    }
+
+
+def _run_brief_key(store: RunStore, run_id: str) -> str | None:
+    brief = read_json(store.run_dir(run_id) / "brief.json")
+    key = brief.get("key") if isinstance(brief, dict) else None
+    return key if isinstance(key, str) and key else None
+
+
+def _resume_next_intent(
+    store: RunStore,
+    run_dir: Path,
+    inbox_dir: Path,
+    event: dict,
+    event_id: str,
+    status: dict,
+    state: dict,
+) -> dict:
+    """Finish a queue-launch/verdict intent persisted before a SIGKILL.
+
+    The launch itself already happened (idempotently by key) and the intent
+    file is durable.  Re-emit the card if needed, now delete the queue items
+    named in the intent (idempotent), and finally acknowledge the terminal
+    event.  Crucially, no *following* queue item is launched on resume.
+    """
+    intent = state.get("next_intent")
+    assert isinstance(intent, dict)
+    run_id = run_dir.name
+    actions = [str(a) for a in (intent.get("actions") or [])]
+    retry_count = int(intent.get("retry_count") if intent.get("retry_count") is not None else state.get("retry_count") or 0)
+    restart_used = bool(intent.get("restart_used", state.get("restart_used")))
+    next_run_id = intent.get("next_run_id")
+    if not isinstance(next_run_id, str) or not next_run_id:
+        next_run_id = None
+
+    diffstat = status.get("diffstat")
+    if not isinstance(diffstat, str):
+        diffstat = event.get("diffstat") if isinstance(event.get("diffstat"), str) else ""
+    paths = _paths_for(run_dir, event, status)
+    recommended_next = _next_command(run_id, store.runs_dir)
+
+    card_path: str | None = None
+    if intent.get("card_needed"):
+        card_path = str(
+            _write_card(
+                inbox_dir,
+                run_id,
+                event,
+                intent.get("reason"),
+                actions,
+                retry_count,
+                diffstat,
+                paths,
+                recommended_next,
+                kind=intent.get("card_kind"),
+            )
+        )
+
+    # The card + intent are durable; deleting the queue items is now safe and
+    # idempotent (a missing path is a no-op).
+    for field in ("next_queue", "sealed_queue"):
+        raw = intent.get(field)
+        if isinstance(raw, str) and raw:
+            _consume_queue_file(Path(raw))
+
+    write_state(
+        run_dir,
+        {
+            "acked_id": event_id,
+            "actions": actions,
+            "retry_count": retry_count,
+            "restart_used": restart_used,
+            "next_started": bool(next_run_id),
+        },
+    )
+    result: dict = {
+        "run_id": run_id,
+        "event_id": event_id,
+        "action": intent.get("result_action")
+        or (ACTION_LAUNCH_NEXT if next_run_id else "ack"),
+        "actions": actions,
+        "next_run_id": next_run_id,
+    }
+    if card_path is not None:
+        result["card"] = card_path
+    if intent.get("verdict") is not None:
+        result["verdict"] = intent.get("verdict")
+    if "reason" in intent:
+        result["reason"] = intent.get("reason")
+    if "exit_code" in intent:
+        result["exit_code"] = intent.get("exit_code")
+    launch_errors = intent.get("launch_errors")
+    if isinstance(launch_errors, list) and launch_errors:
+        result["errors"] = [str(e) for e in launch_errors]
+    return result
 
 
 def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
@@ -1561,13 +2183,24 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     event_id = str(event.get("id"))
 
     state = read_state(run_dir)
-    if state.get("acked_id") or state.get("next_started"):
-        return None
-
-    if not isinstance(status, dict):
+    if state.get("acked_id"):
         return None
     if run_state not in ("done", "failed"):
         return None
+    # Resume a persisted intent BEFORE consulting queue heads or rerunning a
+    # sealed check.  This is the kill -9 recovery path for issue #64.
+    pending_intent = state.get("next_intent")
+    if run_state == "done" and isinstance(pending_intent, dict):
+        # A run has at most one terminal event, and a final ack clears the
+        # intent.  Matching on the intent itself (rather than requiring the
+        # original event id to survive) also recovers if the journal was
+        # reconciled after the crash.
+        return _resume_next_intent(
+            store, run_dir, inbox_dir, event, event_id, status, state
+        )
+    if state.get("next_started"):
+        return None
+
     reason = status.get("reason") if "reason" in status else event.get("reason")
     if run_state == "done":
         reason = None
@@ -1591,52 +2224,7 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     next_run_id: str | None = None
 
     if run_state == "done":
-        qfile = _queue_item(store, run_id)
-        sealed_spec: dict | None = None
-        if qfile is not None:
-            # A queue item may be a pure sealed association (run_id +
-            # sealed_checks, no repo/task) as well as a normal S1 chain brief.
-            # Parse leniently here and validate the full brief only if it is
-            # actually launched.
-            raw_data = read_json(qfile)
-            if isinstance(raw_data, dict) and isinstance(
-                raw_data.get("sealed_checks"), dict
-            ):
-                # A sealed queue item is matched by its run_id.  Its brief
-                # fields, if any, are never launched as the next brief (the
-                # item itself is consumed when the check is processed).
-                if raw_data.get("run_id") == run_id:
-                    sealed_spec = raw_data["sealed_checks"]
-                elif raw_data.get("run_id") is None:
-                    # Tolerate the S1 shape when a queue head was written for
-                    # the same key.  The sealed check remains associated with
-                    # this queue item/run.
-                    brief_key = brief.get("key") if isinstance(brief, dict) else None
-                    if raw_data.get("key") == brief_key:
-                        sealed_spec = raw_data["sealed_checks"]
-                else:
-                    qfile = None
-            else:
-                try:
-                    q_key = _load_queue_brief(qfile).get("key")
-                except ValueError:
-                    # Malformed queue item: it is not this run's association;
-                    # leave it to the launch path (which quarantines it).
-                    q_key = None
-                if q_key != (
-                    brief.get("key") if isinstance(brief, dict) else None
-                ):
-                    # A plain queue item is only this run's if the S1 key
-                    # matches; otherwise it is an unrelated pre-queued next
-                    # brief (the S1 chain head) and stays pending for the
-                    # chain step.
-                    qfile = None
-                elif isinstance(raw_data, dict) and raw_data.get("run_id") not in (
-                    None,
-                    run_id,
-                ):
-                    qfile = None
-
+        sealed_spec, qfile = _sealed_for_run(store, run_id, brief)
         launch_errors: list[str] = []
         if sealed_spec is not None:
             actions.append(ACTION_SEALED_CHECK)
@@ -1644,33 +2232,58 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                 store, run_dir, sealed_spec
             )
             card_reason = check_reason or SEALED_CHECK_FAILED_REASON
-            next_launched = False
+            next_qfile: Path | None = None
             if passed:
-                # Chain the next queue brief.  The run's own sealed association
-                # item is excluded from candidates (it must never be launched
-                # as the next brief); it is consumed only after the verdict
-                # card is durably written, so a launch failure can never lose
-                # the sealed verdict (issue #59).
+                # Launch the next brief without consuming it yet.  The launch
+                # is idempotent via the brief key; the intent below is written
+                # before either queue item is unlinked, so a rerun never chains
+                # a following item (issue #64).
                 try:
-                    next_run_id, _launched_path = _launch_next_brief(
+                    next_run_id, next_qfile = _launch_next_brief(
                         store,
                         exclude=qfile,
                         current_run_id=run_id,
                         errors=launch_errors,
+                        consume=False,
                     )
                 except Exception as e:  # noqa: BLE001 - verdict must survive
                     launch_errors.append(f"chain: {type(e).__name__}")
                     next_run_id = None
+                    next_qfile = None
                 if next_run_id:
                     actions.append(ACTION_LAUNCH_NEXT)
-                    next_launched = True
                 verdict_kind = SEALED_PASS_KIND
                 verdict_reason = None
             else:
                 verdict_kind = SEALED_FAIL_KIND
                 verdict_reason = card_reason
-            # Verdict first, then consume the association item: a failure while
-            # chaining must not drop the sealed_pass/sealed_fail card.
+            verdict = "pass" if passed else "fail"
+            result_action = (
+                ACTION_LAUNCH_NEXT if next_run_id else ACTION_SEALED_CHECK
+            )
+            intent = {
+                "event_id": event_id,
+                "result_action": result_action,
+                "actions": list(actions),
+                "next_run_id": next_run_id,
+                "next_key": _run_brief_key(store, next_run_id) if next_run_id else None,
+                "next_queue": str(next_qfile.resolve()) if next_qfile is not None else None,
+                "sealed_queue": str(qfile.resolve()) if qfile is not None else None,
+                "card_needed": True,
+                "card_kind": verdict_kind,
+                "reason": verdict_reason,
+                "verdict": verdict,
+                "exit_code": check_rc,
+                "retry_count": retry_count,
+                "restart_used": restart_used,
+                "launch_errors": list(launch_errors),
+            }
+            # 1) durable intent, 2) durable verdict card, 3) only then delete
+            # queue items, 4) finally ack the terminal event.
+            write_state(
+                run_dir,
+                _intent_state(actions, retry_count, restart_used, intent),
+            )
             card_path = str(
                 _write_card(
                     inbox_dir,
@@ -1685,25 +2298,29 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                     kind=verdict_kind,
                 )
             )
+            if next_qfile is not None:
+                _consume_queue_file(next_qfile)
             if qfile is not None:
                 _consume_queue_file(qfile)
-            new_state = {
-                "acked_id": event_id,
-                "actions": actions,
-                "retry_count": retry_count,
-                "restart_used": restart_used,
-                "next_started": bool(next_launched),
-            }
-            write_state(run_dir, new_state)
+            write_state(
+                run_dir,
+                {
+                    "acked_id": event_id,
+                    "actions": actions,
+                    "retry_count": retry_count,
+                    "restart_used": restart_used,
+                    "next_started": bool(next_run_id),
+                },
+            )
             result = {
                 "run_id": run_id,
                 "event_id": event_id,
-                "action": ACTION_LAUNCH_NEXT if next_launched else ACTION_SEALED_CHECK,
+                "action": result_action,
                 "actions": actions,
                 "next_run_id": next_run_id,
                 "card": card_path,
-                "verdict": "pass" if passed else "fail",
-                "reason": None if passed else card_reason,
+                "verdict": verdict,
+                "reason": verdict_reason,
                 "exit_code": check_rc,
             }
             if launch_errors:
@@ -1712,39 +2329,93 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
 
         # Plain done run (restart runs included: a retry that succeeds is a
         # done run and must keep the chain moving — issue #59).
+        next_qfile = None
         try:
-            next_run_id, _launched_path = _launch_next_brief(
-                store, current_run_id=run_id, errors=launch_errors
+            next_run_id, next_qfile = _launch_next_brief(
+                store,
+                current_run_id=run_id,
+                errors=launch_errors,
+                consume=False,
             )
         except Exception as e:  # noqa: BLE001 - never wedge the done run
             launch_errors.append(f"chain: {type(e).__name__}")
             next_run_id = None
+            next_qfile = None
         if next_run_id:
             actions.append(ACTION_LAUNCH_NEXT)
-        new_state = {
-            "acked_id": event_id,
-            "actions": actions,
-            "retry_count": retry_count,
-            "restart_used": restart_used,
-            "next_started": bool(next_run_id),
-        }
-        write_state(run_dir, new_state)
-        # A restarted run that finally succeeds writes a card so the chain's
-        # recovery is visible in the inbox (the plain-done path is otherwise
-        # card-less; restart_used runs are the exception the issue asks for).
-        if restart_used:
-            card_path = str(
-                _write_card(
-                    inbox_dir,
-                    run_id,
-                    event,
-                    None,
-                    actions,
-                    retry_count,
-                    diffstat,
-                    paths,
-                    recommended_next,
+        card_needed = bool(restart_used)
+        if next_run_id:
+            intent = {
+                "event_id": event_id,
+                "result_action": ACTION_LAUNCH_NEXT,
+                "actions": list(actions),
+                "next_run_id": next_run_id,
+                "next_key": _run_brief_key(store, next_run_id),
+                "next_queue": str(next_qfile.resolve()) if next_qfile is not None else None,
+                "sealed_queue": None,
+                "card_needed": card_needed,
+                "card_kind": None,
+                "reason": None,
+                "retry_count": retry_count,
+                "restart_used": restart_used,
+                "launch_errors": list(launch_errors),
+            }
+            write_state(
+                run_dir,
+                _intent_state(actions, retry_count, restart_used, intent),
+            )
+            # A restarted run that finally succeeds writes a card so the
+            # chain's recovery is visible in the inbox.
+            if card_needed:
+                card_path = str(
+                    _write_card(
+                        inbox_dir,
+                        run_id,
+                        event,
+                        None,
+                        actions,
+                        retry_count,
+                        diffstat,
+                        paths,
+                        recommended_next,
+                    )
                 )
+            if next_qfile is not None:
+                _consume_queue_file(next_qfile)
+            write_state(
+                run_dir,
+                {
+                    "acked_id": event_id,
+                    "actions": actions,
+                    "retry_count": retry_count,
+                    "restart_used": restart_used,
+                    "next_started": True,
+                },
+            )
+        else:
+            if card_needed:
+                card_path = str(
+                    _write_card(
+                        inbox_dir,
+                        run_id,
+                        event,
+                        None,
+                        actions,
+                        retry_count,
+                        diffstat,
+                        paths,
+                        recommended_next,
+                    )
+                )
+            write_state(
+                run_dir,
+                {
+                    "acked_id": event_id,
+                    "actions": actions,
+                    "retry_count": retry_count,
+                    "restart_used": restart_used,
+                    "next_started": False,
+                },
             )
         result = {
             "run_id": run_id,
@@ -1761,8 +2432,19 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
 
     quota_no_restart = reason == "model_error" and _is_quota_error(status, event)
     if reason in INFRA_REASONS and not is_retry and not quota_no_restart:
+        # Retry inherits any original sealed acceptance association (issue #64)
+        # so a successful retry is gated on the same check and consumes the
+        # original queue item instead of stranding it.
+        inherited_spec, inherited_qfile = _sealed_for_run(store, run_id, brief)
         try:
-            next_run_id = _start_restart(store, brief, state)
+            next_run_id = _start_restart(
+                store,
+                brief,
+                state,
+                run_id=run_id,
+                sealed_spec=inherited_spec,
+                sealed_qfile=inherited_qfile,
+            )
         except Exception as e:  # noqa: BLE001
             # If the restart cannot be launched, surface a deterministic card
             # instead of spinning forever on the same event.
