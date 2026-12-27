@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -97,15 +98,18 @@ def retry_command(repo: str, run_dir: Path, extra: str = "") -> str:
     """A directly executable shell command that re-runs the same task.
 
     Preserves the original run's --base, --group and exact --wall-minutes,
-    plus --runs-dir when the run lives outside the default runs dir.  The task
-    itself is read from the brief at execution time so it never bloats the
-    one-line JSON contract.
+    plus --runs-dir when the run lives outside the effective default runs dir.
+    The task itself is read from ``brief.json`` at execution time by the CLI
+    (``--task-brief``), so it never bloats the one-line JSON contract, does
+    not require ``jq``, and preserves trailing newlines exactly (shell command
+    substitution would strip them; issue #65).
     """
     run_dir = Path(run_dir)
-    brief_path = run_dir / "brief.json"
-    brief = shlex.quote(str(brief_path))
-    task_expr = f'"$(jq -r .task {brief})"'
-    cmd = f"agentkit run start --repo {shlex.quote(str(repo))} --task {task_expr}"
+    brief_path = (run_dir / "brief.json").expanduser().resolve()
+    cmd = (
+        f"agentkit run start --repo {shlex.quote(str(repo))}"
+        f" --task-brief {shlex.quote(str(brief_path))}"
+    )
     data = read_json(brief_path) or {}
 
     base = data.get("base")
@@ -1237,6 +1241,191 @@ def _patch_metadata_from_text(patch_text: str) -> dict:
     return {"files": files, "diffstat": diffstat}
 
 
+ACTIVE_COMMAND_FILE = "active-command.json"
+
+
+def _record_active_command(run_dir: Path, pid: int) -> None:
+    """Remember the active per-command session so cancel/wall can reap it."""
+    try:
+        atomic_write_json(
+            Path(run_dir) / ACTIVE_COMMAND_FILE,
+            {"pid": int(pid), "start_time": st.process_start_time(int(pid))},
+        )
+    except OSError:
+        pass
+
+
+def _clear_active_command(run_dir: Path, pid: int) -> None:
+    path = Path(run_dir) / ACTIVE_COMMAND_FILE
+    try:
+        data = read_json(path)
+    except OSError:
+        data = None
+    if isinstance(data, dict) and data.get("pid") == int(pid):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _kill_active_command(run_dir: Path) -> bool:
+    """Kill any in-flight local command session for *run_dir*.
+
+    Vendored LocalEnvironment starts each bash command in its own session, so
+    killing only the worker's process group would leave an active command (and
+    any nohup/background child) orphaned.  The worker records the command
+    session leader here; cancel/guardian/recovery reap both the worker group
+    and this command group.
+    """
+    path = Path(run_dir) / ACTIVE_COMMAND_FILE
+    data = read_json(path)
+    killed = False
+    if isinstance(data, dict):
+        pid = data.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+            try:
+                st.kill_tree(pid, expected_start_time=data.get("start_time"))
+                killed = True
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return killed
+
+
+def _proc_args(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+
+
+def _find_run_worker_pid(run_id: str) -> int | None:
+    """Find a live ``agentkit.runner --worker --run-id <id>`` descendant.
+
+    Used only when status has no pid yet (e.g. the manager was SIGKILLed
+    immediately after spawn).  This closes the spawn-to-pid-write race so the
+    guardian can adopt and supervise the worker instead of marking a live
+    worker crashed.
+    """
+    if not isinstance(run_id, str) or not run_id:
+        return None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        args = _proc_args(pid)
+        if not args:
+            continue
+        if "--worker" not in args or "--run-id" not in args:
+            continue
+        try:
+            rid = args[args.index("--run-id") + 1]
+        except (ValueError, IndexError):
+            continue
+        if rid != run_id:
+            continue
+        if any(a == "agentkit.runner" or a.endswith("agentkit.runner") for a in args):
+            return pid
+    return None
+
+
+def _run_command_reaping(command, cwd, env, timeout, run_dir):
+    """Run one bash command in its own session, then reap that session.
+
+    Vendored ``LocalEnvironment._run`` deliberately puts each command in a new
+    session for timeout safety, but that means a ``nohup ... &`` child can
+    outlive the command and the worker (issue #65 hint 7a).  We keep the same
+    isolation and timeout semantics, then kill any survivors left in the
+    command's process group and clear the active-command marker.
+    """
+    process = subprocess.Popen(
+        command,
+        shell=True,
+        text=True,
+        cwd=cwd,
+        env=env,
+        encoding="utf-8",
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=os.name == "posix",
+    )
+    _record_active_command(Path(run_dir), process.pid)
+    try:
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            else:
+                process.kill()
+            stdout, _ = process.communicate()
+            raise subprocess.TimeoutExpired(command, timeout, output=stdout)
+        return subprocess.CompletedProcess(command, process.returncode, stdout=stdout)
+    finally:
+        if os.name == "posix":
+            try:
+                st.kill_process_group(process.pid)
+            except Exception:  # noqa: BLE001 - cleanup must never break the step
+                pass
+        _clear_active_command(Path(run_dir), process.pid)
+
+
+def _make_local_environment(worktree: str, env_cfg: dict, run_dir: Path):
+    """Build a LocalEnvironment subclass that reaps per-command sessions."""
+    from minisweagent.environments.local import LocalEnvironment
+
+    class _ReapingLocalEnvironment(LocalEnvironment):
+        def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict:
+            command = action.get("command", "")
+            effective_cwd = cwd or self.config.cwd or os.getcwd()
+            try:
+                result = _run_command_reaping(
+                    command,
+                    effective_cwd,
+                    os.environ | self.config.env,
+                    timeout or self.config.timeout,
+                    run_dir,
+                )
+                output = {
+                    "output": result.stdout,
+                    "returncode": result.returncode,
+                    "exception_info": "",
+                }
+            except Exception as e:  # noqa: BLE001 - mirror vendor LocalEnvironment
+                raw_output = getattr(e, "output", None)
+                raw_output = (
+                    raw_output.decode("utf-8", errors="replace")
+                    if isinstance(raw_output, bytes)
+                    else (raw_output or "")
+                )
+                output = {
+                    "output": raw_output,
+                    "returncode": -1,
+                    "exception_info": f"An error occurred while executing the command: {e}",
+                    "extra": {"exception_type": type(e).__name__, "exception": str(e)},
+                }
+            self._check_finished(output)
+            return output
+
+    return _ReapingLocalEnvironment(
+        cwd=worktree,
+        env=dict(env_cfg.get("env") or {}),
+        timeout=int(env_cfg.get("timeout", 30)),
+    )
+
+
 def _read_api_key_fd(fd: int | None) -> str | None:
     """Read the API key handed to this process over an inherited pipe fd."""
     return st.read_secret_fd(fd)
@@ -1251,15 +1440,44 @@ def _resolve_api_key() -> str | None:
     )
 
 
+def _register_worker_pid(store: RunStore, run_id: str) -> None:
+    """Write our own pid/start-time immediately.
+
+    ``run start`` normally records the popped pid, but the manager can be
+    SIGKILLed right after spawning this process (issue #65).  Registering from
+    inside the worker closes that race so the guardian always has a pid to
+    supervise and the run is never mistaken for "never launched" while alive.
+    """
+    run_dir = store.run_dir(run_id)
+    try:
+        with run_lock(run_dir):
+            status = read_json(run_dir / "status.json")
+            if not isinstance(status, dict) or status.get("state") != "running":
+                return
+            status["pid"] = os.getpid()
+            start = status.get("pid_start_time")
+            if not isinstance(start, int) or isinstance(start, bool):
+                status["pid_start_time"] = st.process_start_time(os.getpid())
+            atomic_write_json(run_dir / "status.json", st.redact_value(status))
+    except OSError:
+        pass
+
+
 def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> int:
     st.ensure_vendor_on_path()
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
+    _register_worker_pid(store, run_id)
     brief = read_json(run_dir / "brief.json")
     if brief is None:
         print(f"missing brief.json in {run_dir}", file=sys.stderr)
         return 1
-    started_at = float(read_json(run_dir / "status.json").get("started_at", now()))
+    status_snapshot = read_json(run_dir / "status.json") or {}
+    if status_snapshot.get("state") in ("done", "failed"):
+        # A guardian/recovery may have declared this run dead before our
+        # startup completed; never run a worker for an already-terminal run.
+        return 0
+    started_at = float(status_snapshot.get("started_at") or now())
 
     global _WORKER_KEY_STATE
     # The API key arrives over a private pipe fd (never via env), is held only
@@ -1371,14 +1589,8 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
             _update_running(store, run_id, container_id=cid, environment="docker")
             env_obj = docker_env
         else:
-            from minisweagent.environments.local import LocalEnvironment
-
             worktree = brief["worktree"]
-            env_obj = LocalEnvironment(
-                cwd=worktree,
-                env=dict(env_cfg.get("env") or {}),
-                timeout=int(env_cfg.get("timeout", 30)),
-            )
+            env_obj = _make_local_environment(worktree, env_cfg, run_dir)
 
         agent, _model_cfg, _env_cfg = _make_supervised_agent(
             store,
@@ -1568,7 +1780,10 @@ def _worker_pid_state(status: dict) -> str:
         except (TypeError, ValueError, OverflowError):
             expected = None
         if expected is not None:
-            current = st.process_start_time(pid)
+            try:
+                current = st.process_start_time(pid)
+            except Exception:  # noqa: BLE001 - /proc unreadable
+                current = None
             if current is not None and current != expected:
                 return "reused"
     return "alive"
@@ -1585,6 +1800,16 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
             if not status or status.get("state") != "running":
                 return 0
             pid = status.get("pid")
+            if pid is None:
+                # The manager may have been SIGKILLed after spawning the worker
+                # but before writing its pid.  Adopt the live worker by its
+                # command line instead of falsely declaring it never launched.
+                found = _find_run_worker_pid(run_id)
+                if found is not None:
+                    pid = found
+                    status["pid"] = found
+                    status["pid_start_time"] = st.process_start_time(found)
+                    atomic_write_json(run_dir / "status.json", st.redact_value(status))
             started = float(status.get("started_at") or now())
             wall = int(status.get("wall_limit_s", 0) or 0)
             t = now()
@@ -1596,6 +1821,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     elapsed_s=int(max(0.0, t - started)),
                     detail=f"wall limit {wall}s exceeded; worker killed",
                 )
+                _kill_active_command(run_dir)
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
@@ -1617,8 +1843,11 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         elapsed_s=int(max(0.0, t - started)),
                         detail="worker process died without writing terminal status",
                     )
-                    # Identity already failed: no SIGKILL (stale/reused pid).
-                    _kill_worker(pid, _status_pid_start(status2))
+                    # Dead leader: still clean up its same-pgid children.  A
+                    # recycled live pid is refused by _kill_worker's identity
+                    # check, so the stale-pid safety rule is preserved.
+                    _kill_active_command(run_dir)
+                    _kill_worker(status2.get("pid"), _status_pid_start(status2))
                     _remove_recorded_container(run_dir)
                     atomic_write_json(run_dir / "status.json", st.redact_value(status2))
                     try:
@@ -1631,6 +1860,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 else:
                     return 0
             elif pid is None and t - started > 5:
+                _kill_active_command(run_dir)
                 status.update(
                     state="failed",
                     reason="crash",
@@ -1657,18 +1887,44 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
 
 
 def _kill_worker(pid: int | None, pid_start_time: object = None) -> bool:
-    """SIGKILL the recorded worker only if its start time still matches.
+    """SIGKILL the recorded worker (and its whole group) after identity check.
 
-    Returns True when the identity was verified and the kill was issued.  A
-    missing or mismatched start time means the pid is stale or has been
-    recycled; never signal it.
+    Identity rules:
+      * live pid + matching kernel start time: verified, kill pid + process
+        group + descendants;
+      * live pid + mismatched start time: a recycled stranger, never signal;
+      * live pid + missing start time or /proc unreadable: pre-upgrade or
+        restricted-/proc run, still reap the recorded pid (issue #65);
+      * dead pid: its process group can outlive it (docker exec, git, shells),
+        so clean up by pgid only when the group still has members.
     """
-    if not pid or isinstance(pid, bool) or not isinstance(pid, int):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
-    if not st.pid_start_matches(pid, pid_start_time):
-        return False
-    kill_tree(pid, expected_start_time=pid_start_time)
-    return True
+    if st.pid_alive(pid):
+        expected = None
+        if pid_start_time is not None and not isinstance(pid_start_time, bool):
+            try:
+                expected = int(pid_start_time)
+            except (TypeError, ValueError, OverflowError):
+                expected = None
+        if expected is not None:
+            try:
+                current = st.process_start_time(pid)
+            except Exception:  # noqa: BLE001 - /proc unreadable
+                current = None
+            if current is not None and current != expected:
+                return False
+            # current is None: /proc unreadable; fall through best-effort.
+        kill_tree(pid)
+        # SIGKILL delivery is asynchronous; bound the wait so callers that
+        # publish a terminal state (guardian/cancel/recovery) do so only after
+        # the worker is observably gone.  A recycled pid is never re-sent a
+        # signal; we merely stop waiting.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and st.pid_alive(pid):
+            time.sleep(0.01)
+        return True
+    return st.kill_process_group(pid)
 
 
 # ---------------------------------------------------------------------------
@@ -1728,6 +1984,13 @@ def recover_status(
             started = float(status.get("started_at") or t)
             wall = int(status.get("wall_limit_s", 0) or 0)
             pid = status.get("pid")
+            if pid is None:
+                found = _find_run_worker_pid(run_id)
+                if found is not None:
+                    pid = found
+                    status["pid"] = found
+                    status["pid_start_time"] = st.process_start_time(found)
+                    atomic_write_json(run_dir / "status.json", st.redact_value(status))
             if wall > 0 and t - started > wall + 1:
                 status.update(
                     state="failed",
@@ -1736,6 +1999,7 @@ def recover_status(
                     elapsed_s=int(max(0.0, t - started)),
                     detail="wall limit exceeded (detected on status read)",
                 )
+                _kill_active_command(run_dir)
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
@@ -1754,7 +2018,9 @@ def recover_status(
                     elapsed_s=int(max(0.0, t - started)),
                     detail="worker process is gone (detected on status read)",
                 )
-                # Never signal a stale/reused pid.
+                # Never signal a stale/reused pid; dead leaders still clean
+                # up their surviving same-group children.
+                _kill_active_command(run_dir)
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
@@ -1766,6 +2032,7 @@ def recover_status(
                 st.scrub_run_files(run_dir)
                 healed = True
             elif pid is None and t - started > 5:
+                _kill_active_command(run_dir)
                 status.update(
                     state="failed",
                     reason="crash",
@@ -1925,13 +2192,50 @@ def start_run(
         if key:
             existing = store.get_key(key, repo=repo_root, base=base_sha)
             if existing:
-                status = read_json(store.run_dir(existing) / "status.json")
+                existing_dir = store.run_dir(existing)
+                status = read_json(existing_dir / "status.json")
                 if not status:
                     status = recover_status(store, existing, notify=False)
                 if status is not None:
+                    # A same-key rerun must never create a second worker.  If
+                    # the previous run is already terminal but its recorded
+                    # worker/command group somehow survived, confirm it is dead
+                    # before returning the existing run (issue #65).
+                    if status.get("state") in ("done", "failed"):
+                        _kill_active_command(existing_dir)
+                        pid = status.get("pid")
+                        # A recorded live pid (or a dead crashed leader that
+                        # may still own same-group children) is cleaned up; a
+                        # normally-finished run with a dead pid needs no proc
+                        # scan and must never touch a recycled pid.
+                        if (
+                            isinstance(pid, int)
+                            and not isinstance(pid, bool)
+                            and (
+                                st.pid_alive(pid)
+                                or status.get("reason") == "crash"
+                            )
+                        ):
+                            _kill_worker(pid, _status_pid_start(status))
+                            # A same-key rerun confirms the old worker is
+                            # actually gone before returning the existing run.
+                            deadline = time.monotonic() + 1.0
+                            while time.monotonic() < deadline and st.pid_alive(pid):
+                                time.sleep(0.01)
                     state = status.get("state", "running")
                     nxt = next_for(store, existing, {"state": state})
                     return {"run_id": existing, "state": state, "next": nxt}, 0
+                # The key index points at an existing run dir but its status
+                # is unreadable.  Refuse to spawn a second worker; reap any
+                # orphan carrying that run id first.
+                _kill_active_command(existing_dir)
+                orphan = _find_run_worker_pid(existing)
+                if orphan is not None:
+                    _kill_worker(orphan, st.process_start_time(orphan))
+                raise EnvError(
+                    f"existing run {existing} has no readable status.json; "
+                    f"inspect or remove {existing_dir}"
+                )
 
         env_spec = _normalize_environment(
             environment,
@@ -2013,16 +2317,17 @@ def start_run(
             if api_key:
                 st.set_process_api_key(api_key)
             st.harden_if_credentials()
-            proc = _spawn_worker(store, run_id, api_key=api_key)
-            with run_lock(run_dir):
-                cur = read_json(run_dir / "status.json") or status
-                if cur.get("state") == "running":
-                    cur["pid"] = proc.pid
-                    # Identity for safe kill: pid + kernel start time.  A
-                    # later kill refuses unless both still match, so a
-                    # recycled pid can never be SIGKILLed.
-                    cur["pid_start_time"] = st.process_start_time(proc.pid)
-                    atomic_write_json(run_dir / "status.json", cur)
+
+            # Record the idempotency key before any process is spawned.  If
+            # this manager is SIGKILLed immediately after the worker appears,
+            # a same-key rerun must find this run instead of launching a
+            # second worker (issue #65).
+            if key:
+                store.set_key(key, run_id)
+
+            # The guardian must exist before the worker: if this manager dies
+            # right after spawning the worker, the detached guardian still
+            # enforces the wall clock and reaps the worker group.
             guardian_cmd = [
                 sys.executable,
                 "-m",
@@ -2043,8 +2348,18 @@ def start_run(
                 st.worker_env(os.environ, extra_allow=guardian_extra),
                 run_dir / "worker.log",
             )
-            if key:
-                store.set_key(key, run_id)
+            proc = _spawn_worker(store, run_id, api_key=api_key)
+            with run_lock(run_dir):
+                cur = read_json(run_dir / "status.json") or status
+                if cur.get("state") == "running":
+                    cur["pid"] = proc.pid
+                    # Identity for safe kill: pid + kernel start time.  A
+                    # later kill refuses unless both still match, so a
+                    # recycled live pid can never be SIGKILLed.  The worker
+                    # also records its own pid at startup in case the manager
+                    # is killed before reaching this write.
+                    cur["pid_start_time"] = st.process_start_time(proc.pid)
+                    atomic_write_json(run_dir / "status.json", cur)
         except EnvError:
             raise
         except OSError as e:
@@ -2072,10 +2387,10 @@ def _new_run_id(store: RunStore) -> str:
 # ---------------------------------------------------------------------------
 
 def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
-    if not store.run_dir(run_id).is_dir():
+    run_dir = store.checked_run_dir(run_id)
+    if not run_dir.is_dir():
         raise EnvError(f"unknown run: {run_id}")
     cancelled = False
-    run_dir = store.run_dir(run_id)
     current = read_json(run_dir / "status.json") or {}
     if current.get("state") == "running":
         with run_lock(run_dir):
@@ -2091,8 +2406,16 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                     detail="cancelled by manager",
                 )
                 pid = status.get("pid")
+                if pid is None:
+                    pid = _find_run_worker_pid(run_id)
+                    if pid is not None:
+                        status["pid"] = pid
+                        status["pid_start_time"] = st.process_start_time(pid)
                 # Verify pid identity before SIGKILL; a stale/reused pid is
-                # left untouched.  The run itself is still durably cancelled.
+                # left untouched.  Dead leaders still have their same-pgid
+                # children reaped, and any active vendor command session is
+                # killed so nohup/background work cannot orphan (issue #65).
+                _kill_active_command(run_dir)
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))

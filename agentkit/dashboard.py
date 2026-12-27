@@ -7,6 +7,7 @@ runs directory (no recovery, no journal, no inbox/state writes).
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import socket
 import sys
@@ -334,6 +335,22 @@ def write_static(runs_dir: str | Path, out: str | Path) -> tuple[dict, int]:
 
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_WILDCARD_HOSTS = {"", "0.0.0.0", "::"}
+
+
+def _canonical_hostname(name: str) -> str:
+    """Canonicalize a hostname/IP literal for Host-header comparisons."""
+    value = str(name).strip().strip("[]").lower().rstrip(".")
+    if "%" in value:
+        # IPv6 zone ids never appear in a normal Host header; compare by address.
+        value = value.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.compressed
 
 
 def _normalize_host_header(raw: str | None) -> str | None:
@@ -371,31 +388,129 @@ def _normalize_host_header(raw: str | None) -> str | None:
                 return None
         else:
             name = host
-    name = name.strip().lower().rstrip(".")
+    name = _canonical_hostname(name)
     return name or None
 
 
-def _allowed_hostnames(bind_host: str) -> set[str]:
+def _local_hostnames() -> set[str]:
+    names: set[str] = set()
+    for value in (socket.gethostname(), socket.getfqdn()):
+        canonical = _canonical_hostname(value)
+        if canonical:
+            names.add(canonical)
+    return names
+
+
+def _local_machine_ips() -> set[str]:
+    """Best-effort collection of this machine's actual interface addresses."""
+    out: set[str] = set()
+
+    def add(value: object) -> None:
+        try:
+            ip = ipaddress.ip_address(str(value).split("%", 1)[0])
+        except ValueError:
+            return
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        out.add(ip.compressed)
+
+    # Hostname/FQDN resolution is portable and covers most systems.
+    for host in (socket.gethostname(), socket.getfqdn()):
+        try:
+            for info in socket.getaddrinfo(host, None):
+                add(info[4][0])
+        except OSError:
+            pass
+    # Linux: enumerate every configured IPv4 interface (not just the primary).
+    try:
+        import fcntl
+        import struct
+
+        for _index, name in socket.if_nameindex():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                packed = struct.pack("256s", name.encode("utf-8")[:15])
+                raw = fcntl.ioctl(sock.fileno(), 0x8915, packed)[20:24]  # SIOCGIFADDR
+                add(socket.inet_ntoa(raw))
+            except OSError:
+                pass
+            finally:
+                sock.close()
+    except (ImportError, OSError, AttributeError):
+        pass
+    # Linux IPv6 interface table.
+    try:
+        with open("/proc/net/if_inet6", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if not parts or len(parts[0]) != 32:
+                    continue
+                try:
+                    out.add(ipaddress.IPv6Address(int(parts[0], 16)).compressed)
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    # Route lookup (UDP connect sends no packets) finds the primary source IP.
+    for family, target in (
+        (socket.AF_INET, "192.0.2.1"),
+        (socket.AF_INET6, "2001:db8::1"),
+    ):
+        sock = None
+        try:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            sock.connect((target, 9))
+            add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                sock.close()
+    return {value for value in out if value}
+
+
+def _is_loopback_bind(raw: str) -> bool:
+    if raw in _LOOPBACK_HOSTS or raw == "":
+        return raw != ""
+    if raw.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
+def _allowed_hostnames(
+    bind_host: str,
+    allow_hosts: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> set[str]:
     """Hostnames accepted by the live dashboard for a given bind address.
 
     DNS rebinding relies on a browser sending the attacker's domain as Host
-    while resolving it to 127.0.0.1.  Accepting only loopback names and the
-    explicitly bound host defeats that.
+    while resolving it to the loopback address.  A loopback bind therefore
+    accepts only loopback names.  A non-loopback/wildcard bind additionally
+    accepts the machine's actual interface IPs (and names), so accessing the
+    server by IP works without disabling Host validation; explicit
+    ``--allow-host`` entries are opted in by the operator.
     """
-    allowed = set(_LOOPBACK_HOSTS)
     raw = (bind_host or "").strip()
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1]
-    raw = raw.lower().rstrip(".")
-    if raw and raw not in ("0.0.0.0", "::"):
-        allowed.add(raw)
+    raw = _canonical_hostname(raw)
+    allowed = set(_LOOPBACK_HOSTS)
+    if _is_loopback_bind(raw):
+        # Strict loopback: no machine interface IPs, hostname or FQDN.
+        if raw:
+            allowed.add(raw)
     else:
-        # Explicit wildcard bind: also permit the machine's own names.
-        try:
-            allowed.add(socket.gethostname().lower().rstrip("."))
-            allowed.add(socket.getfqdn().lower().rstrip("."))
-        except OSError:
-            pass
+        if raw and raw not in _WILDCARD_HOSTS:
+            allowed.add(raw)
+        allowed.update(_local_hostnames())
+        allowed.update(_local_machine_ips())
+    for entry in allow_hosts or []:
+        normalized = _normalize_host_header(str(entry))
+        if normalized:
+            allowed.add(normalized)
     return {name for name in allowed if name}
 
 
@@ -474,12 +589,13 @@ def serve_runs(
     *,
     host: str = "127.0.0.1",
     port: int | None = 8765,
+    allow_hosts: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> int:
     """Run the foreground stdlib HTTP server (caller handles KeyboardInterrupt)."""
     from http.server import ThreadingHTTPServer
 
     chosen = choose_port(port)
-    allowed_hosts = _allowed_hostnames(host)
+    allowed_hosts = _allowed_hostnames(host, allow_hosts)
     server = ThreadingHTTPServer(
         (host, chosen),
         _make_handler(runs_dir, live=True, allowed_hosts=allowed_hosts),
