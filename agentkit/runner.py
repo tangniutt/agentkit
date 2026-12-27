@@ -67,6 +67,17 @@ def now() -> float:
     return time.time()
 
 
+def _print_redacted_exc() -> None:
+    """Write the current exception traceback to stderr with credentials redacted."""
+    try:
+        data = traceback.format_exc()
+        if data:
+            sys.stderr.write(st.redact_text(data))
+            sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - logging must never break the worker
+        pass
+
+
 def _exact_number(value: object) -> str | None:
     """Render a finite numeric value without rounding its stored magnitude."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -376,8 +387,8 @@ def _update_running(store: RunStore, run_id: str, **fields) -> dict | None:
         status = read_json(run_dir / "status.json")
         if not status or status.get("state") != "running":
             return None
-        status.update(fields)
-        atomic_write_json(run_dir / "status.json", status)
+        status.update(st.redact_value(dict(fields)))
+        atomic_write_json(run_dir / "status.json", st.redact_value(status))
         return status
 
 
@@ -394,14 +405,90 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
             append_event_raw(run_dir, "step", None)
 
 
+_PENDING_HOOK_KEY_FD: int | None = None
+_WORKER_KEY_STATE: dict[str, Any] | None = None
+
+
+def _clear_model_secret(model: Any) -> None:
+    """Drop the API key from a model object once the agent loop is finished."""
+    if model is None:
+        return
+    for attr in ("api_key", "_ak_api_key", "api_key_value"):
+        try:
+            if hasattr(model, attr):
+                setattr(model, attr, None)
+        except Exception:  # noqa: BLE001
+            pass
+    # Litellm seccret-safe wrapper stores only an internal attribute, but
+    # scrub any serializable config defensively if a future model adds one.
+    try:
+        cfg = getattr(model, "config", None)
+        if cfg is not None and hasattr(cfg, "model_kwargs"):
+            kwargs = getattr(cfg, "model_kwargs", None)
+            if isinstance(kwargs, dict):
+                kwargs.pop("api_key", None)
+                kwargs.pop("api-key", None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _stash_hook_key(api_key: str | None) -> int | None:
+    """Pre-load the supervisor pipe and drop the key from worker memory.
+
+    The worker no longer needs the credential once the agent loop and
+    trajectory serialization have finished.  Keeping it only in a pipe read
+    fd (for the terminal supervisor hook) lets the worker restore dumpable=1
+    and clear its memory while the supervisor still receives the key securely.
+    """
+    global _PENDING_HOOK_KEY_FD
+    if api_key and _PENDING_HOOK_KEY_FD is None:
+        _PENDING_HOOK_KEY_FD = st.make_secret_pipe(api_key)
+    return _PENDING_HOOK_KEY_FD
+
+
+def _release_worker_key_for_terminal() -> None:
+    """Drop the worker's in-memory key and accept a clean terminal environ.
+
+    Called by ``_finalize`` immediately before the terminal status becomes
+    visible.  The key needed by the supervisor hook was pre-loaded into a
+    private pipe fd; the worker itself is no longer a key holder.
+    """
+    global _WORKER_KEY_STATE
+    state = _WORKER_KEY_STATE
+    if not state:
+        return
+    key = st.get_process_api_key()
+    if key:
+        _stash_hook_key(key)
+    _clear_model_secret(state.get("model"))
+    env_snapshot = state.get("env_snapshot")
+    if isinstance(env_snapshot, dict):
+        for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
+            env_snapshot.pop(name, None)
+    for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
+        os.environ.pop(name, None)
+    state["api_key"] = None
+    state["model"] = None
+    state["env_snapshot"] = None
+    _WORKER_KEY_STATE = None
+    st.set_process_api_key(None)
+    st.restore_dumpable()
+
+
 def _invoke_supervisor(store: RunStore) -> None:
-    """Invoke the duty hook, handing over the in-memory API key over a private fd.
+    """Invoke the duty hook, handing over the API key over a private fd.
 
     The key is never placed in the supervisor subprocess environment; it is
     read from an inherited pipe fd only if the hook needs to launch a retry or
     a queued brief.
     """
-    duty.invoke_supervisor(store, api_key=st.get_process_api_key())
+    global _PENDING_HOOK_KEY_FD
+    fd = _PENDING_HOOK_KEY_FD
+    _PENDING_HOOK_KEY_FD = None
+    if fd is not None:
+        duty.invoke_supervisor(store, api_key_fd=fd)
+    else:
+        duty.invoke_supervisor(store, api_key=st.get_process_api_key())
 
 
 def _finalize(
@@ -422,17 +509,27 @@ def _finalize(
     swallowed and can never fail the worker run.
     """
     run_dir = store.run_dir(run_id)
+    # Redact while any in-memory key is still available to the redactor.
+    safe_fields = st.redact_value(dict(fields))
     with run_lock(run_dir):
         status = read_json(run_dir / "status.json") or {"run_id": run_id}
         if status.get("state") in ("done", "failed"):
             return False
         t = now()
         started = float(status.get("started_at") or t)
-        status.update(fields)
+        status.update(safe_fields)
         status["state"] = state
-        status["reason"] = reason
+        status["reason"] = st.redact_text(reason) if isinstance(reason, str) else reason
         status["finished_at"] = t
         status["elapsed_s"] = int(max(0.0, t - started))
+        status = st.redact_value(status)
+        # Defense in depth while the key is still known to the redactor:
+        # scrub any log/patch/trajectory artifact already on disk.
+        st.scrub_run_files(run_dir)
+        # The worker has finished with the credential: it lives only in the
+        # pre-loaded supervisor pipe fd (if any) before terminal status is
+        # published, so the worker can restore a readable clean environ.
+        _release_worker_key_for_terminal()
         atomic_write_json(run_dir / "status.json", status)
         try:
             duty.append_terminal_event(store, run_id, status=status, locked=True)
@@ -445,10 +542,8 @@ def _finalize(
 
 def _fail(store: RunStore, run_id: str, reason: str, detail: str = "", **fields) -> bool:
     if detail:
-        key = st.get_process_api_key()
-        if key and key in detail:
-            detail = detail.replace(key, "***REDACTED***")
-        fields.setdefault("detail", detail[:2000])
+        safe_detail = st.redact_text(str(detail))
+        fields.setdefault("detail", safe_detail[:2000])
     return _finalize(store, run_id, "failed", reason, "failed", reason, **fields)
 
 
@@ -722,14 +817,16 @@ class _MinimalOpenAIModel:
         return {"model_name": self.model_name, "context_window": self._context_window}
 
     def serialize(self) -> dict:
-        return {
-            "info": {
-                "config": {
-                    "model": {"model_name": self.model_name, "api_base": self.api_base},
-                    "model_type": "agentkit.runner._MinimalOpenAIModel",
+        return st.redact_value(
+            {
+                "info": {
+                    "config": {
+                        "model": {"model_name": self.model_name, "api_base": self.api_base},
+                        "model_type": "agentkit.runner._MinimalOpenAIModel",
+                    }
                 }
             }
-        }
+        )
 
 
 class _ToolCallShim:
@@ -765,47 +862,15 @@ def _api_key_from(env: dict[str, str]) -> str | None:
     return env.get("AGENTKIT_API_KEY") or env.get("OPENAI_API_KEY") or None
 
 
-_REDACTED = "***REDACTED***"
-_SECRET_FIELD_NAMES = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "api-key",
-        "authorization",
-        "auth",
-        "token",
-        "access_token",
-        "refresh_token",
-        "secret",
-        "password",
-        "credential",
-        "credentials",
-    }
-)
-
-
 def redact_secrets(value: Any, secret: str | None = None) -> Any:
     """Return a deep copy of *value* with credential fields/values redacted.
 
-    Used before serializing model configs or trajectories so an API key can
-    never be persisted into trajectory.json or be visible to template context
-    (issue #58).
+    Delegates to the shared store implementation so model configs, template
+    context, trajectories and persisted artifacts all use the same rules:
+    credential fields, embedded API-base credentials (user:pass@ / query
+    params), and plain/base64/URL/hex encodings of known keys are redacted.
     """
-    if isinstance(value, dict):
-        out: dict[Any, Any] = {}
-        for k, v in value.items():
-            low = str(k).strip().lower().replace("-", "_")
-            if low in _SECRET_FIELD_NAMES or st.is_secret_env_name(k):
-                if isinstance(v, (str, int, float)) and str(v):
-                    out[k] = _REDACTED
-                    continue
-            out[k] = redact_secrets(v, secret)
-        return out
-    if isinstance(value, (list, tuple)):
-        return [redact_secrets(v, secret) for v in value]
-    if isinstance(value, str) and secret and secret in value:
-        return value.replace(secret, _REDACTED)
-    return value
+    return st.redact_value(value, secret)
 
 
 class _SecretSafeLitellmModelMixin:
@@ -1075,18 +1140,32 @@ def _docker_environment_kwargs(
     kwargs["image"] = image.strip()
     kwargs["cwd"] = str(spec.get("cwd") or env_cfg.get("cwd") or DEFAULT_DOCKER_CWD)
 
-    # Never forward host secrets implicitly. Explicit names are allowed, but a
-    # secret-suffixed name is still filtered out (and worker scrub removes its
-    # value from os.environ before DockerEnvironment.execute can read it).
+    # Never forward host secrets implicitly.  Forwarding uses the same
+    # safe-whitelist model as the worker env: a name must not be credential-
+    # like and must actually exist in the whitelisted worker environment
+    # (env_snapshot) that DockerEnvironment.execute reads from.
     explicit_forward = spec.get("forward_env")
     if explicit_forward is None and isinstance(brief, dict):
         explicit_forward = brief.get("forward_env")
     if explicit_forward is None:
-        forward: list[str] = []
+        candidates: list[str] = []
     elif isinstance(explicit_forward, (list, tuple)):
-        forward = [str(x) for x in explicit_forward if not _is_secret_env_name(str(x))]
+        candidates = [str(x) for x in explicit_forward]
     else:
         raise EnvError("docker forward_env must be a list of variable names")
+    forward: list[str] = []
+    seen: set[str] = set()
+    for name in candidates:
+        if not name or name in seen:
+            continue
+        if _is_secret_env_name(name):
+            continue
+        # The same whitelist promise: a Docker forward can only expose a
+        # variable that the worker environment itself is allowed to hold.
+        if name not in env_snapshot:
+            continue
+        seen.add(name)
+        forward.append(name)
     kwargs["forward_env"] = forward
 
     exe = (
@@ -1182,15 +1261,22 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
         return 1
     started_at = float(read_json(run_dir / "status.json").get("started_at", now()))
 
+    global _WORKER_KEY_STATE
     # The API key arrives over a private pipe fd (never via env), is held only
     # in process memory, and is closed before any bash child can run.
     api_key = _read_api_key_fd(api_key_fd) or _api_key_from(os.environ)
     st.set_process_api_key(api_key)
+    st.harden_if_credentials()
     # env vars for mini's LitellmModel / minimal client are read before scrubbing.
     # The in-memory copy only exists in this dict (never in os.environ or on disk).
     env_snapshot = dict(os.environ)
     if api_key and not _api_key_from(env_snapshot):
         env_snapshot["AGENTKIT_API_KEY"] = api_key
+    _WORKER_KEY_STATE = {
+        "api_key": api_key,
+        "model": None,
+        "env_snapshot": env_snapshot,
+    }
     if brief.get("model"):
         os.environ.setdefault("AGENTKIT_MODEL", brief["model"])
 
@@ -1209,12 +1295,14 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
             model_cfg=model_cfg if docker_mode else None,
             apply_model_config=docker_mode,
         )
+        if _WORKER_KEY_STATE is not None:
+            _WORKER_KEY_STATE["model"] = model
     except ModelError as e:
-        traceback.print_exc()
+        _print_redacted_exc()
         _fail(store, run_id, "model_error", str(e))
         return 0
     except Exception as e:  # noqa: BLE001
-        traceback.print_exc()
+        _print_redacted_exc()
         _fail(store, run_id, "crash", f"model setup failed: {e}")
         return 0
 
@@ -1258,11 +1346,11 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
                 docker_kwargs = _docker_environment_kwargs(environment, env_cfg, env_snapshot, brief=brief)
                 docker_env = DockerEnvironment(**docker_kwargs)
             except EnvError as e:
-                traceback.print_exc()
+                _print_redacted_exc()
                 _fail(store, run_id, "env_error", str(e))
                 return 3
             except Exception as e:  # noqa: BLE001
-                traceback.print_exc()
+                _print_redacted_exc()
                 _fail(store, run_id, "env_error", _docker_error_detail(e))
                 return 3
 
@@ -1313,10 +1401,12 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
             info = agent.run(task)
         except Exception as e:  # noqa: BLE001
             cleanup_docker()
-            traceback.print_exc()
+            _print_redacted_exc()
             reason = "model_error" if _is_model_exception(e) else "crash"
-            _fail(store, run_id, reason, f"{type(e).__name__}: {e}")
+            # Persist/redact while the key is still available to the redactor;
+            # _fail -> _finalize then releases it before publishing status.
             _safe_save_trajectory(agent, run_dir)
+            _fail(store, run_id, reason, f"{type(e).__name__}: {e}")
             return 0
 
         # Clean up before the terminal status becomes visible so a reader that
@@ -1331,7 +1421,7 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
         if exit_status == "Submitted":
             append_event_raw(run_dir, "submitted", None)
             if docker_mode:
-                patch_text = "" if submission is None else str(submission)
+                patch_text = st.redact_text("" if submission is None else str(submission))
                 try:
                     patch_path = run_dir / "patch.diff"
                     patch_path.write_text(patch_text, encoding="utf-8")
@@ -1369,12 +1459,14 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
             try:
                 extracted = extract_patch(Path(worktree), brief["base_sha"])
             except Exception as e:  # noqa: BLE001
-                traceback.print_exc()
-                detail = f"patch extraction failed: {e}"
+                _print_redacted_exc()
+                detail = st.redact_text(f"patch extraction failed: {e}")
                 (run_dir / "extract_error.txt").write_text(detail + "\n", encoding="utf-8")
                 _fail(store, run_id, "crash", detail, step=step)
                 return 0
-            patch_text = extracted["patch"]
+            patch_text = st.redact_text(extracted["patch"])
+            files = [st.redact_text(str(x)) for x in extracted["files"]]
+            diffstat = st.redact_text(str(extracted["diffstat"]))
             try:
                 patch_path = run_dir / "patch.diff"
                 patch_path.write_text(patch_text, encoding="utf-8")
@@ -1401,8 +1493,8 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
                 None,
                 step=step,
                 patch=str(patch_path.resolve()),
-                files=extracted["files"],
-                diffstat=extracted["diffstat"],
+                files=files,
+                diffstat=diffstat,
                 submission_len=len(submission or ""),
             )
             return 0
@@ -1434,10 +1526,13 @@ def _is_model_exception(e: BaseException) -> bool:
 
 
 def _safe_save_trajectory(agent, run_dir: Path) -> None:
+    path = run_dir / "trajectory.json"
     try:
-        agent.save(run_dir / "trajectory.json")
+        agent.save(path)
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        _print_redacted_exc()
+    finally:
+        st.redact_file(path)
 
 
 # ---------------------------------------------------------------------------
@@ -1503,12 +1598,13 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 )
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", status)
+                atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "wall_limit")
+                st.scrub_run_files(run_dir)
                 settled = True
             elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
                 # double-check: maybe worker finalised just before dying
@@ -1524,12 +1620,13 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     # Identity already failed: no SIGKILL (stale/reused pid).
                     _kill_worker(pid, _status_pid_start(status2))
                     _remove_recorded_container(run_dir)
-                    atomic_write_json(run_dir / "status.json", status2)
+                    atomic_write_json(run_dir / "status.json", st.redact_value(status2))
                     try:
-                        duty.append_terminal_event(store, run_id, status=status2, locked=True)
+                        duty.append_terminal_event(store, run_id, status=st.redact_value(status2), locked=True)
                     except Exception:
                         pass
                     append_event_raw(run_dir, "failed", "crash")
+                    st.scrub_run_files(run_dir)
                     settled = True
                 else:
                     return 0
@@ -1542,12 +1639,13 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     detail="worker was never launched",
                 )
                 _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", status)
+                atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "crash")
+                st.scrub_run_files(run_dir)
                 settled = True
             elif wall > 0:
                 sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
@@ -1623,12 +1721,13 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
                 )
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", status)
+                atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "wall_limit")
+                st.scrub_run_files(run_dir)
                 healed = True
             elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
                 status.update(
@@ -1641,12 +1740,13 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
                 # Never signal a stale/reused pid.
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", status)
+                atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "crash")
+                st.scrub_run_files(run_dir)
                 healed = True
             elif pid is None and t - started > 5:
                 status.update(
@@ -1657,12 +1757,13 @@ def recover_status(store: RunStore, run_id: str, *, notify: bool = True) -> dict
                     detail="worker pid missing (detected on status read)",
                 )
                 _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", status)
+                atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
                 except Exception:
                     pass
                 append_event_raw(run_dir, "failed", "crash")
+                st.scrub_run_files(run_dir)
                 healed = True
     # Outside the per-run flock: the terminal hook must never be invoked while
     # holding it (issue #59), and a status reader must never wait on a hook.
@@ -1709,8 +1810,10 @@ def _spawn_worker(
     *,
     api_key: str | None,
 ) -> subprocess.Popen:
-    """Spawn a worker with a clean env; the API key travels over a private fd."""
-    env = st.worker_env()  # already scrubbed of secrets
+    """Spawn a worker with a clean whitelisted env; the API key travels over a private fd."""
+    brief = read_json(store.run_dir(run_id) / "brief.json")
+    extra_allow = st.worker_extra_env_allowlist(brief, os.environ)
+    env = st.worker_env(os.environ, extra_allow=extra_allow)
     worker_cmd = [
         sys.executable,
         "-m",
@@ -1877,6 +1980,9 @@ def start_run(
             # in-memory copy handed to a supervisor via fd.  It is passed to
             # the worker over a private pipe fd, never in its environment.
             api_key = _resolve_api_key()
+            if api_key:
+                st.set_process_api_key(api_key)
+            st.harden_if_credentials()
             proc = _spawn_worker(store, run_id, api_key=api_key)
             with run_lock(run_dir):
                 cur = read_json(run_dir / "status.json") or status
@@ -1897,8 +2003,16 @@ def start_run(
                 "--run-id",
                 run_id,
             ]
-            # The guardian never needs a credential; give it a scrubbed env.
-            _spawn_detached(guardian_cmd, store.runs_dir, st.worker_env(), run_dir / "worker.log")
+            # The guardian never needs a credential; give it the same
+            # whitelisted env as the worker (including Docker fixture
+            # pass-through under pytest) so it can remove containers.
+            guardian_extra = st.worker_extra_env_allowlist(brief, os.environ)
+            _spawn_detached(
+                guardian_cmd,
+                store.runs_dir,
+                st.worker_env(os.environ, extra_allow=guardian_extra),
+                run_dir / "worker.log",
+            )
             if key:
                 store.set_key(key, run_id)
         except EnvError:
@@ -1951,12 +2065,13 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                 # left untouched.  The run itself is still durably cancelled.
                 _kill_worker(pid, _status_pid_start(status))
                 _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", status)
+                atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
+                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
                 except Exception:
                     pass
                 append_event_raw(run_dir, "cancelled", "cancelled")
+                st.scrub_run_files(run_dir)
                 cancelled = True
         # Hook after releasing the per-run lock (issue #59).
         if cancelled:

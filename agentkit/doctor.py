@@ -88,15 +88,27 @@ def _check_runs_dir(override: str | None) -> tuple[bool, str]:
     return True, f"{path} exists and is writable"
 
 
+_SANDBOX_WARNING = (
+    "warning: no sandbox or uid separation; workers, supervisors and sealed "
+    "checks share this uid (PR_SET_DUMPABLE=0 is best-effort only)"
+)
+
+
 def _check_model_env() -> tuple[bool, str]:
     required = ("AGENTKIT_MODEL", "AGENTKIT_API_BASE", "AGENTKIT_API_KEY")
     missing = [name for name in required if not (os.environ.get(name) or "").strip()]
     if missing:
         names = ", ".join(missing)
         pronoun = "it" if len(missing) == 1 else "them"
-        return False, f"missing {names}; set {pronoun} in the manager environment"
+        return False, (
+            f"missing {names}; set {pronoun} in the manager environment; "
+            + _SANDBOX_WARNING
+        )
     # Deliberately report names only; never echo values (API keys are secrets).
-    return True, "AGENTKIT_MODEL, AGENTKIT_API_BASE, AGENTKIT_API_KEY are set"
+    return True, (
+        "AGENTKIT_MODEL, AGENTKIT_API_BASE, AGENTKIT_API_KEY are set; "
+        + _SANDBOX_WARNING
+    )
 
 
 def _check_git() -> tuple[bool, str]:

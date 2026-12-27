@@ -14,9 +14,12 @@ override --runs-dir or env AGENTKIT_RUNS_DIR):
 
 from __future__ import annotations
 
+import base64
+import ctypes
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -26,6 +29,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -138,6 +142,7 @@ def append_event(run_dir: Path, kind: str, reason: str | None = None) -> dict:
     except FileNotFoundError:
         pass
     event = {"seq": seq, "ts": round(time.time(), 3), "kind": kind, "reason": reason}
+    event = redact_value(event)
     with open(events, "a", encoding="utf-8") as f:
         f.write(json.dumps(event, separators=(",", ":")) + "\n")
         f.flush()
@@ -473,7 +478,7 @@ class RunStore:
     def write_status(self, run_id: str, status: dict) -> None:
         path = self.run_dir(run_id) / "status.json"
         try:
-            atomic_write_json(path, status)
+            atomic_write_json(path, redact_value(status))
         except OSError as e:
             raise EnvError(f"cannot write status: {e}") from e
 
@@ -626,19 +631,65 @@ def ensure_vendor_on_path() -> None:
 
 
 # ---------------------------------------------------------------------------
-# secret handling (issue #58)
+# secret handling (issues #58 and #63)
 #
-# The model API key must never be exposed to:
+# The model API key and any credentials embedded in AGENTKIT_API_BASE must
+# never be exposed to:
 #   * serialized trajectory/template context,
-#   * the exec environment of worker/daemon subprocesses (/proc/<pid>/environ),
-#   * sealed-check subprocess environments.
-# It travels only over a private inherited pipe file descriptor or in process
-# memory, never through an environment variable inherited by a child.
+#   * the exec environment of worker/daemon/supervisor/sealed-check processes,
+#   * other same-uid processes via /proc/<pid>/environ or /proc/<pid>/mem,
+#   * persisted artifacts (trajectory, patch, events, logs, inbox cards).
+# The key travels only over a private inherited pipe file descriptor or in
+# process memory, never through a child environment.  On Linux every process
+# holding a credential sets PR_SET_DUMPABLE=0 (best effort); full sandbox/uid
+# separation remains a separate, larger change.
 # ---------------------------------------------------------------------------
 
+PR_SET_DUMPABLE = 4
+PR_GET_DUMPABLE = 3
+REDACTED = "***REDACTED***"
+
 # Env-var names treated as secrets: never forwarded to any child environment.
-SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
-SECRET_ENV_EXACT = frozenset({"API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"})
+# This is deliberately broader than the suffix blacklist used in #58: names
+# such as AWS_SECRET_ACCESS_KEY, AWS_ACCESS_KEY_ID, LITELLM_MASTER_KEY and
+# DB_PASSWORD do not share a single suffix but are all credentials.
+SECRET_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_ACCESS_KEY",
+    "_MASTER_KEY",
+    "_SECRET_KEY",
+    "_PRIVATE_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+)
+SECRET_ENV_EXACT = frozenset(
+    {
+        "API_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "LITELLM_MASTER_KEY",
+        "DB_PASSWORD",
+    }
+)
+_SECRET_ENV_CONTAINS = (
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "API_KEY",
+    "ACCESS_KEY",
+    "MASTER_KEY",
+    "PRIVATE_KEY",
+)
 
 # Minimal whitelist for manager-sealed checks: no AGENTKIT_* and no secrets.
 # Only what an arbitrary build/test command legitimately needs to run.
@@ -660,6 +711,32 @@ SEALED_ENV_ALLOWLIST = (
     "PYTHONPATH",
 )
 
+# Worker/supervisor/guardian environment: the sealed-check whitelist plus the
+# small, non-secret runtime configuration those agentkit processes need.
+# Everything else (including arbitrary cloud/DB credentials that do not match
+# the old *_API_KEY blacklist) is dropped.
+WORKER_ENV_ALLOWLIST = tuple(
+    dict.fromkeys(
+        (
+            *SEALED_ENV_ALLOWLIST,
+            "PYTHONPATH",
+            "MSWEA_SILENT_STARTUP",
+            "MSWEA_COST_TRACKING",
+            "MSWEA_DOCKER_EXECUTABLE",
+            "AGENTKIT_MODEL",
+            "AGENTKIT_MODEL_CLIENT",
+            "AGENTKIT_API_BASE",
+            "AGENTKIT_CONTEXT_WINDOW",
+            "AGENTKIT_STUB_TRANSCRIPT",
+            "AGENTKIT_DOCKER_EXECUTABLE",
+            "AGENTKIT_DOCKER_IMAGE",
+            "AGENTKIT_DOCKER_CWD",
+            "AGENTKIT_ENVIRONMENT",
+            "AGENTKIT_ENVIRONMENT_CLASS",
+        )
+    )
+)
+
 # In-process API key holder. Set from an inherited pipe fd (or the process's
 # own environment for user-invoked CLI commands). Never written to disk and
 # never copied into a child's environment.
@@ -667,9 +744,73 @@ _PROCESS_API_KEY: str | None = None
 
 
 def is_secret_env_name(name: object) -> bool:
-    """True for env names that look like credentials (*_API_KEY, *_TOKEN, ...)."""
+    """True for env names that look like credentials."""
     upper = str(name).upper()
-    return upper in SECRET_ENV_EXACT or upper.endswith(SECRET_ENV_SUFFIXES)
+    if upper in SECRET_ENV_EXACT or upper.endswith(SECRET_ENV_SUFFIXES):
+        return True
+    return any(token in upper for token in _SECRET_ENV_CONTAINS)
+
+
+def _linux_prctl(option: int, arg2: int = 0) -> bool:
+    """Best-effort Linux prctl(); returns False on non-Linux or any error."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        return int(libc.prctl(int(option), int(arg2), 0, 0, 0)) == 0
+    except Exception:  # noqa: BLE001 - hardening must never crash the manager
+        return False
+
+
+def disable_dumpable() -> bool:
+    """Set PR_SET_DUMPABLE=0 (best effort, Linux only)."""
+    return _linux_prctl(PR_SET_DUMPABLE, 0)
+
+
+def restore_dumpable() -> bool:
+    """Restore PR_SET_DUMPABLE=1 after a worker has dropped its credential."""
+    return _linux_prctl(PR_SET_DUMPABLE, 1)
+
+
+def get_dumpable() -> int | None:
+    """Return PR_GET_DUMPABLE when supported, else None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        value = int(libc.prctl(int(PR_GET_DUMPABLE), 0, 0, 0, 0))
+        return value if value in (0, 1, 2) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _api_base_has_credentials(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    if parts.username or parts.password:
+        return True
+    for key, _val in parse_qsl(parts.query, keep_blank_values=True):
+        if _is_credential_param(key):
+            return True
+    return False
+
+
+def env_needs_scrub(base: dict[str, str] | None = None) -> bool:
+    """True when *base* carries credentials or vars outside the worker whitelist."""
+    src = os.environ if base is None else base
+    allowed = set(WORKER_ENV_ALLOWLIST)
+    for name, value in src.items():
+        if is_secret_env_name(name):
+            return True
+        if name not in allowed:
+            return True
+        if name == "AGENTKIT_API_BASE" and _api_base_has_credentials(value):
+            return True
+    return False
 
 
 def scrub_secret_env(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -687,10 +828,33 @@ def minimal_env(base: dict[str, str] | None = None) -> dict[str, str]:
 def set_process_api_key(key: str | None) -> None:
     global _PROCESS_API_KEY
     _PROCESS_API_KEY = key or None
+    if _PROCESS_API_KEY:
+        disable_dumpable()
 
 
 def get_process_api_key() -> str | None:
     return _PROCESS_API_KEY
+
+
+def harden_if_credentials() -> bool:
+    """Set dumpable=0 when this process has any credential in env/memory."""
+    has = bool(_PROCESS_API_KEY)
+    if not has:
+        try:
+            has = any(
+                is_secret_env_name(name) and bool(value)
+                for name, value in os.environ.items()
+            )
+        except Exception:  # noqa: BLE001
+            has = False
+    if not has:
+        try:
+            has = _api_base_has_credentials(os.environ.get("AGENTKIT_API_BASE"))
+        except Exception:  # noqa: BLE001
+            has = False
+    if has:
+        disable_dumpable()
+    return has
 
 
 def read_secret_fd(fd: int | None) -> str | None:
@@ -727,14 +891,56 @@ def make_secret_pipe(secret: str | None) -> int | None:
     return read_fd
 
 
-def worker_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for supervisor/worker subprocesses: clean, with package root + vendor first.
+def worker_extra_env_allowlist(
+    brief: object = None, base: dict[str, str] | None = None
+) -> set[str]:
+    """Extra per-run names that may pass the worker whitelist.
 
-    Secret-looking variables (AGENTKIT_API_KEY, OPENAI_API_KEY, *_TOKEN, *_SECRET,
-    ...) are stripped so a child's /proc/<pid>/environ never carries a credential.
-    The API key is handed to a worker over a private fd instead.
+    Only two categories are admitted:
+      * explicit, non-secret Docker ``forward_env`` names from the run brief
+        (the operator explicitly opted into forwarding them);
+      * the FAKE_DOCKER_* fixture variables used by the repository's fake
+        docker executable under pytest.  They are namespaced test controls and
+        are still filtered by the credential-name predicate.
     """
-    env = scrub_secret_env(base)
+    src = os.environ if base is None else base
+    out: set[str] = set()
+    if isinstance(brief, dict):
+        spec = brief.get("environment")
+        if isinstance(spec, dict):
+            forward = spec.get("forward_env")
+            if isinstance(forward, (list, tuple)):
+                for name in forward:
+                    if isinstance(name, str) and name and not is_secret_env_name(name):
+                        out.add(name)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        for name in src:
+            if name.startswith("FAKE_DOCKER_") and not is_secret_env_name(name):
+                out.add(name)
+    return out
+
+
+def worker_env(
+    base: dict[str, str] | None = None,
+    *,
+    extra_allow: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, str]:
+    """Environment for supervisor/worker/guardian subprocesses: strict whitelist.
+
+    Only names in ``WORKER_ENV_ALLOWLIST`` (plus an explicit per-run
+    ``extra_allow`` set for opted-in Docker forward_env names) are copied.
+    Secret-looking names are always dropped even if explicitly listed.  The
+    package root and vendor dir are prepended to PYTHONPATH.
+    """
+    src = os.environ if base is None else base
+    allowed = set(WORKER_ENV_ALLOWLIST)
+    if extra_allow:
+        allowed.update(str(k) for k in extra_allow)
+    env = {
+        k: v
+        for k, v in src.items()
+        if k in allowed and not is_secret_env_name(k)
+    }
     nxt = str(next_dir_of_package())
     vendor = str(next_dir_of_package() / "vendor")
     parts = [nxt, vendor]
@@ -745,3 +951,271 @@ def worker_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env["MSWEA_SILENT_STARTUP"] = "1"
     env.setdefault("MSWEA_COST_TRACKING", "ignore_errors")
     return env
+
+
+# ---------------------------------------------------------------------------
+# redaction helpers (issue #63)
+# ---------------------------------------------------------------------------
+
+_SECRET_FIELD_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "api_key_value",
+        "authorization",
+        "auth",
+        "token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+    }
+)
+_CREDENTIAL_QUERY_PARAMS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "key",
+        "token",
+        "access_token",
+        "refresh_token",
+        "auth",
+        "authorization",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+    }
+)
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s@?#]+)@")
+_QUERY_CRED_RE = re.compile(
+    r"([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"token|secret|password|passwd|key|credential|credentials|authorization)=)"
+    r"([^&#\s\"'<>]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=\-]{6,})")
+_HEADER_CRED_RE = re.compile(
+    r"(?i)((?:x-api-key|api-key|authorization)\s*[:=]\s*[\"']?)([^\"'\s,}]+)"
+)
+
+
+def _is_credential_param(name: object) -> bool:
+    key = str(name).strip().lower().replace("-", "_")
+    return key in _CREDENTIAL_QUERY_PARAMS
+
+
+def _is_secret_field(name: object) -> bool:
+    low = str(name).strip().lower().replace("-", "_")
+    return low in _SECRET_FIELD_NAMES or is_secret_env_name(name)
+
+
+def _url_credential_values(text: str) -> set[str]:
+    """Extract userinfo/query credential values embedded in URLs/text."""
+    values: set[str] = set()
+
+    def add(raw: object) -> None:
+        if not isinstance(raw, str) or not raw:
+            return
+        values.add(raw)
+        decoded = unquote(raw)
+        if decoded:
+            values.add(decoded)
+
+    if not isinstance(text, str) or not text:
+        return values
+    for match in _URL_USERINFO_RE.finditer(text):
+        info = match.group(2)
+        add(info)
+        if ":" in info:
+            user, password = info.split(":", 1)
+            add(user)
+            add(password)
+    for match in _QUERY_CRED_RE.finditer(text):
+        add(match.group(2))
+    try:
+        parts = urlsplit(text)
+        if parts.username:
+            add(parts.username)
+        if parts.password:
+            add(parts.password)
+        for key, val in parse_qsl(parts.query, keep_blank_values=True):
+            if _is_credential_param(key):
+                add(val)
+    except (TypeError, ValueError):
+        pass
+    return values
+
+
+def _secret_variants(secret: str) -> set[str]:
+    """All common textual encodings of a credential that must be redacted."""
+    text = str(secret)
+    if not text:
+        return set()
+    out: set[str] = {text}
+    if len(text) >= 3:
+        out.add(quote(text, safe=""))
+        out.add(quote_plus(text))
+        escaped = json.dumps(text)[1:-1]
+        if escaped:
+            out.add(escaped)
+    if len(text) >= 4:
+        try:
+            raw = text.encode("utf-8", "surrogatepass")
+        except UnicodeEncodeError:
+            return {v for v in out if v}
+        b64 = base64.b64encode(raw).decode("ascii")
+        b64url = base64.urlsafe_b64encode(raw).decode("ascii")
+        for encoded in (b64, b64.rstrip("="), b64url, b64url.rstrip("=")):
+            if encoded:
+                out.add(encoded)
+        hx = raw.hex()
+        if hx:
+            out.add(hx)
+            out.add(hx.upper())
+    return {v for v in out if v}
+
+
+def _collect_redaction_secrets(extra: object = None) -> set[str]:
+    values: set[str] = set()
+    if _PROCESS_API_KEY:
+        values.add(_PROCESS_API_KEY)
+    try:
+        for name, value in os.environ.items():
+            if is_secret_env_name(name) and value:
+                values.add(value)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        api_base = os.environ.get("AGENTKIT_API_BASE")
+        if api_base:
+            values.update(_url_credential_values(api_base))
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(extra, str):
+        if extra:
+            values.add(extra)
+    elif extra:
+        try:
+            for item in extra:
+                if item:
+                    values.add(str(item))
+        except TypeError:
+            if extra:
+                values.add(str(extra))
+    return values
+
+
+def _redact_text_with(text: str, secrets: set[str]) -> str:
+    out = _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", text)
+    out = _QUERY_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
+    out = _HEADER_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
+    out = _BEARER_RE.sub(lambda m: m.group(1) + REDACTED, out)
+    variants: set[str] = set()
+    for secret in secrets:
+        variants.update(_secret_variants(secret))
+    for variant in sorted(variants, key=len, reverse=True):
+        if variant and variant in out:
+            out = out.replace(variant, REDACTED)
+    return out
+
+
+def redact_text(text: str, secrets: object = None) -> str:
+    """Redact API-base credentials and all encoded forms of known secrets."""
+    if not isinstance(text, str) or not text:
+        return text
+    return _redact_text_with(text, _collect_redaction_secrets(secrets))
+
+
+def redact_value(value: object, extra_secrets: object = None) -> object:
+    """Deep-copy *value*, redacting credential fields, URLs and encoded keys."""
+    secrets = _collect_redaction_secrets(extra_secrets)
+
+    def visit(item: object) -> object:
+        if isinstance(item, dict):
+            out: dict[object, object] = {}
+            for key, val in item.items():
+                if _is_secret_field(key):
+                    if isinstance(val, (str, int, float)) and str(val):
+                        out[key] = REDACTED
+                    elif val is None or val == "":
+                        out[key] = val
+                    else:
+                        out[key] = REDACTED
+                else:
+                    out[key] = visit(val)
+            return out
+        if isinstance(item, (list, tuple)):
+            return [visit(entry) for entry in item]
+        if isinstance(item, str):
+            return _redact_text_with(item, secrets)
+        return item
+
+    return visit(value)
+
+
+def redact_file(path: Path) -> bool:
+    """Rewrite *path* with secrets redacted when any were found."""
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    redacted = redact_text(text)
+    if redacted == text:
+        return False
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".redact", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(redacted)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        try:
+            path.write_text(redacted, encoding="utf-8")
+        except OSError:
+            return False
+    return True
+
+
+def scrub_run_files(run_dir: Path) -> None:
+    """Best-effort redaction of every persisted run artifact that can hold text."""
+    run_dir = Path(run_dir)
+    for name in (
+        "trajectory.json",
+        "patch.diff",
+        "events.jsonl",
+        "worker.log",
+        "supervisor.log",
+        "sealed-check.log",
+        "status.json",
+        "brief.json",
+        "extract_error.txt",
+    ):
+        redact_file(run_dir / name)
+
+
+def scrub_inbox_dir(inbox_dir: Path) -> None:
+    """Best-effort redaction of escalation cards already on disk."""
+    inbox_dir = Path(inbox_dir)
+    if not inbox_dir.is_dir():
+        return
+    try:
+        paths = list(inbox_dir.iterdir())
+    except OSError:
+        return
+    for path in paths:
+        if path.is_file() and not path.is_symlink() and path.suffix == ".json":
+            redact_file(path)
