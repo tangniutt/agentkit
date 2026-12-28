@@ -34,6 +34,7 @@ Captured sealed-check output goes only to ``<run_dir>/sealed-check.log``
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -87,6 +88,7 @@ SEALED_CHECK_FAILED_REASON = "sealed_check_failed"
 SEALED_CHECK_TIMEOUT_REASON = "sealed_check_timeout"
 SEALED_LOG_NAME = "sealed-check.log"
 SEALED_PID_NAME = "sealed-check.pid"
+SEALED_RESULT_NAME = "sealed-check.result.json"
 SEALED_LOG_TAIL_CHARS = 2000
 
 GROUP_WINNER_KIND = "group_winner"
@@ -611,6 +613,55 @@ def _queue_head(store: RunStore) -> Path | None:
     return files[0] if files else None
 
 
+def _queue_content_sha256(path: Path) -> str | None:
+    """Return the SHA-256 of a queue file's exact bytes, or None if unreadable."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _deterministic_queue_key(path: Path, digest: str | None = None) -> str:
+    """Deterministic idempotency key for a keyless queue item.
+
+    The key binds the queue filename and the exact file content.  That makes
+    recovery after SIGKILL stable (the same on-disk item always derives the
+    same key) while keeping two identical payloads in different queue files as
+    two distinct items, each launched at most once.  A same-named replacement
+    with different content derives a new key and is treated as a new item.
+    """
+    if digest is None:
+        digest = _queue_content_sha256(path)
+    if digest is None:
+        digest = hashlib.sha256(Path(path).name.encode("utf-8")).hexdigest()
+    seed = Path(path).name.encode("utf-8") + b"\0" + digest.encode("ascii")
+    return "akq-" + hashlib.sha256(seed).hexdigest()[:32]
+
+
+def _queue_entry(path: Path | str, digest: str | None = None) -> dict | None:
+    """Build a hash-bound deletion record for an intent."""
+    p = Path(path)
+    if digest is None:
+        digest = _queue_content_sha256(p)
+    if not isinstance(digest, str) or not digest:
+        return None
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    return {"path": resolved, "sha256": digest}
+
+
+def _queue_entry_matches(entry: dict) -> bool:
+    raw = entry.get("path")
+    expected = entry.get("sha256")
+    if not isinstance(raw, str) or not raw or not isinstance(expected, str) or not expected:
+        return False
+    actual = _queue_content_sha256(Path(raw))
+    return actual is not None and actual == expected
+
+
 def _queue_item(store: RunStore, run_id: str) -> Path | None:
     """Find the queue item a run came from.
 
@@ -763,6 +814,59 @@ def _reap_stale_sealed_check(run_dir: Path) -> None:
         pass
 
 
+def _sealed_spec_sha256(spec: dict) -> str:
+    """Stable digest of a sealed-check spec (never includes credentials)."""
+    try:
+        raw = json.dumps(spec, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        raw = repr(spec)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _sealed_result_path(run_dir: Path) -> Path:
+    return run_dir / SEALED_RESULT_NAME
+
+
+def _store_sealed_result(
+    run_dir: Path,
+    spec_sha256: str,
+    *,
+    passed: bool,
+    reason: str,
+    returncode: int | None,
+    timed_out: bool = False,
+) -> None:
+    try:
+        atomic_write_json(
+            _sealed_result_path(run_dir),
+            {
+                "spec_sha256": spec_sha256,
+                "passed": bool(passed),
+                "reason": reason if isinstance(reason, str) else "",
+                "returncode": returncode if isinstance(returncode, int) and not isinstance(returncode, bool) else None,
+                "timed_out": bool(timed_out),
+            },
+        )
+    except OSError:
+        pass
+
+
+def _cached_sealed_result(run_dir: Path, spec_sha256: str) -> tuple[bool, str, int | None] | None:
+    stored = read_json(_sealed_result_path(run_dir))
+    if not isinstance(stored, dict):
+        return None
+    if stored.get("spec_sha256") != spec_sha256:
+        return None
+    passed = stored.get("passed")
+    if not isinstance(passed, bool):
+        return None
+    reason = stored.get("reason") if isinstance(stored.get("reason"), str) else ""
+    rc = stored.get("returncode")
+    if not isinstance(rc, int) or isinstance(rc, bool):
+        rc = None
+    return passed, reason, rc
+
+
 def _run_sealed_check(
     store: RunStore, run_dir: Path, spec: dict
 ) -> tuple[bool, str, int | None]:
@@ -779,6 +883,13 @@ def _run_sealed_check(
     does not launch a duplicate live check.
     """
     _reap_stale_sealed_check(run_dir)
+    spec_sha256 = _sealed_spec_sha256(spec)
+    # If a previous supervisor was SIGKILLed after the check completed, the
+    # bridge's durable result prevents rerunning the command.  Mid-check kills
+    # leave no completed result, so recovery still reruns once from scratch.
+    cached = _cached_sealed_result(run_dir, spec_sha256)
+    if cached is not None:
+        return cached
 
     cmd = spec.get("cmd")
     if (
@@ -818,18 +929,33 @@ def _run_sealed_check(
     # is a session leader; timeout kills the whole process group, and the
     # parent-death pipe makes the bridge kill its group if we die first.
     bridge_code = (
-        "import os, select, signal, subprocess, sys\n"
+        "import json, os, select, signal, subprocess, sys\n"
         "watch_fd = int(sys.argv[1])\n"
         "cmd = sys.argv[2:]\n"
+        "result_path = os.environ.pop('AK_SEALED_RESULT', '')\n"
+        "spec_tag = os.environ.pop('AK_SEALED_TAG', '')\n"
         "def kill_group():\n"
         "    try:\n"
         "        os.killpg(os.getpgrp(), signal.SIGKILL)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "def write_result(rc):\n"
+        "    try:\n"
+        "        tmp = result_path + '.tmp'\n"
+        "        with open(tmp, 'w', encoding='utf-8') as f:\n"
+        "            json.dump({'spec_sha256': spec_tag, 'passed': rc == 0,\n"
+        "                       'reason': '' if rc == 0 else 'sealed_check_failed',\n"
+        "                       'returncode': rc, 'timed_out': False}, f)\n"
+        "            f.flush()\n"
+        "            os.fsync(f.fileno())\n"
+        "        os.replace(tmp, result_path)\n"
         "    except OSError:\n"
         "        pass\n"
         "p = subprocess.Popen(cmd)\n"
         "while True:\n"
         "    rc = p.poll()\n"
         "    if rc is not None:\n"
+        "        write_result(rc)\n"
         "        raise SystemExit(rc)\n"
         "    try:\n"
         "        ready, _, _ = select.select([watch_fd], [], [], 0.05)\n"
@@ -860,7 +986,15 @@ def _run_sealed_check(
         # then the clean bridge (readable minimal env, no key), while the
         # command itself cannot write source/package dirs.  The bridge and
         # bwrap stay in the same process group for timeout cleanup.
-        bridge_cmd = [sys.executable, "-I", "-S", "-c", bridge_code, str(watch_r), *cmd]
+        bridge_cmd = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            bridge_code,
+            str(watch_r),
+            *cmd,
+        ]
         try:
             brief = read_json(run_dir / "brief.json") or {}
             ro_paths = [
@@ -877,12 +1011,25 @@ def _run_sealed_check(
                 read_write_overrides=git_rw,
             )
         except Exception:  # noqa: BLE001 - fall back to the unwrapped bridge
-            bridge_cmd = [sys.executable, "-I", "-S", "-c", bridge_code, str(watch_r), *cmd]
+            bridge_cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                bridge_code,
+                str(watch_r),
+                *cmd,
+            ]
         try:
+            bridge_env = st.minimal_env()
+            # The bridge learns the result path out-of-band so it never enters
+            # the bridge/check argv (which must not look like a supervisor).
+            bridge_env["AK_SEALED_RESULT"] = str(_sealed_result_path(run_dir))
+            bridge_env["AK_SEALED_TAG"] = spec_sha256
             proc = subprocess.Popen(
                 bridge_cmd,
                 cwd=str(cwd),
-                env=st.minimal_env(),
+                env=bridge_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -912,6 +1059,16 @@ def _run_sealed_check(
             output, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as e:
             timed_out = True
+            # Persist the terminal timeout verdict *before* killing/reaping:
+            # a SIGKILL here must not make recovery execute the check again.
+            _store_sealed_result(
+                run_dir,
+                spec_sha256,
+                passed=False,
+                reason=SEALED_CHECK_TIMEOUT_REASON,
+                returncode=None,
+                timed_out=True,
+            )
             # The bridge leader may already have exited while a grandchild
             # still holds stdout open.  killpg(proc.pid) still reaches every
             # process that inherited the bridge's process group.
@@ -958,8 +1115,25 @@ def _run_sealed_check(
     except OSError:
         pass
     if timed_out:
+        _store_sealed_result(
+            run_dir,
+            spec_sha256,
+            passed=False,
+            reason=SEALED_CHECK_TIMEOUT_REASON,
+            returncode=None,
+            timed_out=True,
+        )
         return False, SEALED_CHECK_TIMEOUT_REASON, None
-    return returncode == 0, (SEALED_CHECK_FAILED_REASON if returncode else ""), returncode
+    passed = returncode == 0
+    reason = "" if passed else SEALED_CHECK_FAILED_REASON
+    _store_sealed_result(
+        run_dir,
+        spec_sha256,
+        passed=passed,
+        reason=reason,
+        returncode=returncode,
+    )
+    return passed, reason, returncode
 
 
 def _start_restart(
@@ -981,7 +1155,21 @@ def _start_restart(
     from . import runner  # local import avoids a module cycle
 
     key = brief.get("key")
-    retry_key = f"{key}-retry1" if isinstance(key, str) and key else None
+    if isinstance(key, str) and key:
+        retry_key = f"{key}-retry1"
+    else:
+        # Keyless failed run: derive a deterministic retry key from the
+        # original run identity (or, as a last resort, a content hash of the
+        # brief).  A SIGKILL during restart therefore resumes the same retry
+        # instead of launching a second keyless worker (issue #74).
+        source_run = run_id or brief.get("run_id")
+        if isinstance(source_run, str) and source_run:
+            retry_key = f"akretry-{source_run}-retry1"
+        else:
+            seed = hashlib.sha256(
+                json.dumps(brief, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:24]
+            retry_key = f"akretry-{seed}-retry1"
     wall_minutes = brief.get("wall_minutes")
     wall_ok = not isinstance(wall_minutes, bool) and isinstance(wall_minutes, (int, float))
     if wall_ok:
@@ -1074,11 +1262,29 @@ def _start_restart(
     return str(new_run_id)
 
 
-def _consume_queue_file(qfile: Path) -> None:
+def _consume_queue_file(qfile: Path, expected_sha256: str | None = None) -> bool:
+    """Delete a queue item, optionally only while its content still matches.
+
+    Intent-driven deletions must pass the content hash captured when the intent
+    was written.  If the manager replaced the same-named file with a new task,
+    the hash differs and the file is left behind as a new item (issue #74).
+    Returns True when the file is absent afterwards, False when it was left.
+    """
+    qfile = Path(qfile)
+    if not qfile.exists():
+        return True
+    if qfile.is_symlink() or not qfile.is_file():
+        return False
+    if expected_sha256 is not None:
+        if _queue_content_sha256(qfile) != expected_sha256:
+            return False
     try:
         qfile.unlink()
     except FileNotFoundError:
-        pass
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _is_launchable_brief(data: object) -> bool:
@@ -1116,36 +1322,79 @@ def _is_sealed_association(data: object) -> bool:
     return data.get("run_id") is not None
 
 
-def _queue_association(
-    store: RunStore, run_id: str, brief: dict | None = None
-) -> Path | None:
-    """Find the bare sealed-association queue item belonging to *run_id*.
+def _run_claim_for_queue(
+    store: RunStore, run_id: str, qfile: Path
+) -> dict | None:
+    """Return the run's queue_claim if *qfile* was the item that launched it.
 
-    Matches an explicit ``run_id`` first, then (when the item has no run_id)
-    the run's original key.  Full launchable briefs are never associations.
+    A launched full brief is consumed at launch; if it is still on disk after a
+    crash it is the run's own launch item, not an acceptance association.  A
+    rewrite of the same-named file to different content is a new item, so the
+    optional content hash in the claim must still match.
+    """
+    brief = read_json(store.run_dir(run_id) / "brief.json")
+    if not isinstance(brief, dict):
+        return None
+    claim = brief.get("queue_claim")
+    if not isinstance(claim, dict) or claim.get("queue_file") != qfile.name:
+        return None
+    expected = claim.get("queue_sha256")
+    if isinstance(expected, str) and expected:
+        actual = _queue_content_sha256(qfile)
+        if actual is not None and actual != expected:
+            return None
+    return claim
+
+
+def _run_association_queue_items(
+    store: RunStore, run_id: str, brief: dict | None
+) -> list[Path]:
+    """Queue items that are sealed-check/self associations for *run_id*.
+
+    Matches an explicit ``run_id`` first, then a full or bare item by the
+    run's key.  Items that were the run's own launch source (queue_claim match)
+    are excluded, as are items with a different explicit run_id.  Full briefs
+    are included here: a full brief keyed to an already-started run is that
+    run's check/self item, not a launchable next item (issue #74).
     """
     qfiles = _queue_files(store)
     if not qfiles:
-        return None
+        return []
+    key = brief.get("key") if isinstance(brief, dict) else None
+    key = key if isinstance(key, str) and key else None
+    rid_matches: list[Path] = []
+    key_matches: list[Path] = []
     for qfile in qfiles:
         data = read_json(qfile)
-        if not isinstance(data, dict) or _is_launchable_brief(data):
+        if not isinstance(data, dict):
             continue
-        if data.get("run_id") == run_id and isinstance(data.get("sealed_checks"), dict):
+        if _run_claim_for_queue(store, run_id, qfile) is not None:
+            # The queue item that launched this run.  Its sealed spec (if any)
+            # already travelled into brief.json; never consume it from this
+            # run's drain (the parent's launch intent owns that deletion).
+            continue
+        q_rid = data.get("run_id")
+        if isinstance(q_rid, str) and q_rid:
+            if q_rid == run_id:
+                rid_matches.append(qfile)
+            continue
+        if key is not None and data.get("key") == key:
+            key_matches.append(qfile)
+    return rid_matches + key_matches
+
+
+def _queue_association(
+    store: RunStore, run_id: str, brief: dict | None = None
+) -> Path | None:
+    """Find the first sealed-association queue item belonging to *run_id*."""
+    if brief is None:
+        brief = read_json(store.run_dir(run_id) / "brief.json")
+    if not isinstance(brief, dict):
+        brief = {}
+    for qfile in _run_association_queue_items(store, run_id, brief):
+        data = read_json(qfile)
+        if isinstance(data, dict) and isinstance(data.get("sealed_checks"), dict):
             return qfile
-    if isinstance(brief, dict):
-        key = brief.get("key")
-        if isinstance(key, str) and key:
-            for qfile in qfiles:
-                data = read_json(qfile)
-                if not isinstance(data, dict) or _is_launchable_brief(data):
-                    continue
-                if (
-                    data.get("run_id") is None
-                    and data.get("key") == key
-                    and isinstance(data.get("sealed_checks"), dict)
-                ):
-                    return qfile
     return None
 
 
@@ -1155,7 +1404,9 @@ def _sealed_for_run(
     """Resolve (sealed spec, source queue item) for one run.
 
     The spec may travel on the run's own brief (full queue briefs and restarted
-    runs inherit it) or live in a bare queue association matched by run_id/key.
+    runs inherit it) or live in a queue item matched by run_id/key -- including
+    a *full* brief keyed to a manually started run.  A same-key full brief is a
+    check item for that run, never a launchable next item (issue #74).
     """
     spec = brief.get("sealed_checks") if isinstance(brief, dict) else None
     source_qfile: Path | None = None
@@ -1173,21 +1424,37 @@ def _sealed_for_run(
     if isinstance(raw, dict) and isinstance(raw.get("sealed_checks"), dict):
         return raw["sealed_checks"], qfile
     return None, None
-
-
 def _existing_key_run(store: RunStore, key: object) -> str | None:
-    """Return the existing run id indexed by *key*, without repo/base checks."""
+    """Return the existing run id indexed by *key*, without repo/base checks.
+
+    The key index is authoritative.  As a fallback, scan run briefs for a run
+    carrying the same key: synthetic/legacy run dirs (and a registered run whose
+    key mapping write was interrupted) may not be in keys.json yet.  Binding a
+    queue item to such a run is what keeps a self-key full brief from being
+    launched as a second task.
+    """
     if not isinstance(key, str) or not key:
         return None
     data = read_json(store.keys_file)
-    if not isinstance(data, dict):
+    if isinstance(data, dict):
+        rid = data.get(key)
+        if isinstance(rid, str) and rid and store.run_dir(rid).is_dir():
+            return rid
+    if not store.runs_dir.is_dir():
         return None
-    rid = data.get(key)
-    if not isinstance(rid, str) or not rid:
-        return None
-    if not store.run_dir(rid).is_dir():
-        return None
-    return rid
+    ignored = {"worktrees", QUEUE_DIRNAME, INBOX_DIRNAME, GROUPS_DIRNAME}
+    for entry in sorted(store.runs_dir.iterdir(), key=lambda p: p.name):
+        if (
+            not entry.is_dir()
+            or entry.is_symlink()
+            or entry.name in ignored
+            or entry.name.startswith(".")
+        ):
+            continue
+        brief = read_json(entry / "brief.json")
+        if isinstance(brief, dict) and brief.get("key") == key:
+            return entry.name
+    return None
 
 
 def _stamp_launched_run(
@@ -1216,32 +1483,52 @@ def _stamp_launched_run(
             pass
 
 
+def _run_terminal_acked(store: RunStore, run_id: str) -> bool:
+    status = read_json(store.run_dir(run_id) / "status.json")
+    if not isinstance(status, dict) or status.get("state") not in ("done", "failed"):
+        return False
+    return bool(read_state(store.run_dir(run_id)).get("acked_id"))
+
+
 def _launch_next_brief(
     store: RunStore,
     *,
-    exclude: Path | None = None,
+    exclude: Path | list[Path] | set[Path] | tuple[Path, ...] | None = None,
     current_run_id: str | None = None,
     errors: list[str] | None = None,
     consume: bool = True,
+    meta: dict | None = None,
 ) -> tuple[str | None, Path | None]:
     """Launch the first launchable queue brief and (optionally) consume it once.
 
-    Returns ``(new_run_id, consumed_path)`` or ``(None, None)``.  Sealed
-    association items (a ``run_id`` and/or ``sealed_checks`` with no brief)
-    are skipped — they belong to their own run's drain and are not next
-    briefs.  Full briefs carrying ``sealed_checks`` are launchable and the
-    spec is stored on the launched run.
+    Returns ``(new_run_id, queue_path)`` or ``(None, None)``.
 
-    With ``consume=False`` the queue item stays on disk so the caller can
-    persist its launch intent/verdict first; the launch itself is idempotent
-    via the brief key.  A malformed or unlaunchable head is reported to
-    ``errors`` and skipped so one bad head cannot wedge every later done run.
-    Never raises for a bad queue item.
+    Queue items bound to an existing run (by explicit ``run_id`` or key) are
+    never launched as a next brief: they are that run's check/self item.  When
+    the bound run is already terminal and acked, the stale item is recorded in
+    ``meta["stale_queues"]`` so the caller can consume it hash-safely in its
+    own intent instead of swallowing the following real item.  A full brief
+    keyed to the draining run itself is likewise a self item, not a
+    self-launch idempotent hit.
+
+    Keyless items get a deterministic key derived from queue filename +
+    content before launch, so a SIGKILL between launch and intent write cannot
+    launch a second worker.  Malformed items are reported and skipped.
     """
     from . import runner  # local import avoids a module cycle
 
+    excluded: set[Path] = set()
+    if exclude is not None:
+        if isinstance(exclude, (list, set, tuple)):
+            excluded = {Path(x) for x in exclude}
+        else:
+            excluded = {Path(exclude)}
+    launch_meta = meta if isinstance(meta, dict) else {}
+    launch_meta.setdefault("stale_queues", [])
+    launch_meta.setdefault("self_queues", [])
+
     for qfile in _queue_files(store):
-        if exclude is not None and qfile == exclude:
+        if qfile in excluded:
             continue
         data = read_json(qfile)
         if _is_sealed_association(data):
@@ -1260,44 +1547,107 @@ def _launch_next_brief(
             if errors is not None:
                 errors.append(f"queue {qfile.name}: {e}")
             continue
+        digest = _queue_content_sha256(qfile)
+        key = brief.get("key")
+        key = key if isinstance(key, str) and key else None
+
+        # Resolve any existing run this queue item is bound to.  A full brief
+        # keyed to a run that already exists is that run's check/self item.
+        explicit_rid = data.get("run_id")
+        bound_id: str | None = None
+        if isinstance(explicit_rid, str) and explicit_rid and store.run_dir(explicit_rid).is_dir():
+            bound_id = explicit_rid
+        if bound_id is None and key is not None:
+            bound_id = _existing_key_run(store, key)
+
+        if bound_id is not None:
+            run_brief = read_json(store.run_dir(bound_id) / "brief.json")
+            run_brief = run_brief if isinstance(run_brief, dict) else {}
+            claim = run_brief.get("queue_claim")
+            claim = claim if isinstance(claim, dict) else None
+            claim_here = (
+                claim is not None
+                and claim.get("queue_file") == qfile.name
+                and claim.get("parent_run_id") == current_run_id
+            )
+            if claim_here:
+                expected = claim.get("queue_sha256")
+                same_item = (
+                    not isinstance(expected, str)
+                    or not expected
+                    or digest is None
+                    or expected == digest
+                )
+                if same_item:
+                    # An interrupted previous pass launched this exact item
+                    # from this parent.  Return the existing run idempotently.
+                    # If that pass was killed after registration but before
+                    # spawning the worker, resume it now as well (covers direct
+                    # _drain_run callers, not just supervise_once's sweep).
+                    bound_status = read_json(store.run_dir(bound_id) / "status.json")
+                    if (
+                        runner._is_registered_not_started(bound_status)
+                        and not runner._run_launch_owner_alive(bound_status)
+                    ):
+                        try:
+                            runner._ensure_worker_started(
+                                store,
+                                bound_id,
+                                api_key=st.get_process_api_key()
+                                if st.key_handoff_allowed()
+                                else None,
+                            )
+                        except Exception:  # noqa: BLE001 - intent still wins
+                            pass
+                    launch_meta["queue_hash"] = digest
+                    launch_meta["next_key"] = run_brief.get("key") or key
+                    if consume:
+                        _consume_queue_file(qfile, digest)
+                    return bound_id, qfile
+            if bound_id == current_run_id:
+                # A self-keyed item belongs to the draining run.  Never return
+                # it as the next launch; let the caller consume it exactly once.
+                launch_meta["self_queues"].append(
+                    {"path": str(qfile.resolve()), "sha256": digest}
+                )
+                continue
+            if _run_terminal_acked(store, bound_id):
+                # The bound run is already finished and its duty acked, so no
+                # future drain will consume this item.  Consume it in this
+                # run's intent (hash-checked) and keep scanning for a real next
+                # item instead of swallowing the following brief.
+                launch_meta["stale_queues"].append(
+                    {"path": str(qfile.resolve()), "sha256": digest}
+                )
+                continue
+            if (
+                claim is not None
+                and claim.get("queue_file") == qfile.name
+                and claim.get("parent_run_id") not in (None, current_run_id)
+                and errors is not None
+            ):
+                errors.append(f"queue {qfile.name}: duplicate key {key} already claimed")
+            # Bound to a running/unacked run (or a duplicate-key item): skip it
+            # and keep looking rather than launching it or stalling the queue.
+            continue
+
         wall_minutes = brief["wall_minutes"]
         if wall_minutes is None:
             wall_minutes = runner.DEFAULT_WALL_MINUTES
-        key = brief.get("key")
-        existing_id = _existing_key_run(store, key)
-        if existing_id is not None:
-            existing_brief = read_json(store.run_dir(existing_id) / "brief.json")
-            claim = (
-                existing_brief.get("queue_claim")
-                if isinstance(existing_brief, dict)
-                else None
-            )
-            if isinstance(claim, dict):
-                owner = claim.get("parent_run_id")
-                source = claim.get("queue_file")
-                if owner is not None and owner != current_run_id:
-                    if errors is not None:
-                        errors.append(
-                            f"queue {qfile.name}: duplicate key {key} already claimed"
-                        )
-                    continue
-                if source is not None and source != qfile.name:
-                    if errors is not None:
-                        errors.append(
-                            f"queue {qfile.name}: duplicate key {key} already claimed"
-                        )
-                    continue
+        effective_key = key if key is not None else _deterministic_queue_key(qfile, digest)
         claim = {
             "parent_run_id": current_run_id,
             "queue_file": qfile.name,
-            "key": key if isinstance(key, str) else None,
+            "key": effective_key,
         }
+        if digest:
+            claim["queue_sha256"] = digest
         try:
             out, rc = runner.start_run(
                 store,
                 repo=brief["repo"],
                 task=brief["task"],
-                key=key,
+                key=effective_key,
                 base=brief["base"],
                 wall_minutes=float(wall_minutes),
                 group=brief.get("group"),
@@ -1318,6 +1668,9 @@ def _launch_next_brief(
             # not the next brief (issue #59 info) — keep looking.
             if errors is not None:
                 errors.append(f"queue {qfile.name}: self-launch")
+            launch_meta["self_queues"].append(
+                {"path": str(qfile.resolve()), "sha256": digest}
+            )
             continue
         _stamp_launched_run(
             store,
@@ -1325,12 +1678,12 @@ def _launch_next_brief(
             claim,
             brief.get("sealed_checks"),
         )
+        launch_meta["queue_hash"] = digest
+        launch_meta["next_key"] = effective_key
         if consume:
-            _consume_queue_file(qfile)
+            _consume_queue_file(qfile, digest)
         return str(new_run_id), qfile
     return None, None
-
-
 def _launch_queue_head(store: RunStore) -> tuple[str, Path] | None:
     """Launch the next launchable queue brief; return ``(new_run_id, path)``."""
     new_run_id, qfile = _launch_next_brief(store)
@@ -2098,6 +2451,58 @@ def _run_brief_key(store: RunStore, run_id: str) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+def _unique_queue_entries(entries: list[object]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("path")
+        digest = entry.get("sha256")
+        if not isinstance(raw, str) or not raw or not isinstance(digest, str) or not digest:
+            continue
+        key = (raw, digest)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"path": raw, "sha256": digest})
+    return out
+
+
+def _intent_consume_entries(intent: dict) -> list[dict]:
+    """Return all hash-bound queue deletions recorded by an intent.
+
+    Deletion requires the recorded content hash.  This is deliberately not a
+    path-only list: a manager may replace 001.json with a new task while the
+    supervisor is dead, and recovery must leave that new file alone (issue #74).
+    """
+    entries: list[object] = []
+    if isinstance(intent.get("next_queue"), str) and intent.get("next_queue"):
+        entries.append(
+            {
+                "path": intent.get("next_queue"),
+                "sha256": intent.get("next_queue_hash"),
+            }
+        )
+    if isinstance(intent.get("sealed_queue"), str) and intent.get("sealed_queue"):
+        entries.append(
+            {
+                "path": intent.get("sealed_queue"),
+                "sha256": intent.get("sealed_queue_hash"),
+            }
+        )
+    raw = intent.get("consume_queues")
+    if isinstance(raw, list):
+        entries.extend(raw)
+    return _unique_queue_entries(entries)
+
+
+def _consume_intent_queues(intent: dict) -> None:
+    """Delete only queue files whose content still matches the intent hash."""
+    for entry in _intent_consume_entries(intent):
+        _consume_queue_file(Path(entry["path"]), entry["sha256"])
+
+
 def _resume_next_intent(
     store: RunStore,
     run_dir: Path,
@@ -2148,11 +2553,9 @@ def _resume_next_intent(
         )
 
     # The card + intent are durable; deleting the queue items is now safe and
-    # idempotent (a missing path is a no-op).
-    for field in ("next_queue", "sealed_queue"):
-        raw = intent.get(field)
-        if isinstance(raw, str) and raw:
-            _consume_queue_file(Path(raw))
+    # idempotent.  Each deletion is bound to the content hash captured in the
+    # intent; a same-named replacement file is left as a new item (issue #74).
+    _consume_intent_queues(intent)
 
     write_state(
         run_dir,
@@ -2264,26 +2667,41 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
 
     if run_state == "done":
         sealed_spec, qfile = _sealed_for_run(store, run_id, brief)
+        # Queue items bound to this run by run_id/key are check/self items,
+        # never launchable next briefs (issue #74).  Capture their hashes now
+        # so a replacement later cannot be deleted by this drain's intent.
+        assoc_items = _run_association_queue_items(store, run_id, brief)
+        assoc_entries = _unique_queue_entries([_queue_entry(p) for p in assoc_items])
         launch_errors: list[str] = []
         if sealed_spec is not None:
             actions.append(ACTION_SEALED_CHECK)
+            sealed_digest = _queue_content_sha256(qfile) if qfile is not None else None
+            if qfile is not None and sealed_digest:
+                assoc_entries = _unique_queue_entries(
+                    assoc_entries + [_queue_entry(qfile, sealed_digest)]
+                )
             passed, check_reason, check_rc = _run_sealed_check(
                 store, run_dir, sealed_spec
             )
             card_reason = check_reason or SEALED_CHECK_FAILED_REASON
             next_qfile: Path | None = None
+            launch_meta: dict = {}
             if passed:
                 # Launch the next brief without consuming it yet.  The launch
-                # is idempotent via the brief key; the intent below is written
-                # before either queue item is unlinked, so a rerun never chains
-                # a following item (issue #64).
+                # is idempotent via the brief key (deterministic for keyless
+                # items); the intent below is written before either queue item
+                # is unlinked, so a rerun never chains a following item.
+                excluded = set(assoc_items)
+                if qfile is not None:
+                    excluded.add(qfile)
                 try:
                     next_run_id, next_qfile = _launch_next_brief(
                         store,
-                        exclude=qfile,
+                        exclude=excluded,
                         current_run_id=run_id,
                         errors=launch_errors,
                         consume=False,
+                        meta=launch_meta,
                     )
                 except Exception as e:  # noqa: BLE001 - verdict must survive
                     launch_errors.append(f"chain: {type(e).__name__}")
@@ -2300,6 +2718,11 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             result_action = (
                 ACTION_LAUNCH_NEXT if next_run_id else ACTION_SEALED_CHECK
             )
+            consume_entries = _unique_queue_entries(
+                assoc_entries
+                + list(launch_meta.get("stale_queues") or [])
+                + list(launch_meta.get("self_queues") or [])
+            )
             intent = {
                 "event_id": event_id,
                 "result_action": result_action,
@@ -2307,7 +2730,10 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                 "next_run_id": next_run_id,
                 "next_key": _run_brief_key(store, next_run_id) if next_run_id else None,
                 "next_queue": str(next_qfile.resolve()) if next_qfile is not None else None,
+                "next_queue_hash": launch_meta.get("queue_hash") if next_qfile is not None else None,
                 "sealed_queue": str(qfile.resolve()) if qfile is not None else None,
+                "sealed_queue_hash": sealed_digest if qfile is not None else None,
+                "consume_queues": consume_entries,
                 "card_needed": True,
                 "card_kind": verdict_kind,
                 "reason": verdict_reason,
@@ -2317,8 +2743,8 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                 "restart_used": restart_used,
                 "launch_errors": list(launch_errors),
             }
-            # 1) durable intent, 2) durable verdict card, 3) only then delete
-            # queue items, 4) finally ack the terminal event.
+            # 1) durable hash-bound intent, 2) durable verdict card, 3) only
+            # then delete matching queue items, 4) finally ack the event.
             write_state(
                 run_dir,
                 _intent_state(actions, retry_count, restart_used, intent),
@@ -2337,10 +2763,7 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                     kind=verdict_kind,
                 )
             )
-            if next_qfile is not None:
-                _consume_queue_file(next_qfile)
-            if qfile is not None:
-                _consume_queue_file(qfile)
+            _consume_intent_queues(intent)
             write_state(
                 run_dir,
                 {
@@ -2369,12 +2792,16 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
         # Plain done run (restart runs included: a retry that succeeds is a
         # done run and must keep the chain moving — issue #59).
         next_qfile = None
+        launch_meta = {}
+        excluded = set(assoc_items)
         try:
             next_run_id, next_qfile = _launch_next_brief(
                 store,
+                exclude=excluded,
                 current_run_id=run_id,
                 errors=launch_errors,
                 consume=False,
+                meta=launch_meta,
             )
         except Exception as e:  # noqa: BLE001 - never wedge the done run
             launch_errors.append(f"chain: {type(e).__name__}")
@@ -2383,15 +2810,23 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
         if next_run_id:
             actions.append(ACTION_LAUNCH_NEXT)
         card_needed = bool(restart_used)
-        if next_run_id:
+        consume_entries = _unique_queue_entries(
+            assoc_entries
+            + list(launch_meta.get("stale_queues") or [])
+            + list(launch_meta.get("self_queues") or [])
+        )
+        if next_run_id or consume_entries:
             intent = {
                 "event_id": event_id,
-                "result_action": ACTION_LAUNCH_NEXT,
+                "result_action": ACTION_LAUNCH_NEXT if next_run_id else "ack",
                 "actions": list(actions),
                 "next_run_id": next_run_id,
-                "next_key": _run_brief_key(store, next_run_id),
+                "next_key": _run_brief_key(store, next_run_id) if next_run_id else None,
                 "next_queue": str(next_qfile.resolve()) if next_qfile is not None else None,
+                "next_queue_hash": launch_meta.get("queue_hash") if next_qfile is not None else None,
                 "sealed_queue": None,
+                "sealed_queue_hash": None,
+                "consume_queues": consume_entries,
                 "card_needed": card_needed,
                 "card_kind": None,
                 "reason": None,
@@ -2419,8 +2854,7 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                         recommended_next,
                     )
                 )
-            if next_qfile is not None:
-                _consume_queue_file(next_qfile)
+            _consume_intent_queues(intent)
             write_state(
                 run_dir,
                 {
@@ -2428,7 +2862,7 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                     "actions": actions,
                     "retry_count": retry_count,
                     "restart_used": restart_used,
-                    "next_started": True,
+                    "next_started": bool(next_run_id),
                 },
             )
         else:
@@ -2636,6 +3070,16 @@ def supervise_once(
     results: list[dict] = []
 
     with file_lock(store.runs_dir / SUPERVISOR_LOCK_FILE):
+        # Resume any complete run whose manager was SIGKILLed between the
+        # atomic run-dir rename and worker spawn.  This runs before scanning
+        # terminal events so a registered run is never left as a ghost that
+        # later turns into a spurious crash/wall_limit card (issue #74).
+        try:
+            from . import runner as _runner
+
+            _runner.resume_registered_runs(store, api_key=st.get_process_api_key())
+        except Exception as e:  # noqa: BLE001 - recovery must never wedge a pass
+            errors.append(f"resume: {type(e).__name__}")
         # A supervise call made right after ``run start`` can race the worker's
         # first terminal transition; wait briefly for it on a fresh runs dir.
         _await_first_terminal(store)
