@@ -92,48 +92,117 @@ def _bounded_status_view(
     free_fields: tuple[str, ...] = ("reason",),
     limit: int = STATUS_LINE_LIMIT,
 ) -> tuple[dict, str]:
-    """Keep the one-line status under *limit* without touching executable next.
+    """Keep the one-line status bounded without dropping contract fields.
 
-    The previous code cut ``next`` to 200 chars when the line exceeded 800,
-    which routinely severed a trailing ``--runs-dir`` and made the command
-    unusable (issue #65).  Free-text/status fields (``reason``, ``detail``) are
-    truncated instead; ``next`` is never modified by this helper.
+    ``reason`` and ``next`` are contract fields and must never be removed:
+    an executable ``next`` is left complete, and a non-empty failure reason is
+    kept (possibly shortened) even when the complete next command alone makes
+    the line longer than *limit*.  Only the non-contract free-text fields
+    (``detail`` and, when it fits, a shortened ``reason``) are truncated.
+
+    The previous implementation set ``reason`` to ``None`` whenever the
+    non-reason portion of the line did not fit under 800 chars (long task-brief
+    paths / runs dirs), violating the README contract that every failure
+    carries a reason (issue #75).
     """
-    line = runner.one_line(view)
+    def _line(obj: dict) -> str:
+        return runner.one_line(obj)
+
+    if view.get("state") == "failed" and not (
+        isinstance(view.get("reason"), str) and view.get("reason")
+    ):
+        # Every failure output is contractual: reason and next must be
+        # present.  Callers normally fill this, but the bounded view itself
+        # must never turn a missing reason into a null one.
+        view["reason"] = "crash"
+
+    line = _line(view)
     if len(line) <= limit:
         return view, line
-    for field in free_fields:
+
+    def _shrink_free_text(field: str, *, keep_nonempty: bool) -> bool:
         value = view.get(field)
-        if isinstance(value, str) and value:
+        if not isinstance(value, str) or not value:
+            if value is not None and not isinstance(value, str):
+                view[field] = None
+                return True
+            return False
+        if not keep_nonempty:
+            # A detail-like field may be dropped to ``None`` if that is what
+            # it takes to fit the rest of the line.
             base = dict(view)
             base[field] = None
-            if len(runner.one_line(base)) <= limit:
-                lo, hi = 0, len(value)
-                best = None
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    candidate = value[:mid]
-                    if mid < len(value) and mid > 0:
-                        candidate = candidate + "..."
-                    probe = dict(view)
-                    probe[field] = candidate
-                    if len(runner.one_line(probe)) <= limit:
-                        best = candidate
-                        lo = mid + 1
-                    else:
-                        hi = mid - 1
-                view[field] = best if best else None
-            else:
+            if len(_line(base)) > limit:
                 view[field] = None
-            line = runner.one_line(view)
-        elif value is not None and not isinstance(value, str):
-            view[field] = None
-            line = runner.one_line(view)
-        if len(line) <= limit:
-            break
-    # Never truncate next: an executable command is worth more than the
-    # soft length bound if a caller chose an extremely long runs-dir path.
-    return view, line
+                return True
+            lo, hi = 0, len(value)
+            best = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate = value[:mid]
+                if 0 < mid < len(value):
+                    candidate += "..."
+                probe = dict(view)
+                probe[field] = candidate
+                if len(_line(probe)) <= limit:
+                    best = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            view[field] = best if best else None
+            return True
+
+        # Contract reason: never None/empty.  First check whether the full
+        # reason already fits (e.g. after dropping detail); otherwise find the
+        # longest non-empty prefix that fits with an ellipsis.
+        probe = dict(view)
+        probe[field] = value
+        if len(_line(probe)) <= limit:
+            return False
+        one_char = value[:1]
+        probe[field] = one_char
+        if len(_line(probe)) > limit:
+            # Even a one-character reason does not fit alongside the complete
+            # next command.  Preserve the real reason and let the line exceed
+            # the soft limit rather than violating the contract.
+            view[field] = value
+            return True
+        lo, hi = 1, len(value) - 1
+        best = one_char
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = value[:mid] + "..."
+            probe[field] = candidate
+            if len(_line(probe)) <= limit:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        view[field] = best
+        return True
+
+    # Non-contract free-text fields first (e.g. detail).
+    for field in free_fields:
+        if field == "reason":
+            continue
+        _shrink_free_text(field, keep_nonempty=False)
+        if len(_line(view)) <= limit:
+            return view, _line(view)
+
+    # The failure reason is a contract field; shorten it only as a last resort
+    # and never replace it with None.
+    reason_value = view.get("reason")
+    if isinstance(reason_value, str) and reason_value:
+        _shrink_free_text("reason", keep_nonempty=True)
+    elif reason_value is not None and not isinstance(reason_value, str):
+        # Preserve a non-null foreign value as text only when it is meaningful;
+        # normal callers pass strings and failed statuses default to "crash".
+        text = str(reason_value)
+        if text:
+            view["reason"] = text
+            _shrink_free_text("reason", keep_nonempty=True)
+
+    return view, _line(view)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -302,6 +371,10 @@ def cmd_run_status(ns) -> int:
     if status.get("state") in ("done", "failed"):
         st.scrub_run_files(run_dir)
     view = runner.status_view(store, ns.run_id, status)
+    if status.get("state") == "failed" and not (
+        isinstance(view.get("reason"), str) and view.get("reason")
+    ):
+        view["reason"] = "crash"
     view, _line = _bounded_status_view(view)
     emit(view)
     if status.get("state") == "failed":
@@ -344,7 +417,8 @@ def cmd_run_result(ns) -> int:
         return OK
     # failed
     brief = read_json(run_dir / "brief.json") or {}
-    reason = status.get("reason") or "crash"
+    raw_reason = status.get("reason")
+    reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "crash"
     if brief.get("repo"):
         nxt = runner.retry_command(str(brief["repo"]), run_dir)
     else:
@@ -380,15 +454,27 @@ def cmd_run_list(ns) -> int:
                 continue
             if not (entry / "status.json").is_file():
                 continue
-            status = runner.recover_status(
-                store, entry.name, duty_deadline=duty_deadline
-            )
-            if not status:
+            try:
+                status = runner.recover_status(
+                    store, entry.name, duty_deadline=duty_deadline
+                )
+                if not status:
+                    continue
+                try:
+                    elapsed = int(status.get("elapsed_s", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    elapsed = 0
+                if status.get("state") == "running":
+                    elapsed = runner.status_view(store, entry.name, status)["elapsed_s"]
+                runs.append(
+                    {
+                        "run_id": entry.name,
+                        "state": status.get("state"),
+                        "elapsed_s": elapsed,
+                    }
+                )
+            except Exception:  # noqa: BLE001 - one poisoned run must not break list
                 continue
-            elapsed = int(status.get("elapsed_s", 0) or 0)
-            if status.get("state") == "running":
-                elapsed = runner.status_view(store, entry.name, status)["elapsed_s"]
-            runs.append({"run_id": entry.name, "state": status.get("state"), "elapsed_s": elapsed})
     emit({"runs": runs})
     return OK
 
@@ -632,6 +718,34 @@ def main(argv: list[str] | None = None) -> int:
         return usage_fail(str(e))
     except SystemExit as e:
         return int(e.code or 0)
+    except (RecursionError, UnicodeError, json.JSONDecodeError) as e:
+        next_cmd = "agentkit run list"
+        try:
+            if "ns" in locals() and (
+                hasattr(ns, "runs_dir") or hasattr(ns, "root_runs_dir")
+            ):
+                next_cmd = _run_list_next(_store(ns))
+        except Exception:  # noqa: BLE001 - error reporting must never crash
+            pass
+        return env_fail(
+            st.redact_text(f"malformed JSON input: {type(e).__name__}: {e}"),
+            reason="env_error",
+            next_cmd=next_cmd,
+        )
+    except Exception as e:  # noqa: BLE001 - contract: never emit a traceback
+        next_cmd = "agentkit run list"
+        try:
+            if "ns" in locals() and (
+                hasattr(ns, "runs_dir") or hasattr(ns, "root_runs_dir")
+            ):
+                next_cmd = _run_list_next(_store(ns))
+        except Exception:  # noqa: BLE001
+            pass
+        return env_fail(
+            st.redact_text(f"internal error: {type(e).__name__}: {e}"),
+            reason="env_error",
+            next_cmd=next_cmd,
+        )
 
 
 if __name__ == "__main__":

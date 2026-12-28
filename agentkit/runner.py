@@ -158,19 +158,33 @@ def next_for(store: RunStore, run_id: str, status: dict) -> str:
 
 
 def status_view(store: RunStore, run_id: str, status: dict) -> dict:
-    started = float(status.get("started_at") or now())
-    finished = status.get("finished_at")
-    if status.get("state") == "running" or not finished:
+    def _safe_int(value: object, default: int = 0) -> int:
+        if isinstance(value, bool):
+            return default
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    started = _finite_timestamp(status.get("started_at"))
+    if started is None:
+        started = now()
+    finished = _finite_timestamp(status.get("finished_at"))
+    if status.get("state") == "running" or finished is None:
         elapsed = int(max(0.0, now() - started))
     else:
-        elapsed = int(max(0.0, float(finished) - started))
+        elapsed = int(max(0.0, finished - started))
+    state = status.get("state", "running")
+    reason = status.get("reason")
+    if state == "failed" and not (isinstance(reason, str) and reason):
+        reason = "crash"
     view = {
         "run_id": run_id,
-        "state": status.get("state", "running"),
-        "step": int(status.get("step", 0) or 0),
+        "state": state,
+        "step": _safe_int(status.get("step", 0)),
         "elapsed_s": elapsed,
-        "wall_limit_s": int(status.get("wall_limit_s", 0) or 0),
-        "reason": status.get("reason"),
+        "wall_limit_s": _safe_int(status.get("wall_limit_s", 0)),
+        "reason": reason,
         "next": next_for(store, run_id, status),
     }
     return view
@@ -222,12 +236,12 @@ def _parse_environment_spec(value: Any) -> dict | None:
     if text.startswith("@"):
         try:
             text = Path(text[1:]).read_text(encoding="utf-8").strip()
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             raise UsageError(f"cannot read environment spec: {e}") from e
     if text.startswith("{"):
         try:
             parsed = json.loads(text)
-        except ValueError as e:
+        except (ValueError, UnicodeError, RecursionError) as e:
             raise UsageError(f"invalid environment JSON: {e}") from e
         if not isinstance(parsed, dict):
             raise UsageError("environment JSON must be an object")
@@ -743,7 +757,7 @@ class ModelError(Exception):
 def _load_stub_outputs(path: str) -> list[dict]:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, UnicodeError, RecursionError) as e:
         raise ModelError(f"cannot read stub transcript {path}: {e}") from e
     if isinstance(data, dict) and "outputs" in data:
         data = data["outputs"]
@@ -847,7 +861,7 @@ class _MinimalOpenAIModel:
             raise ModelError(f"model request failed: {e}") from e
         try:
             return json.loads(body)
-        except ValueError as e:
+        except (ValueError, UnicodeError, RecursionError) as e:
             raise ModelError(f"model returned invalid JSON: {body[:300]}") from e
 
     @staticmethod
@@ -1387,7 +1401,11 @@ def _kill_active_command(run_dir: Path) -> bool:
         pid = data.get("pid")
         if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
             try:
-                st.kill_tree(pid, expected_start_time=data.get("start_time"))
+                st.kill_tree(
+                    pid,
+                    expected_start_time=data.get("start_time"),
+                    run_id=Path(run_dir).name,
+                )
                 killed = True
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
@@ -1488,6 +1506,7 @@ def _run_command_reaping(command, cwd, env, timeout, run_dir):
         process = subprocess.Popen(sandboxed, shell=False, **popen_kwargs)
     else:
         process = subprocess.Popen(command, shell=True, **popen_kwargs)
+    command_start_time = st.process_start_time(process.pid)
     _record_active_command(Path(run_dir), process.pid)
     try:
         try:
@@ -1506,7 +1525,11 @@ def _run_command_reaping(command, cwd, env, timeout, run_dir):
     finally:
         if os.name == "posix":
             try:
-                st.kill_process_group(process.pid)
+                st.kill_process_group(
+                    process.pid,
+                    expected_start_time=command_start_time,
+                    run_id=Path(run_dir).name,
+                )
             except Exception:  # noqa: BLE001 - cleanup must never break the step
                 pass
         _clear_active_command(Path(run_dir), process.pid)
@@ -1592,6 +1615,13 @@ def _register_worker_pid(store: RunStore, run_id: str) -> None:
             status["pid_start_time"] = st.process_start_time(os.getpid())
             # Registration is now definitively complete: recovery must never
             # treat this run as "never started" and spawn a second worker.
+            # Record the actual spawn clock too (issue #75): the initial
+            # started_at may predate slow worktree creation.
+            if _finite_timestamp(status.get("worker_started_at")) is None:
+                spawned_at = now()
+                status["worker_started_at"] = spawned_at
+                if not status.get("worker_started"):
+                    status["started_at"] = spawned_at
             status["launch_state"] = LAUNCH_STATE_STARTED
             status["worker_started"] = True
             atomic_write_json(run_dir / "status.json", st.redact_value(status))
@@ -1750,7 +1780,11 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
             True,
             configuration=cfg,
         )
-        agent._ak_started_at = float(read_json(run_dir / "status.json").get("started_at", started_at))
+        status_now = read_json(run_dir / "status.json") or {}
+        try:
+            agent._ak_started_at = float(status_now.get("started_at", started_at))
+        except (TypeError, ValueError, OverflowError):
+            agent._ak_started_at = started_at
         agent.env = env_obj
 
         task = brief.get("task", "")
@@ -1958,11 +1992,21 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     pid = found
                     status["pid"] = found
                     status["pid_start_time"] = st.process_start_time(found)
+                    if _finite_timestamp(status.get("worker_started_at")) is None:
+                        status["worker_started_at"] = now()
+                        if _launch_pending(status):
+                            status["started_at"] = status["worker_started_at"]
+                    status["launch_state"] = LAUNCH_STATE_STARTED
+                    status["worker_started"] = True
                     atomic_write_json(run_dir / "status.json", st.redact_value(status))
-            started = float(status.get("started_at") or now())
-            wall = int(status.get("wall_limit_s", 0) or 0)
+            started = _worker_clock_start(status, run_dir / "status.json")
+            try:
+                wall = int(status.get("wall_limit_s", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                wall = 0
             t = now()
-            if wall > 0 and t - started >= wall:
+            pending_launch = _launch_pending(status)
+            if not pending_launch and wall > 0 and t - started >= wall:
                 status.update(
                     state="failed",
                     reason="wall_limit",
@@ -1971,7 +2015,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     detail=f"wall limit {wall}s exceeded; worker killed",
                 )
                 _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status))
+                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
@@ -1996,7 +2040,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     # recycled live pid is refused by _kill_worker's identity
                     # check, so the stale-pid safety rule is preserved.
                     _kill_active_command(run_dir)
-                    _kill_worker(status2.get("pid"), _status_pid_start(status2))
+                    _kill_worker(status2.get("pid"), _status_pid_start(status2), run_id=run_id)
                     _remove_recorded_container(run_dir)
                     atomic_write_json(run_dir / "status.json", st.redact_value(status2))
                     try:
@@ -2008,8 +2052,15 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     settled = True
                 else:
                     return 0
-            elif pid is None and t - started > 5 and not (
-                _is_registered_not_started(status) and _run_launch_owner_alive(status)
+            elif (
+                not pending_launch
+                and pid is None
+                and t - started > 5
+                and _spawn_marker_set(status)
+                and not (
+                    _is_registered_not_started(status)
+                    and _run_launch_owner_alive(status)
+                )
             ):
                 _kill_active_command(run_dir)
                 status.update(
@@ -2037,7 +2088,12 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
         time.sleep(sleep_for)
 
 
-def _kill_worker(pid: int | None, pid_start_time: object = None) -> bool:
+def _kill_worker(
+    pid: int | None,
+    pid_start_time: object = None,
+    *,
+    run_id: object = None,
+) -> bool:
     """SIGKILL the recorded worker (and its whole group) after identity check.
 
     Identity rules:
@@ -2047,7 +2103,9 @@ def _kill_worker(pid: int | None, pid_start_time: object = None) -> bool:
       * live pid + missing start time or /proc unreadable: pre-upgrade or
         restricted-/proc run, still reap the recorded pid (issue #65);
       * dead pid: its process group can outlive it (docker exec, git, shells),
-        so clean up by pgid only when the group still has members.
+        so clean up by pgid only when group-member identity is verified via
+        the inherited run-id marker or the recorded worker start time.  If
+        identity cannot be verified, fail closed (issue #75).
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
@@ -2075,7 +2133,9 @@ def _kill_worker(pid: int | None, pid_start_time: object = None) -> bool:
         while time.monotonic() < deadline and st.pid_alive(pid):
             time.sleep(0.01)
         return True
-    return st.kill_process_group(pid)
+    return st.kill_process_group(
+        pid, expected_start_time=pid_start_time, run_id=run_id
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2139,8 +2199,11 @@ def recover_status(
                     store, run_id, api_key=_resolve_api_key(), status=status
                 ) or status
             t = now()
-            started = float(status.get("started_at") or t)
-            wall = int(status.get("wall_limit_s", 0) or 0)
+            started = _worker_clock_start(status, run_dir / "status.json")
+            try:
+                wall = int(status.get("wall_limit_s", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                wall = 0
             pid = status.get("pid")
             if pid is None:
                 found = _find_run_worker_pid(run_id)
@@ -2148,8 +2211,15 @@ def recover_status(
                     pid = found
                     status["pid"] = found
                     status["pid_start_time"] = st.process_start_time(found)
+                    if _finite_timestamp(status.get("worker_started_at")) is None:
+                        status["worker_started_at"] = t
+                        if _launch_pending(status):
+                            status["started_at"] = t
+                    status["launch_state"] = LAUNCH_STATE_STARTED
+                    status["worker_started"] = True
                     atomic_write_json(run_dir / "status.json", st.redact_value(status))
-            if wall > 0 and t - started > wall + 1:
+            pending_launch = _launch_pending(status)
+            if not pending_launch and wall > 0 and t - started > wall + 1:
                 status.update(
                     state="failed",
                     reason="wall_limit",
@@ -2158,7 +2228,7 @@ def recover_status(
                     detail="wall limit exceeded (detected on status read)",
                 )
                 _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status))
+                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
@@ -2179,7 +2249,7 @@ def recover_status(
                 # Never signal a stale/reused pid; dead leaders still clean
                 # up their surviving same-group children.
                 _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status))
+                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
@@ -2189,8 +2259,15 @@ def recover_status(
                 append_event_raw(run_dir, "failed", "crash")
                 st.scrub_run_files(run_dir)
                 healed = True
-            elif pid is None and t - started > 5 and not (
-                _is_registered_not_started(status) and _run_launch_owner_alive(status)
+            elif (
+                not pending_launch
+                and pid is None
+                and t - started > 5
+                and _spawn_marker_set(status)
+                and not (
+                    _is_registered_not_started(status)
+                    and _run_launch_owner_alive(status)
+                )
             ):
                 _kill_active_command(run_dir)
                 status.update(
@@ -2282,6 +2359,10 @@ def _spawn_worker(
     brief = read_json(store.run_dir(run_id) / "brief.json")
     extra_allow = st.worker_extra_env_allowlist(brief, os.environ)
     env = st.worker_env(os.environ, extra_allow=extra_allow)
+    # Non-secret identity marker inherited by same-pgid worker children.  It
+    # lets kill_process_group prove a recycled numeric pgid is not ours before
+    # sending SIGKILL (issue #75); it is never a credential.
+    env["AGENTKIT_RUN_ID"] = run_id
     # -I -S bootstrap: no PYTHONPATH, cwd, sitecustomize, usercustomize or .pth
     # can influence a key-holding worker.  The manager's pre-existing
     # PYTHONPATH entries are frozen into the bootstrap paths once, here.
@@ -2365,6 +2446,58 @@ def _is_registered_not_started(status: dict | None) -> bool:
     )
 
 
+def _finite_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _worker_clock_start(status: dict, status_path: Path | None = None) -> float:
+    """Wall-clock origin for a running worker.
+
+    A run directory is registered before its worktree/worker exist.  Its
+    initial ``started_at`` may therefore predate actual execution (and can be
+    >5s stale when worktree creation is slow).  Once the worker spawns we
+    record ``worker_started_at`` and use that as the wall/grace origin.  For an
+    explicit launch/spawn marker without that timestamp (e.g. a status written
+    by an older recovery path), the status file's own mtime is the best
+    available spawn write time; legacy status files with no launch marker keep
+    using ``started_at`` so existing wall-limit semantics are unchanged.
+    """
+    spawned = _finite_timestamp(status.get("worker_started_at"))
+    if spawned is not None:
+        return spawned
+    if status_path is not None and (
+        status.get("launch_state") is not None
+        or status.get("worker_started") is not None
+    ):
+        try:
+            mtime = Path(status_path).stat().st_mtime
+        except OSError:
+            mtime = None
+        if mtime is not None:
+            return float(mtime)
+    started = _finite_timestamp(status.get("started_at"))
+    return started if started is not None else now()
+
+
+def _launch_pending(status: dict) -> bool:
+    """True while the run is registered but no worker spawn is confirmed."""
+    if status.get("worker_started") is True:
+        return False
+    if _finite_timestamp(status.get("worker_started_at")) is not None:
+        return False
+    return status.get("launch_state") in (LAUNCH_STATE_REGISTERED, LAUNCH_STATE_STARTING)
+
+
+def _spawn_marker_set(status: dict) -> bool:
+    return status.get("worker_started") is True or status.get("launch_state") == LAUNCH_STATE_STARTED
+
+
 def _spawn_guardian(store: RunStore, run_id: str, brief: dict) -> subprocess.Popen:
     """Spawn the detached wall-clock guardian with the clean worker env."""
     guardian_cmd = st.isolated_python_command(
@@ -2424,15 +2557,25 @@ def _ensure_worker_started(
         live = _live_worker_pid(store, run_id, current)
         if current.get("launch_state") == LAUNCH_STATE_STARTED:
             if live is not None and current.get("pid") is None:
+                captured = now()
                 current["pid"] = live
                 current["pid_start_time"] = st.process_start_time(live)
+                if _finite_timestamp(current.get("worker_started_at")) is None:
+                    current["worker_started_at"] = captured
+                if _finite_timestamp(current.get("started_at")) is None:
+                    current["started_at"] = captured
                 atomic_write_json(run_dir / "status.json", st.redact_value(current))
             return current
         if live is not None:
+            captured = now()
             current["pid"] = live
             current["pid_start_time"] = st.process_start_time(live)
             current["launch_state"] = LAUNCH_STATE_STARTED
             current["worker_started"] = True
+            if _finite_timestamp(current.get("worker_started_at")) is None:
+                current["worker_started_at"] = captured
+            if _finite_timestamp(current.get("started_at")) is None:
+                current["started_at"] = captured
             atomic_write_json(run_dir / "status.json", st.redact_value(current))
             return current
 
@@ -2484,9 +2627,15 @@ def _ensure_worker_started(
                 start = cur.get("pid_start_time")
                 if not isinstance(start, int) or isinstance(start, bool):
                     cur["pid_start_time"] = st.process_start_time(existing_pid)
+            spawned_at = now()
+            if _finite_timestamp(cur.get("worker_started_at")) is None:
+                cur["worker_started_at"] = spawned_at
+                # The worker spawned now; the old registered-at timestamp may
+                # predate slow worktree creation (issue #75).
+                if cur.get("launch_state") != LAUNCH_STATE_STARTED or not cur.get("worker_started"):
+                    cur["started_at"] = spawned_at
             cur["launch_state"] = LAUNCH_STATE_STARTED
             cur["worker_started"] = True
-            cur["worker_started_at"] = now()
             atomic_write_json(run_dir / "status.json", st.redact_value(cur))
         return cur
 
@@ -2569,7 +2718,7 @@ def _start_result(store: RunStore, existing: str, *, api_key: str | None) -> tup
         _kill_active_command(existing_dir)
         orphan = _find_run_worker_pid(existing)
         if orphan is not None:
-            _kill_worker(orphan, st.process_start_time(orphan))
+            _kill_worker(orphan, st.process_start_time(orphan), run_id=existing)
         raise EnvError(
             f"existing run {existing} has no readable status.json; "
             f"inspect or remove {existing_dir}"
@@ -2585,7 +2734,7 @@ def _start_result(store: RunStore, existing: str, *, api_key: str | None) -> tup
                 or status.get("reason") == "crash"
             )
         ):
-            _kill_worker(pid, _status_pid_start(status))
+            _kill_worker(pid, _status_pid_start(status), run_id=existing)
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline and st.pid_alive(pid):
                 time.sleep(0.01)
@@ -2680,7 +2829,11 @@ def start_run(
         run_id = _new_run_id(store)
         run_dir = store.run_dir(run_id)
         worktree = store.worktree_dir(run_id)
-        started_at = now()
+        created_at = now()
+        # The wall/grace clock must not run while the worktree is being
+        # prepared.  The final spawn clock is recorded when a worker actually
+        # starts; this is only the registration timestamp.
+        started_at = created_at
         wall_seconds = max(1, int(round(wall_seconds_float)))
         target = [x.strip() for x in (target_files or []) if x.strip()]
         staging_root = store.runs_dir / ".staging"
@@ -2720,17 +2873,21 @@ def start_run(
             staging.mkdir(parents=True, exist_ok=False)
             store.write_marker(
                 staging / st.MARKER,
-                {"kind": "run", "run_id": run_id, "created_at": started_at},
+                {"kind": "run", "run_id": run_id, "created_at": created_at},
             )
             create_worktree(repo_root, worktree, base_sha)
             created_worktree = True
+            # Registration happens only after worktree creation completes, so
+            # a slow worktree can never make the registered run look >5s old
+            # before its worker is even spawned (issue #75).
+            started_at = now()
             store.write_marker(
                 worktree / st.MARKER,
                 {
                     "kind": "worktree",
                     "run_id": run_id,
                     "repo": str(repo_root),
-                    "created_at": started_at,
+                    "created_at": created_at,
                 },
             )
             brief = {
@@ -2746,7 +2903,8 @@ def start_run(
                 "model": model or os.environ.get("AGENTKIT_MODEL") or "",
                 "target_files": target,
                 "key": key,
-                "created_at": started_at,
+                "created_at": created_at,
+                "registered_at": started_at,
                 "stub_transcript": stub_transcript or os.environ.get("AGENTKIT_STUB_TRANSCRIPT") or None,
             }
             if group:
@@ -2768,6 +2926,7 @@ def start_run(
                 "reason": None,
                 "pid": None,
                 "started_at": started_at,
+                "registered_at": started_at,
                 "last_step_at": None,
                 "launch_state": LAUNCH_STATE_REGISTERED,
                 "worker_started": False,
@@ -2874,7 +3033,7 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
                 # children reaped, and any active vendor command session is
                 # killed so nohup/background work cannot orphan (issue #65).
                 _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status))
+                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:

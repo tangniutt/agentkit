@@ -62,8 +62,8 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 
 | Command | Exit | JSON |
 | --- | --- | --- |
-| `run start --repo P --task T [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--group G] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
-| `run status <id>` | 0 running/done, 1 failed, 3 env | `{"run_id","state","step","elapsed_s","wall_limit_s","reason","next"}` (≤800 chars) |
+| `run start --repo P (--task T | --task-brief F) [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--group G] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
+| `run status <id>` | 0 running/done, 1 failed, 3 env | `{"run_id","state","step","elapsed_s","wall_limit_s","reason","next"}` (≤800 chars unless the complete `next` itself is longer) |
 | `run result <id>` | 0 done, 1 failed, 3 env | done: `{"run_id","state":"done","patch":"/abs/patch.diff","files":[...],"diffstat":"...","next"}`; failed: status shape with `reason` + retry `next` |
 | `run cancel <id>` | 0 | status shape, `state:"failed"`, `reason:"cancelled"` |
 | `run list [--runs-dir D]` | 0 | `{"runs":[{"run_id","state","elapsed_s"},…]}` |
@@ -90,9 +90,12 @@ failure JSON carries `reason` (one of `step_limit`, `wall_limit`, `model_error`,
   `run status` also self-heals on read. The guardian is spawned before the
   worker and the idempotency key is recorded before either child starts, so a
   manager killed immediately after worker spawn cannot leave an unsupervised
-  worker or make a same-key rerun launch a second one. After a worker dies, any
-  children still in its process group (docker exec, git, shell helpers) are
-  reaped by process group; pid-reuse safety checks still apply to live pids.
+  worker or make a same-key rerun launch a second one. The wall/grace clock
+  starts at actual worker spawn, not during worktree preparation. After a
+  worker dies, children still in its process group (docker exec, git, shell
+  helpers) are reaped only after member identity is verified (inherited
+  run-id marker or recorded kernel start time); a recycled pgid whose identity
+  cannot be verified is left untouched.
 - Local worker bash commands run in a per-command session (vendored
   LocalEnvironment behavior). agentkit reaps that command session when the
   command returns and kills it on cancel/wall-kill, so **`nohup`/`&` background
@@ -107,8 +110,10 @@ failure JSON carries `reason` (one of `step_limit`, `wall_limit`, `model_error`,
   `run start --task-brief`, so the task text (including trailing newlines) is
   preserved exactly without a `jq` dependency. The retry command remains one
   copy-paste executable shell line and still carries `--runs-dir`.
-- `run status` keeps its one-line JSON bounded by truncating free-text status
-  fields when necessary; the executable `next` command is never truncated.
+- `run status` keeps its one-line JSON bounded by truncating non-contract
+  free-text fields when necessary. `reason` and `next` are contract fields and
+  are never dropped: the executable `next` is always complete and a failure
+  `reason` is shortened but stays non-empty even at very long runs-dir paths.
 - Parallelism is the manager's job: start N runs (own worktrees), split and
   merge yourself. Best-of-N + outer acceptance to pick the winner is the
   intended pattern; there is no in-tool subagent tree.

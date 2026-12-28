@@ -24,9 +24,11 @@ key is not readable through same-UID `/proc` after finalization.**
   representations of the key plus URL credentials in persisted run files. It
   is not a substitute for isolation and does not attempt every possible
   encoding.
-- Worker descendants (including double-fork/`setsid` survivors) are adopted
-  through Linux child-subreaper support and SIGKILLed before terminal status
-  is published. The worker's `/proc/<pid>/mem` and `/proc/<pid>/environ`
+- Worker descendants are adopted through Linux child-subreaper support and
+  known descendants/session leftovers are SIGKILLed before terminal status is
+  published; a process that deliberately clears its environment or detaches
+  in the race between the descendant snapshot and delivery is outside that
+  cleanup guarantee. The worker's `/proc/<pid>/mem` and `/proc/<pid>/environ`
   remain non-dumpable for its entire lifetime.
 - Where the unprivileged probe finds working bubblewrap, untrusted worker
   bash commands and manager-sealed checks run inside it: `/` is read-only,
@@ -87,9 +89,10 @@ follow-up worktrees. Consequences:
   symlink-refusing whitelist). Nothing else on disk is touched.
 - Docker runs are killed with their container; no orphan containers.
 - Local worker commands run in a per-command session; agentkit reaps that
-  session after each command and on cancel/wall-kill, so `nohup`/`&`
-  background processes do not survive run end. Worker subreaper cleanup kills
-  escaped `setsid` descendants before terminal status is published.
+  verified session after each command and on cancel/wall-kill, so normal
+  `nohup`/`&` background processes do not survive run end. Worker subreaper
+  cleanup kills adopted descendants before terminal status is published;
+  process-group cleanup always verifies member identity before signalling.
 
 ## Acceptance cannot be gamed by editing tests
 

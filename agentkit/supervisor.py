@@ -174,18 +174,18 @@ def _next_command(run_id: str, runs_dir: Path | str | None = None) -> str:
 def _read_events(events_path: Path) -> list[dict]:
     events: list[dict] = []
     try:
-        with open(events_path, "r", encoding="utf-8") as f:
+        with open(events_path, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     item = json.loads(line)
-                except ValueError:
+                except (ValueError, UnicodeError, RecursionError):
                     continue
                 if isinstance(item, dict):
                     events.append(item)
-    except OSError:
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return []
     return events
 
@@ -2358,7 +2358,7 @@ def _quota_from_text(text: str, depth: int = 0) -> bool:
         if end > start:
             try:
                 parsed = json.loads(text[start : end + 1])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 pass
             else:
                 if _quota_from_structured(parsed, depth + 1):
