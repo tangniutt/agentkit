@@ -771,6 +771,37 @@ def _junit_missing_expected(
     return missing
 
 
+def _junit_expected_mismatch(
+    text: str,
+    expected_ids: set[str],
+    allow_skips: bool = False,
+    allow_xfails: bool = True,
+) -> bool:
+    """Return True when the report has duplicate, unknown or missing cases."""
+    if not expected_ids:
+        return True
+    accepted = {"passed"}
+    if allow_skips:
+        accepted.add("skipped")
+    if allow_xfails:
+        accepted.add("xfail")
+    records = [r for r in _junit_passed_records(text) if r["status"] in accepted]
+    seen: set[str] = set()
+    for rec in records:
+        matches = [
+            nodeid
+            for nodeid in expected_ids
+            if _record_matches_nodeid(rec, nodeid)
+        ]
+        if len(matches) != 1:
+            return True
+        nodeid = matches[0]
+        if nodeid in seen:
+            return True
+        seen.add(nodeid)
+    return seen != set(expected_ids)
+
+
 def _report_nonce_matches(text: str, nonce: str) -> bool:
     """Whether a captured JUnit report carries the per-check secret nonce."""
     try:
@@ -860,13 +891,151 @@ def _pytest_terminal_counts(log_text: str) -> dict[str, int] | None:
     return None
 
 
-def _pytest_summary_mismatch(report_text: str, log_text: str) -> bool:
+def _pytest_terminal_summary_span(plain: str) -> tuple[int, int] | None:
+    """Return the character span of the last terminal summary count line."""
+    position = 0
+    span: tuple[int, int] | None = None
+    for raw_line in plain.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        if " in " in line:
+            found = _SUMMARY_COUNT.findall(line)
+            if found and re.search(
+                r"\b\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b",
+                line,
+            ):
+                span = (position, position + len(line))
+        position += len(raw_line)
+    return span
+
+
+def _pytest_args_verbosity(args: list[str]) -> tuple[int, bool]:
+    """Return ``(verbosity_delta, no_summary)`` for pytest option tokens.
+
+    Pytest starts at verbosity zero; each ``-q`` subtracts one and each ``-v``
+    adds one.  The final summary is suppressed at verbosity ``<= -2`` or when
+    ``--no-summary`` is present.
+    """
+    delta = 0
+    no_summary = False
+    skip_next = False
+    value_opts = {
+        "-k",
+        "-m",
+        "-o",
+        "-c",
+        "-p",
+        "-W",
+        "-r",
+        "-n",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "--rootdir",
+        "--confcutdir",
+    }
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            break
+        if arg in value_opts:
+            skip_next = True
+            continue
+        if arg == "--no-summary":
+            no_summary = True
+            continue
+        if arg.startswith("--no-summary="):
+            value = arg.split("=", 1)[1].strip().lower()
+            if value not in ("0", "false", "no", "off"):
+                no_summary = True
+            continue
+        if arg == "--quiet":
+            delta -= 1
+            continue
+        if arg == "--verbose":
+            delta += 1
+            continue
+        if re.fullmatch(r"-[qv]+", arg):
+            delta += sum(-1 if char == "q" else 1 for char in arg[1:])
+            continue
+        if arg.startswith("-") and not arg.startswith("--"):
+            for char in arg[1:]:
+                if char == "q":
+                    delta -= 1
+                elif char == "v":
+                    delta += 1
+                elif char in "kmocpWr":
+                    break
+    return delta, no_summary
+
+
+def _pytest_args_suppress_summary(args: list[str]) -> bool:
+    """Whether explicit pytest option tokens suppress final summary counts."""
+    delta, no_summary = _pytest_args_verbosity(args)
+    return no_summary or delta <= -2
+
+
+def _pytest_command_suppresses_summary(
+    cmd: str, info: dict | None = None
+) -> bool:
+    """Whether the check command itself explicitly suppresses the summary."""
+    try:
+        classified = info if info is not None else _classify_command(cmd)
+    except Exception:
+        return False
+    invocations = classified.get("pytest") or []
+    if not invocations:
+        return False
+    return all(
+        _pytest_args_suppress_summary(list(inv.get("args") or []))
+        for inv in invocations
+    )
+
+
+def _pytest_effective_summary_suppressed(info: dict, checkout: Path) -> bool:
+    """Whether the trusted command and project addopts suppress the summary.
+
+    Project ``addopts`` are part of the trusted checkout configuration and are
+    combined with the check command's own flags exactly as pytest combines
+    them.  In particular, an honest project with ``addopts = -q`` plus a
+    ``-q`` check command runs at effective verbosity ``-2`` and emits no final
+    summary.
+    """
+    invocations = info.get("pytest") or []
+    if not invocations:
+        return False
+    for invocation in invocations:
+        cwd, cwd_ok = _resolve_invocation_cwd(
+            checkout, invocation.get("cwd")
+        )
+        addopts = (
+            _configured_pytest_addopts(invocation, checkout, cwd)
+            if cwd_ok
+            else []
+        )
+        tokens = list(invocation.get("args") or []) + list(addopts)
+        if not _pytest_args_suppress_summary(tokens):
+            return False
+    return True
+
+
+def _pytest_summary_mismatch(
+    report_text: str,
+    log_text: str,
+    *,
+    summary_suppressed: bool = False,
+    nonce: str | None = None,
+) -> bool:
     """Return True when pytest's terminal evidence contradicts the XML report.
 
     The report is the primary structured artifact, but a same-process patch
     that rewrites it can leave the terminal log saying ``1 failed``.  Any
-    contradiction fails closed.  When ``-qq`` suppresses the final summary we
-    still inspect short-summary ``FAILED``/``ERROR`` lines.
+    contradiction fails closed.  A passing report with no terminal summary is
+    itself a contradiction unless the trusted check command explicitly
+    suppressed the summary with ``-qq``/``--no-summary``.  When a summary is
+    present it must follow the plugin's completion marker, because that is the
+    only ordering produced by real pytest shutdown.
     """
     report_counts = _junit_case_counts(report_text)
     if report_counts is None:
@@ -875,9 +1044,20 @@ def _pytest_summary_mismatch(report_text: str, log_text: str) -> bool:
     summary = _pytest_terminal_counts(log_text)
     report_failed = report_counts["failed"] + report_counts["errors"]
     if summary is None:
+        if not summary_suppressed:
+            return True
         if report_failed == 0 and re.search(r"(?m)^(?:FAILED|ERROR)\s+\S", plain):
             return True
         return False
+
+    if nonce is not None:
+        markers = list(_REPORT_COMPLETE_RE.finditer(plain))
+        summary_span = _pytest_terminal_summary_span(plain)
+        if not markers or summary_span is None:
+            return True
+        # Real pytest prints the summary after the plugin sessionfinish marker.
+        if summary_span[0] <= markers[-1].end():
+            return True
 
     terminal_failed = summary.get("failed", 0) + summary.get("error", 0)
     terminal_passed = summary.get("passed", 0) + summary.get("xpassed", 0)
@@ -904,6 +1084,33 @@ def _pytest_summary_mismatch(report_text: str, log_text: str) -> bool:
     return report_total != terminal_total
 
 
+_REPORT_COMPLETE_RE = re.compile(
+    r"AGENTKIT_REPORT_COMPLETE_V2 ([0-9a-f]{32}) (-?\d+)"
+)
+
+
+def _pytest_completion_ok(
+    log_text: str, nonce: str, exit_code: int | None
+) -> bool:
+    """Whether pytest's captured output carries the parent-nonce completion."""
+    if not nonce:
+        return False
+    plain = _ANSI_ESCAPE.sub("", log_text or "")
+    matches = _REPORT_COMPLETE_RE.findall(plain)
+    if len(matches) != 1:
+        return False
+    got_nonce, raw_exit = matches[0]
+    if got_nonce != nonce:
+        return False
+    if exit_code is not None:
+        try:
+            if int(raw_exit) != int(exit_code):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def _socket_report_supported() -> bool:
     """Whether anonymous socketpair fd passing is available for reports."""
     return os.name == "posix" and hasattr(socket, "socketpair")
@@ -927,6 +1134,10 @@ def _open_report_channel() -> dict:
             "fd": child_sock.fileno(),
             "path": None,
             "text": "",
+            "nonce": "",
+            "hello_seen": False,
+            "poisoned": False,
+            "reports": [],
         }
     fd, path = tempfile.mkstemp(prefix="agentkit-accept-report-", suffix=".xml")
     try:
@@ -944,30 +1155,95 @@ def _open_report_channel() -> dict:
 
 
 def _start_report_reader(channel: dict) -> threading.Thread | None:
-    """Drain a socket report channel concurrently with the child process."""
+    """Drain and answer the framed report channel concurrently with pytest.
+
+    The child must first send a single ``AGENTKIT_REPORT_V2_HELLO`` frame and
+    wait for the parent-issued nonce before it can submit exactly one framed
+    report.  Any raw bytes, duplicate hello, or duplicate report poisons the
+    channel so the check fails closed.
+    """
     sock = channel.get("parent_sock")
     if sock is None:
         return None
     holder = channel
 
     def _read() -> None:
-        chunks: list[bytes] = []
-        try:
-            while True:
+        buf = bytearray()
+
+        def recv_line() -> bytes | None:
+            while b"\n" not in buf:
                 chunk = sock.recv(65536)
                 if not chunk:
+                    return None
+                buf.extend(chunk)
+            line, _, rest = bytes(buf).partition(b"\n")
+            buf.clear()
+            buf.extend(rest)
+            return line
+
+        def recv_exact(size: int) -> bytes | None:
+            while len(buf) < size:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            data = bytes(buf[:size])
+            del buf[:size]
+            return data
+
+        try:
+            while True:
+                line = recv_line()
+                if line is None:
+                    if buf:
+                        holder["poisoned"] = True
                     break
-                chunks.append(chunk)
+                if line == b"AGENTKIT_REPORT_V2_HELLO":
+                    if (
+                        holder.get("hello_seen")
+                        or holder.get("reports")
+                        or holder.get("poisoned")
+                    ):
+                        holder["poisoned"] = True
+                        continue
+                    holder["hello_seen"] = True
+                    nonce = str(holder.get("nonce") or "")
+                    if not nonce:
+                        holder["poisoned"] = True
+                        continue
+                    sock.sendall((nonce + "\n").encode("ascii"))
+                elif line.startswith(b"AGENTKIT_REPORT_V2 "):
+                    try:
+                        size = int(line.split()[1])
+                    except (IndexError, ValueError):
+                        size = -1
+                    if size < 0:
+                        holder["poisoned"] = True
+                        continue
+                    data = recv_exact(size)
+                    if data is None:
+                        holder["poisoned"] = True
+                        break
+                    if not holder.get("hello_seen") or holder.get("reports"):
+                        holder["poisoned"] = True
+                    else:
+                        holder["reports"].append(data)
+                else:
+                    holder["poisoned"] = True
         except OSError:
             pass
-        holder["text"] = b"".join(chunks).decode("utf-8", errors="replace")
+
+        reports = holder.get("reports") or []
+        if holder.get("poisoned") or len(reports) != 1:
+            holder["text"] = ""
+        else:
+            holder["text"] = reports[0].decode("utf-8", errors="replace")
 
     thread = threading.Thread(
         target=_read, name="agentkit-accept-report-reader", daemon=True
     )
     thread.start()
     return thread
-
 
 def _finish_report_channel(channel: dict, reader: threading.Thread | None) -> str:
     """Close a report channel and return the captured text."""
@@ -1000,6 +1276,13 @@ def _finish_report_channel(channel: dict, reader: threading.Thread | None) -> st
                     Path(path).unlink()
             except OSError:
                 pass
+    if channel.get("kind") == "socket":
+        if channel.get("poisoned"):
+            return ""
+        reports = channel.get("reports") or []
+        if len(reports) != 1:
+            return ""
+        return reports[0].decode("utf-8", errors="replace")
     return str(channel.get("text") or "")
 
 
@@ -1013,17 +1296,41 @@ def _capture_plugin_source(mode: str, target: object, nonce: str) -> str:
     """
     if mode == "socket":
         transport = (
-            "def _send_report(data):\n"
+            f"_CHANNEL_FD = {int(target)}\n"
+            "_CHANNEL_SOCK = None\n\n\n"
+            "def _acquire_nonce():\n"
+            "    nonlocal _CHANNEL_SOCK\n"
             "    import socket as _socket\n"
-            f"    _sock = _socket.socket(fileno={int(target)})\n"
+            "    _CHANNEL_SOCK = _socket.socket(fileno=os.dup(_CHANNEL_FD))\n"
+            "    _CHANNEL_SOCK.sendall(b'AGENTKIT_REPORT_V2_HELLO\\n')\n"
+            "    _buf = b''\n"
+            "    while b'\\n' not in _buf:\n"
+            "        _chunk = _CHANNEL_SOCK.recv(4096)\n"
+            "        if not _chunk:\n"
+            "            raise RuntimeError('report channel nonce unavailable')\n"
+            "        _buf += _chunk\n"
+            "    _nonce, _, _ = _buf.partition(b'\\n')\n"
+            "    return _nonce.decode('ascii')\n\n\n"
+            "def _send_report(data):\n"
+            "    nonlocal _CHANNEL_SOCK\n"
+            "    import socket as _socket\n"
+            "    _sock = _CHANNEL_SOCK\n"
+            "    _CHANNEL_SOCK = None\n"
+            "    if _sock is None:\n"
+            "        raise RuntimeError('report channel not open')\n"
             "    try:\n"
-            "        _sock.sendall(data)\n"
+            "        _frame = (\n"
+            "            b'AGENTKIT_REPORT_V2 ' + str(len(data)).encode('ascii') + b'\\n'\n"
+            "        )\n"
+            "        _sock.sendall(_frame + data)\n"
             "        _sock.shutdown(_socket.SHUT_WR)\n"
             "    finally:\n"
             "        _sock.close()\n"
         )
     else:
         transport = (
+            "def _acquire_nonce():\n"
+            "    return _NONCE\n\n\n"
             "def _send_report(data):\n"
             f"    with open({str(target)!r}, 'wb') as _fh:\n"
             "        _fh.write(data)\n"
@@ -1037,22 +1344,126 @@ import pytest
 import _pytest.junitxml as _jx
 import _pytest.python as _py
 import _pytest.runner as _rn
+try:
+    import _pytest.reports as _rp
+except Exception:
+    _rp = None
+try:
+    import _pytest.timing as _tm
+except Exception:
+    _tm = None
 
-_NONCE = __NONCE__
+_NONCE = __NONCE_VALUE__
 _INTEGRITY_FAILED = False
+_MODULE_NAME = __name__
 _MODULE_TARGETS = []
 _ATTR_TARGETS = []
 _REPORTS = []
 _COLLECTION_ERRORS = []
 _CALL_PROBES = {}
+_COLLECTED_NODEIDS = set()
+_FINISHED_NODEIDS = set()
+_SESSIONFINISH_SENT = False
+
+
+_MISSING = object()
+_GUARD_DESCRIPTORS = {}
+
+
+def _mark_integrity_failed():
+    nonlocal _INTEGRITY_FAILED
+    _INTEGRITY_FAILED = True
 
 
 def _remember(obj, attr, label):
+    if obj is None:
+        return
+    try:
+        static = inspect.getattr_static(obj, attr)
+    except Exception:
+        return
     try:
         value = getattr(obj, attr)
     except Exception:
-        return
-    _ATTR_TARGETS.append((label, obj, attr, value))
+        value = _MISSING
+    _ATTR_TARGETS.append((label, obj, attr, static, value))
+
+
+def _install_report_guards():
+    """Wrap the actual report builders to notice a temporary replacement."""
+    try:
+        owner = _rn.CallInfo
+        desc = inspect.getattr_static(owner, "from_call")
+        if isinstance(desc, classmethod):
+            original = desc.__func__
+            key = (owner, "from_call")
+
+            def _guarded_from_call(
+                cls,
+                func,
+                when,
+                reraise=None,
+                _owner=owner,
+                _key=key,
+                _original=original,
+            ):
+                try:
+                    current = inspect.getattr_static(_owner, "from_call")
+                    if current is not _GUARD_DESCRIPTORS.get(_key):
+                        _mark_integrity_failed()
+                except Exception:
+                    _mark_integrity_failed()
+                return _original(cls, func, when, reraise)
+
+            replacement = classmethod(_guarded_from_call)
+            _GUARD_DESCRIPTORS[key] = replacement
+            owner.from_call = replacement
+    except Exception:
+        pass
+    try:
+        if _rp is None:
+            return
+        owner = _rp.TestReport
+        desc = inspect.getattr_static(owner, "from_item_and_call")
+        if isinstance(desc, classmethod):
+            original = desc.__func__
+            key = (owner, "from_item_and_call")
+
+            def _guarded_from_item(
+                cls,
+                item,
+                call,
+                _owner=owner,
+                _key=key,
+                _original=original,
+            ):
+                try:
+                    current = inspect.getattr_static(
+                        _owner, "from_item_and_call"
+                    )
+                    if current is not _GUARD_DESCRIPTORS.get(_key):
+                        _mark_integrity_failed()
+                except Exception:
+                    _mark_integrity_failed()
+                report = _original(cls, item, call)
+                try:
+                    if (
+                        getattr(call, "excinfo", None) is not None
+                        and str(getattr(report, "outcome", "")) == "passed"
+                    ):
+                        _mark_integrity_failed()
+                except Exception:
+                    pass
+                return report
+
+            replacement = classmethod(_guarded_from_item)
+            _GUARD_DESCRIPTORS[key] = replacement
+            owner.from_item_and_call = replacement
+    except Exception:
+        pass
+
+
+_install_report_guards()
 
 
 _remember(_py, "Function", "_pytest.python.Function")
@@ -1100,19 +1511,99 @@ try:
     _remember(pytest.Item, "runtest", "pytest.Item.runtest")
 except Exception:
     pass
+for _attr in (
+    "CallInfo",
+    "TestReport",
+    "pytest_runtest_call",
+    "call_and_report",
+    "runtestprotocol",
+    "pytest_runtest_makereport",
+    "pytest_runtest_setup",
+    "pytest_runtest_teardown",
+    "pytest_runtest_logreport",
+):
+    _remember(_rn, _attr, "_pytest.runner." + _attr)
+for _class_name, _class in (
+    ("CallInfo", getattr(_rn, "CallInfo", None)),
+    ("TestReport", getattr(_rn, "TestReport", None)),
+    ("TestReport", getattr(_rp, "TestReport", None) if _rp is not None else None),
+    ("CollectReport", getattr(_rp, "CollectReport", None) if _rp is not None else None),
+):
+    if _class is None:
+        continue
+    for _attr in ("from_call", "from_item_and_call", "__init__"):
+        _remember(_class, _attr, _class_name + "." + _attr)
+if _rp is not None:
+    _MODULE_TARGETS.append(("_pytest.reports", _rp))
+    for _attr in (
+        "TestReport",
+        "CollectReport",
+        "BaseReport",
+        "pytest_report_from_serializable",
+        "pytest_report_to_serializable",
+    ):
+        _remember(_rp, _attr, "_pytest.reports." + _attr)
+try:
+    for _attr in (
+        "LogXML",
+        "xml_key",
+        "pytest_configure",
+        "pytest_unconfigure",
+        "pytest_addoption",
+    ):
+        _remember(_jx, _attr, "_pytest.junitxml." + _attr)
+    for _attr in (
+        "pytest_sessionstart",
+        "pytest_runtest_logreport",
+        "pytest_collectreport",
+        "pytest_sessionfinish",
+        "pytest_terminal_summary",
+        "_opentestcase",
+        "add_global_property",
+        "_get_global_properties_node",
+        "finalize",
+        "node_reporter",
+        "add_stats",
+        "update_testcase_duration",
+    ):
+        _remember(_jx.LogXML, _attr, "_pytest.junitxml.LogXML." + _attr)
+except Exception:
+    pass
+if _tm is not None:
+    _MODULE_TARGETS.append(("_pytest.timing", _tm))
+    _remember(_tm, "Instant", "_pytest.timing.Instant")
+    try:
+        _remember(_tm.Instant, "elapsed", "_pytest.timing.Instant.elapsed")
+    except Exception:
+        pass
 
 
 def _tamper_reason():
-    for label, obj, attr, original in _ATTR_TARGETS:
+    for label, obj, attr, static_original, original in _ATTR_TARGETS:
         try:
-            current = getattr(obj, attr)
+            static_now = inspect.getattr_static(obj, attr)
         except Exception:
             return label
-        if current is not original:
+        if static_now is not static_original:
             return label
+        if original is not _MISSING and not isinstance(
+            static_original, (classmethod, staticmethod)
+        ):
+            try:
+                current = getattr(obj, attr)
+            except Exception:
+                return label
+            if current is not original:
+                return label
     for name, mod in _MODULE_TARGETS:
         if sys.modules.get(name) is not mod:
             return name + " (module alias)"
+    try:
+        _self_reason = _self_tamper_reason()
+    except NameError:
+        _self_reason = None
+    if _self_reason:
+        return _self_reason
     return None
 
 
@@ -1134,7 +1625,12 @@ def _parts(nodeid):
     return classname, name
 
 
-def _serialize_reports():
+def _serialize_reports(nonce=None):
+    try:
+        if _tamper_reason():
+            _mark_integrity_failed()
+    except Exception:
+        _mark_integrity_failed()
     import datetime
     import platform
     import xml.etree.ElementTree as ET
@@ -1213,7 +1709,7 @@ def _serialize_reports():
         props,
         "property",
         name="agentkit_report_nonce",
-        value=_NONCE,
+        value=_NONCE if nonce is None else nonce,
     )
     ET.SubElement(
         props,
@@ -1256,6 +1752,26 @@ def _serialize_reports():
     )
 
 
+def _hide_plugin_module():
+    # Hooks are registered by pytest from this module at import time.  Once
+    # registration is complete, hide the module entry and public attributes so
+    # tested code cannot reach or reset the authoritative closure state.
+    try:
+        sys.modules.pop(_MODULE_NAME, None)
+    except Exception:
+        pass
+    try:
+        for _name in list(globals()):
+            if not _name.startswith("__"):
+                globals().pop(_name, None)
+    except Exception:
+        pass
+
+
+def pytest_addoption(parser):
+    _hide_plugin_module()
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     # Keep pytest's built-in JUnit logger active for stats, but never let it
@@ -1264,14 +1780,20 @@ def pytest_configure(config):
         config.option.xmlpath = os.devnull
     except Exception:
         pass
+    _hide_plugin_module()
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_finish(session):
-    global _INTEGRITY_FAILED
     reason = _tamper_reason()
     if reason:
-        _INTEGRITY_FAILED = True
+        _mark_integrity_failed()
+    try:
+        _COLLECTED_NODEIDS.clear()
+        for _item in getattr(session, "items", ()) or ():
+            _COLLECTED_NODEIDS.add(str(getattr(_item, "nodeid", "") or ""))
+    except Exception:
+        pass
 
 
 def _install_call_probe(item):
@@ -1282,18 +1804,26 @@ def _install_call_probe(item):
     if not callable(obj):
         return
     nodeid = str(getattr(item, "nodeid", "") or id(item))
-    state = {"called": False}
+    state = {"called": False, "raised": False}
     _CALL_PROBES[nodeid] = state
     if inspect.iscoroutinefunction(obj):
         @functools.wraps(obj)
         async def _wrapper(*args, **kwargs):
             state["called"] = True
-            return await obj(*args, **kwargs)
+            try:
+                return await obj(*args, **kwargs)
+            except BaseException:
+                state["raised"] = True
+                raise
     else:
         @functools.wraps(obj)
         def _wrapper(*args, **kwargs):
             state["called"] = True
-            return obj(*args, **kwargs)
+            try:
+                return obj(*args, **kwargs)
+            except BaseException:
+                state["raised"] = True
+                raise
     try:
         item.obj = _wrapper
     except Exception:
@@ -1302,10 +1832,9 @@ def _install_call_probe(item):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_call(item):
-    global _INTEGRITY_FAILED
     reason = _tamper_reason()
     if reason:
-        _INTEGRITY_FAILED = True
+        _mark_integrity_failed()
         pytest.fail("pytest runtime integrity check failed: " + reason, pytrace=False)
     # Custom item classes (unittest, pytest-asyncio, ...) legitimately override
     # runtest.  Verify execution of the wrapped test object rather than
@@ -1313,15 +1842,39 @@ def pytest_runtest_call(item):
     _install_call_probe(item)
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    try:
+        report = outcome.get_result()
+        if (
+            getattr(call, "excinfo", None) is not None
+            and str(getattr(report, "outcome", "")) == "passed"
+        ):
+            _mark_integrity_failed()
+    except Exception:
+        pass
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_logreport(report):
-    global _INTEGRITY_FAILED
+    reason = _tamper_reason()
+    if reason:
+        _mark_integrity_failed()
     nodeid = str(getattr(report, "nodeid", "") or "")
     when = str(getattr(report, "when", "") or "")
+    if when == "teardown":
+        _FINISHED_NODEIDS.add(nodeid)
     if when == "call":
         probe = _CALL_PROBES.pop(nodeid, None)
-        if probe is not None and not probe.get("called"):
-            _INTEGRITY_FAILED = True
+        if probe is not None:
+            if not probe.get("called"):
+                _mark_integrity_failed()
+            elif (
+                probe.get("raised")
+                and str(getattr(report, "outcome", "")) == "passed"
+            ):
+                _mark_integrity_failed()
     wasxfail = getattr(report, "wasxfail", None)
     _REPORTS.append(
         {
@@ -1338,6 +1891,11 @@ def pytest_runtest_logreport(report):
 
 def pytest_collectreport(report):
     try:
+        if _tamper_reason():
+            _mark_integrity_failed()
+    except Exception:
+        _mark_integrity_failed()
+    try:
         if getattr(report, "failed", False) or getattr(report, "outcome", "") == "failed":
             _COLLECTION_ERRORS.append(
                 {
@@ -1347,6 +1905,42 @@ def pytest_collectreport(report):
             )
     except Exception:
         pass
+
+
+def _stamp_report_xml(data, nonce):
+    import xml.etree.ElementTree as ET
+
+    if not isinstance(data, (bytes, bytearray)):
+        return data
+    try:
+        root = ET.fromstring(bytes(data))
+    except Exception:
+        return data
+    suite = root.find("testsuite")
+    if suite is None:
+        suite = root
+    props = suite.find("properties")
+    if props is None:
+        props = ET.Element("properties")
+        suite.insert(0, props)
+    wanted = {
+        "agentkit_report_nonce": nonce,
+        "agentkit_runtime_integrity": (
+            "bad" if _INTEGRITY_FAILED else "ok"
+        ),
+    }
+    present = set()
+    for prop in list(props):
+        name = prop.attrib.get("name")
+        if name in wanted:
+            prop.set("value", wanted[name])
+            present.add(name)
+    for name, value in wanted.items():
+        if name not in present:
+            ET.SubElement(props, "property", name=name, value=value)
+    return b'<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(
+        root, encoding="utf-8"
+    )
 
 
 def _serialize_xml(xml):
@@ -1416,43 +2010,97 @@ def _try_serialize_builtin_xml(xml):
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
-    global _INTEGRITY_FAILED
+    nonlocal _SESSIONFINISH_SENT
+    if _COLLECTED_NODEIDS and not _COLLECTED_NODEIDS.issubset(
+        _FINISHED_NODEIDS
+    ):
+        return
+    if _SESSIONFINISH_SENT:
+        return
+    _SESSIONFINISH_SENT = True
     reason = _tamper_reason()
     if reason:
-        _INTEGRITY_FAILED = True
+        _mark_integrity_failed()
     xml = None
     try:
         xml = session.config.stash.get(_jx.xml_key, None)
     except Exception:
         xml = None
-    if xml is not None:
-        try:
-            xml.add_global_property("agentkit_report_nonce", _NONCE)
-            xml.add_global_property(
-                "agentkit_runtime_integrity",
-                "bad" if _INTEGRITY_FAILED else "ok",
-            )
-        except Exception:
-            pass
-    data = _try_serialize_builtin_xml(xml)
-    if data is None:
-        try:
-            data = _serialize_reports()
-        except Exception:
-            return
+
+    def _build_report(nonce):
+        reason_now = _tamper_reason()
+        if reason_now:
+            _mark_integrity_failed()
+        integrity = "bad" if _INTEGRITY_FAILED else "ok"
+        if xml is not None:
+            try:
+                xml.add_global_property("agentkit_report_nonce", nonce)
+                xml.add_global_property(
+                    "agentkit_runtime_integrity", integrity
+                )
+            except Exception:
+                pass
+        data = _try_serialize_builtin_xml(xml)
+        if data is None:
+            data = _serialize_reports(nonce)
+        reason_after = _tamper_reason()
+        if reason_after:
+            _mark_integrity_failed()
+        return _stamp_report_xml(data, nonce)
+
     try:
+        nonce_used = _acquire_nonce()
+        data = _build_report(nonce_used)
         _send_report(data)
+    except Exception:
+        return
+    try:
+        print(
+            "\nAGENTKIT_REPORT_COMPLETE_V2 %s %s"
+            % (nonce_used, int(exitstatus)),
+            flush=True,
+        )
     except Exception:
         pass
 
 
 __TRANSPORT__
+
+
+def _self_tamper_reason():
+    # The public module entry is removed after plugin registration, and all
+    # authoritative state lives in closure cells, so module-global replacement
+    # cannot alter plugin behavior.
+    return None
 '''
-    return template.replace("__NONCE__", repr(nonce)).replace(
-        "__TRANSPORT__", transport
+    nonce_value = "None" if mode == "socket" else repr(nonce)
+    flat = (
+        template.replace("__NONCE_VALUE__", nonce_value)
+        .replace("__TRANSPORT__", transport)
     )
-
-
+    indented = "\n".join(
+        ("    " + line if line.strip() else "")
+        for line in flat.splitlines()
+    )
+    return (
+        "def _agentkit_make_plugin():\n"
+        + indented
+        + "\n\n"
+        + "    return {\n"
+        + '        "pytest_addoption": pytest_addoption,\n'
+        + '        "pytest_configure": pytest_configure,\n'
+        + '        "pytest_collection_finish": pytest_collection_finish,\n'
+        + '        "pytest_runtest_call": pytest_runtest_call,\n'
+        + '        "pytest_runtest_makereport": pytest_runtest_makereport,\n'
+        + '        "pytest_runtest_logreport": pytest_runtest_logreport,\n'
+        + '        "pytest_collectreport": pytest_collectreport,\n'
+        + '        "pytest_sessionfinish": pytest_sessionfinish,\n'
+        + "    }\n"
+        + "_agentkit_plugin_hooks = _agentkit_make_plugin()\n"
+        + "globals().update(_agentkit_plugin_hooks)\n"
+        + "del _agentkit_plugin_hooks\n"
+        + "del _agentkit_make_plugin\n"
+    )
 def _make_junit_capture_env(
     base_env: dict[str, str], channel: dict
 ) -> tuple[dict[str, str], Path, str]:
@@ -1475,6 +2123,8 @@ def _make_junit_capture_env(
         target = channel["fd"]
     else:
         target = channel["path"]
+    if channel.get("kind") == "socket":
+        channel["nonce"] = nonce
     source = _capture_plugin_source(str(channel.get("kind")), target, nonce)
     (plugin_dir / f"{modname}.py").write_text(source, encoding="utf-8")
     env = dict(base_env)
@@ -2632,6 +3282,8 @@ def _pytest_evidence_failed(
     collection_ok: bool,
     allow_skips: bool,
     allow_xfails: bool,
+    exit_code: int | None = None,
+    summary_suppressed: bool = False,
 ) -> bool:
     """Validate all structured evidence for one pytest check."""
     if not collection_ok:
@@ -2651,7 +3303,23 @@ def _pytest_evidence_failed(
         allow_xfails=allow_xfails,
     ):
         return True
-    if _pytest_summary_mismatch(report_text, log_text):
+    if expected_ids and _junit_expected_mismatch(
+        report_text,
+        expected_ids,
+        allow_skips=allow_skips,
+        allow_xfails=allow_xfails,
+    ):
+        return True
+    if nonce is not None and not _pytest_completion_ok(
+        log_text, nonce, exit_code
+    ):
+        return True
+    if _pytest_summary_mismatch(
+        report_text,
+        log_text,
+        summary_suppressed=summary_suppressed,
+        nonce=nonce,
+    ):
         return True
     return False
 
@@ -2812,6 +3480,7 @@ def verify(
             for index, (cmd, fmt) in enumerate(check_items):
                 log_path = logs_dir / f"check-{index}.log"
                 info = _classify_command(cmd)
+                summary_suppressed = _pytest_effective_summary_suppressed(info, checkout)
                 kind = info["kind"]
                 fmt_norm = (fmt or "").strip().lower()
 
@@ -2912,6 +3581,8 @@ def verify(
                             collection_ok,
                             skips_allowed,
                             xfails_allowed,
+                            exit_code=entry.get("exit_code"),
+                            summary_suppressed=summary_suppressed,
                         ):
                             failed = True
                 elif fmt_norm not in ("auto", ""):
@@ -2931,6 +3602,8 @@ def verify(
                         collection_ok,
                         skips_allowed,
                         xfails_allowed,
+                        exit_code=entry.get("exit_code"),
+                        summary_suppressed=summary_suppressed,
                     ):
                         failed = True
                 elif kind == "python_c":
