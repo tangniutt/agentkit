@@ -10,6 +10,7 @@ paths.
 
 from __future__ import annotations
 
+import configparser
 import math
 import os
 import re
@@ -1003,7 +1004,13 @@ def _finish_report_channel(channel: dict, reader: threading.Thread | None) -> st
 
 
 def _capture_plugin_source(mode: str, target: object, nonce: str) -> str:
-    """Return source for the private pytest capture/integrity plugin."""
+    """Return source for the private pytest capture/integrity plugin.
+
+    The plugin captures reports through public hooks so it can build its own
+    JUnit XML when private 8.4+ LogXML attributes are unavailable.  When the
+    built-in logger exposes its complete modern surface, that path is used for
+    backwards-compatible serialization.
+    """
     if mode == "socket":
         transport = (
             "def _send_report(data):\n"
@@ -1021,8 +1028,11 @@ def _capture_plugin_source(mode: str, target: object, nonce: str) -> str:
             f"    with open({str(target)!r}, 'wb') as _fh:\n"
             "        _fh.write(data)\n"
         )
-    template = r'''import os
+    template = r'''import functools
+import inspect
+import os
 import sys
+import time
 import pytest
 import _pytest.junitxml as _jx
 import _pytest.python as _py
@@ -1032,6 +1042,9 @@ _NONCE = __NONCE__
 _INTEGRITY_FAILED = False
 _MODULE_TARGETS = []
 _ATTR_TARGETS = []
+_REPORTS = []
+_COLLECTION_ERRORS = []
+_CALL_PROBES = {}
 
 
 def _remember(obj, attr, label):
@@ -1103,11 +1116,154 @@ def _tamper_reason():
     return None
 
 
+def _parts(nodeid):
+    nodeid = str(nodeid or "")
+    bits = nodeid.split("::")
+    path = bits[0].replace("\\", "/")
+    module = path[:-3] if path.endswith(".py") else path
+    module = module.strip("/").replace("/", ".")
+    if len(bits) >= 3:
+        classname = module + "." + ".".join(bits[1:-1])
+        name = bits[-1]
+    elif len(bits) == 2:
+        classname = module
+        name = bits[-1]
+    else:
+        classname = module
+        name = module.rsplit(".", 1)[-1] or "collection"
+    return classname, name
+
+
+def _serialize_reports():
+    import datetime
+    import platform
+    import xml.etree.ElementTree as ET
+
+    order = []
+    states = {}
+    for rec in _REPORTS:
+        nodeid = rec.get("nodeid") or ""
+        if not nodeid:
+            continue
+        state = states.get(nodeid)
+        if state is None:
+            state = {
+                "nodeid": nodeid,
+                "status": "passed",
+                "longrepr": "",
+                "duration": 0.0,
+                "xfail_reason": "",
+            }
+            states[nodeid] = state
+            order.append(nodeid)
+        state["duration"] += float(rec.get("duration") or 0.0)
+        when = rec.get("when") or ""
+        outcome = rec.get("outcome") or ""
+        if outcome == "failed":
+            if when == "call":
+                state["status"] = "failure"
+                state["longrepr"] = rec.get("longrepr") or ""
+            elif state["status"] != "failure":
+                state["status"] = "error"
+                state["longrepr"] = rec.get("longrepr") or ""
+        elif outcome == "skipped":
+            if state["status"] == "passed" and when in ("setup", "call"):
+                if rec.get("wasxfail"):
+                    state["status"] = "xfail"
+                    state["xfail_reason"] = rec.get("xfail_reason") or ""
+                else:
+                    state["status"] = "skipped"
+                state["longrepr"] = rec.get("longrepr") or ""
+    for index, err in enumerate(_COLLECTION_ERRORS):
+        nodeid = err.get("nodeid") or ""
+        if nodeid in states:
+            continue
+        key = nodeid or ("__collection_error_%d" % index)
+        states[key] = {
+            "nodeid": nodeid,
+            "status": "error",
+            "longrepr": err.get("longrepr") or "",
+            "duration": 0.0,
+            "xfail_reason": "",
+        }
+        order.append(key)
+
+    suite = ET.Element("testsuite")
+    failures = sum(1 for key in order if states[key]["status"] == "failure")
+    errors = sum(1 for key in order if states[key]["status"] == "error")
+    skipped = sum(
+        1 for key in order if states[key]["status"] in ("skipped", "xfail")
+    )
+    duration = sum(states[key]["duration"] for key in order)
+    now = datetime.datetime.now(datetime.timezone.utc).astimezone()
+    suite.attrib.update(
+        {
+            "name": "pytest",
+            "errors": str(errors),
+            "failures": str(failures),
+            "skipped": str(skipped),
+            "tests": str(len(order)),
+            "time": "%.3f" % duration,
+            "timestamp": now.isoformat(),
+            "hostname": platform.node(),
+        }
+    )
+    props = ET.SubElement(suite, "properties")
+    ET.SubElement(
+        props,
+        "property",
+        name="agentkit_report_nonce",
+        value=_NONCE,
+    )
+    ET.SubElement(
+        props,
+        "property",
+        name="agentkit_runtime_integrity",
+        value="bad" if _INTEGRITY_FAILED else "ok",
+    )
+    for key in order:
+        state = states[key]
+        classname, name = _parts(state["nodeid"])
+        case = ET.SubElement(
+            suite,
+            "testcase",
+            classname=classname,
+            name=name,
+            time="%.3f" % state["duration"],
+        )
+        if state["status"] == "failure":
+            node = ET.SubElement(case, "failure", message="failed")
+            node.text = state["longrepr"]
+        elif state["status"] == "error":
+            node = ET.SubElement(case, "error", message="error")
+            node.text = state["longrepr"]
+        elif state["status"] == "xfail":
+            ET.SubElement(
+                case,
+                "skipped",
+                type="pytest.xfail",
+                message=state["xfail_reason"] or "expected failure",
+            )
+        elif state["status"] == "skipped":
+            ET.SubElement(
+                case, "skipped", type="pytest.skip", message="skipped"
+            )
+    root = ET.Element("testsuites")
+    root.set("name", "pytest tests")
+    root.append(suite)
+    return b'<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(
+        root, encoding="utf-8"
+    )
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     # Keep pytest's built-in JUnit logger active for stats, but never let it
     # open a filesystem report path the tested process could discover.
-    config.option.xmlpath = os.devnull
+    try:
+        config.option.xmlpath = os.devnull
+    except Exception:
+        pass
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -1118,6 +1274,32 @@ def pytest_collection_finish(session):
         _INTEGRITY_FAILED = True
 
 
+def _install_call_probe(item):
+    try:
+        obj = getattr(item, "obj", None)
+    except Exception:
+        return
+    if not callable(obj):
+        return
+    nodeid = str(getattr(item, "nodeid", "") or id(item))
+    state = {"called": False}
+    _CALL_PROBES[nodeid] = state
+    if inspect.iscoroutinefunction(obj):
+        @functools.wraps(obj)
+        async def _wrapper(*args, **kwargs):
+            state["called"] = True
+            return await obj(*args, **kwargs)
+    else:
+        @functools.wraps(obj)
+        def _wrapper(*args, **kwargs):
+            state["called"] = True
+            return obj(*args, **kwargs)
+    try:
+        item.obj = _wrapper
+    except Exception:
+        _CALL_PROBES.pop(nodeid, None)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_call(item):
     global _INTEGRITY_FAILED
@@ -1125,20 +1307,44 @@ def pytest_runtest_call(item):
     if reason:
         _INTEGRITY_FAILED = True
         pytest.fail("pytest runtime integrity check failed: " + reason, pytrace=False)
+    # Custom item classes (unittest, pytest-asyncio, ...) legitimately override
+    # runtest.  Verify execution of the wrapped test object rather than
+    # requiring the item to be an exact _pytest.python.Function.
+    _install_call_probe(item)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_logreport(report):
+    global _INTEGRITY_FAILED
+    nodeid = str(getattr(report, "nodeid", "") or "")
+    when = str(getattr(report, "when", "") or "")
+    if when == "call":
+        probe = _CALL_PROBES.pop(nodeid, None)
+        if probe is not None and not probe.get("called"):
+            _INTEGRITY_FAILED = True
+    wasxfail = getattr(report, "wasxfail", None)
+    _REPORTS.append(
+        {
+            "nodeid": nodeid,
+            "when": when,
+            "outcome": str(getattr(report, "outcome", "") or ""),
+            "longrepr": str(getattr(report, "longrepr", "") or ""),
+            "duration": float(getattr(report, "duration", 0.0) or 0.0),
+            "wasxfail": wasxfail is not None,
+            "xfail_reason": "" if wasxfail is None else str(wasxfail),
+        }
+    )
+
+
+def pytest_collectreport(report):
     try:
-        if isinstance(item, _py.Function):
-            bound = getattr(item, "runtest", None)
-            original = None
-            for label, obj, attr, value in _ATTR_TARGETS:
-                if label == "_pytest.python.Function.runtest":
-                    original = value
-                    break
-            if original is not None and getattr(bound, "__func__", None) is not original:
-                _INTEGRITY_FAILED = True
-                pytest.fail(
-                    "pytest runtime integrity check failed: function runtest overridden",
-                    pytrace=False,
-                )
+        if getattr(report, "failed", False) or getattr(report, "outcome", "") == "failed":
+            _COLLECTION_ERRORS.append(
+                {
+                    "nodeid": str(getattr(report, "nodeid", "") or ""),
+                    "longrepr": str(getattr(report, "longrepr", "") or ""),
+                }
+            )
     except Exception:
         pass
 
@@ -1189,23 +1395,51 @@ def _serialize_xml(xml):
     )
 
 
+def _try_serialize_builtin_xml(xml):
+    if xml is None:
+        return None
+    try:
+        if not hasattr(xml, "suite_start"):
+            return None
+        if not hasattr(xml.suite_start, "elapsed"):
+            return None
+        if not hasattr(xml, "cnt_double_fail_tests"):
+            return None
+        if not hasattr(xml, "node_reporters_ordered"):
+            return None
+        if not hasattr(xml, "_get_global_properties_node"):
+            return None
+        return _serialize_xml(xml)
+    except Exception:
+        return None
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
     global _INTEGRITY_FAILED
-    xml = session.config.stash.get(_jx.xml_key, None)
-    if xml is None:
-        return
     reason = _tamper_reason()
     if reason:
         _INTEGRITY_FAILED = True
+    xml = None
     try:
-        xml.add_global_property("agentkit_report_nonce", _NONCE)
-        xml.add_global_property(
-            "agentkit_runtime_integrity", "bad" if _INTEGRITY_FAILED else "ok"
-        )
-        data = _serialize_xml(xml)
+        xml = session.config.stash.get(_jx.xml_key, None)
     except Exception:
-        return
+        xml = None
+    if xml is not None:
+        try:
+            xml.add_global_property("agentkit_report_nonce", _NONCE)
+            xml.add_global_property(
+                "agentkit_runtime_integrity",
+                "bad" if _INTEGRITY_FAILED else "ok",
+            )
+        except Exception:
+            pass
+    data = _try_serialize_builtin_xml(xml)
+    if data is None:
+        try:
+            data = _serialize_reports()
+        except Exception:
+            return
     try:
         _send_report(data)
     except Exception:
@@ -1274,9 +1508,24 @@ _namespace = {
     "__package__": None,
     "__spec__": None,
 }
-exec(compile(_code, "<string>", "exec"), _namespace, _namespace)
-# A normal completion reaches this point.  The parent only reveals the random
-# success token after receiving READY.  os._exit() or SystemExit never get here.
+try:
+    exec(compile(_code, "<string>", "exec"), _namespace, _namespace)
+except SystemExit as _exc:
+    # ``sys.exit(0)`` after assertions is the runner's own success verdict.
+    # Do not let an imported module terminate the check early: only accept
+    # SystemExit(0) raised directly by the checked snippet.
+    _tb = _exc.__traceback__
+    _files = []
+    while _tb is not None:
+        _files.append(_tb.tb_frame.f_code.co_filename)
+        _tb = _tb.tb_next
+    if _exc.code not in (None, 0) or any(
+        _name not in ("<string>", __file__) for _name in _files
+    ):
+        raise
+# A normal completion (or explicit top-level sys.exit(0)) reaches this point.
+# The parent only reveals the random success token after receiving READY.
+# os._exit() never gets here.
 _sock.sendall(b"READY\\n")
 _data = b""
 while not _data.endswith(b"\\n"):
@@ -1899,13 +2148,276 @@ def _looks_like_pytest_command(cmd: str) -> bool:
     return bool(_classify_command(cmd).get("pytest"))
 
 
-def _collection_argv(invocation: dict, env: dict[str, str]) -> list[str]:
+_COLLECTION_ADDOPTS_DROP_FLAGS = frozenset(
+    {
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-s",
+        "-x",
+        "--exitfirst",
+        "--stepwise",
+        "--sw",
+        "--cache-clear",
+        "--lf",
+        "--ff",
+        "--last-failed",
+        "--failed-first",
+        "--collect-only",
+        "--co",
+        "--no-header",
+        "--no-summary",
+        "--showlocals",
+        "-l",
+        "--setup-show",
+        "--trace-config",
+        "--debug",
+        "--pdb",
+        "--trace",
+        "--disable-warnings",
+        "--no-fold-skipped",
+        "--force-short-summary",
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+    }
+)
+_COLLECTION_ADDOPTS_DROP_VALUE_OPTS = frozenset(
+    {
+        "--color",
+        "--tb",
+        "--capture",
+        "--show-capture",
+        "--junitxml",
+        "--junit-xml",
+        "--resultlog",
+        "--maxfail",
+        "--durations",
+        "--durations-min",
+        "--pastebin",
+        "--code-highlight",
+        "--basetemp",
+        "-r",
+        "-W",
+        "--log-level",
+        "--log-format",
+        "--log-date-format",
+        "--log-cli-level",
+        "--log-cli-format",
+        "--log-cli-date-format",
+        "--log-file",
+        "--log-file-level",
+        "--log-file-format",
+        "--log-file-date-format",
+        "--log-auto-indent",
+        "--report-log",
+        "--report-log-expand",
+        "--report-log-format",
+        "--report-log-level",
+        "--pythonwarnings",
+    }
+)
+_COLLECTION_ADDOPTS_DROP_PREFIXES = (
+    "--color=",
+    "--tb=",
+    "--capture=",
+    "--show-capture=",
+    "--junitxml=",
+    "--junit-xml=",
+    "--resultlog=",
+    "--maxfail=",
+    "--durations=",
+    "--durations-min=",
+    "--pastebin=",
+    "--code-highlight=",
+    "--basetemp=",
+    "--log-",
+    "--report-log",
+    "--pythonwarnings=",
+)
+
+
+def _split_addopts_value(raw: object) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(item) for item in raw if item is not None]
+    text = str(raw)
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _read_pytest_config_addopts(path: Path) -> tuple[bool, list[str]]:
+    """Return ``(recognized_config, addopts_tokens)`` for one config file."""
+    name = path.name.lower()
+    if name == "pyproject.toml":
+        try:
+            try:
+                import tomllib
+            except ImportError:  # pragma: no cover - Python 3.10 fallback
+                try:
+                    import tomli as tomllib  # type: ignore[no-redef]
+                except ImportError:
+                    return False, []
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except Exception:
+            return False, []
+        tool = data.get("tool") if isinstance(data, dict) else None
+        if not isinstance(tool, dict):
+            return False, []
+        pytest_cfg = tool.get("pytest")
+        if not isinstance(pytest_cfg, dict):
+            return False, []
+        ini_opts = pytest_cfg.get("ini_options")
+        if not isinstance(ini_opts, dict):
+            return False, []
+        return True, _split_addopts_value(ini_opts.get("addopts"))
+    section = {
+        "pytest.ini": "pytest",
+        "tox.ini": "pytest",
+        "setup.cfg": "tool:pytest",
+    }.get(name)
+    if section is None:
+        return False, []
+    try:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read(path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return False, []
+    if not parser.has_section(section):
+        # pytest.ini is still treated as the project's config selector even
+        # when it has no [pytest] section (pytest itself will complain).
+        return name == "pytest.ini", []
+    raw = parser.get(section, "addopts", fallback="")
+    return True, _split_addopts_value(raw)
+
+
+def _configured_pytest_addopts(
+    invocation: dict, checkout: Path, cwd: Path
+) -> list[str]:
+    """Read the project's selection-affecting ``addopts`` from its config.
+
+    Pytest's config files are discovered independently of the check command's
+    own flags.  We only need the raw tokens here; sanitization happens when
+    building the independent collection invocation.
+    """
+    args = [str(arg) for arg in (invocation.get("args") or [])]
+    config_arg: str | None = None
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("-c", "--config-file") and index + 1 < len(args):
+            config_arg = args[index + 1]
+            break
+        if token.startswith("--config-file="):
+            config_arg = token.split("=", 1)[1]
+            break
+        if token.startswith("-c") and len(token) > 2 and not token.startswith("--"):
+            config_arg = token[2:]
+            break
+        index += 1
+    if config_arg:
+        path = Path(config_arg)
+        if not path.is_absolute():
+            path = cwd / path
+        found, tokens = _read_pytest_config_addopts(path)
+        return tokens if found else []
+    try:
+        root = checkout.resolve()
+        current = cwd.resolve()
+    except OSError:
+        return []
+    while True:
+        for name in ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+            candidate = current / name
+            if not candidate.is_file():
+                continue
+            found, tokens = _read_pytest_config_addopts(candidate)
+            if found:
+                return tokens
+        if current == root or current.parent == current:
+            break
+        current = current.parent
+    return []
+
+
+def _sanitize_collection_addopts(tokens: list[str]) -> list[str]:
+    """Keep selection options, drop output/verbosity and plugin-poisoning ones.
+
+    The actual check command still receives its configured ``addopts`` in
+    full.  Independent collection must mirror only *selection* (``-m``, ``-k``,
+    ``--ignore``, ``--deselect``, paths, ...) without letting diagnostic
+    verbosity break node-id parsing or a ``-p`` plugin poison collection.
+    """
+    result: list[str] = []
+    index = 0
+    total = len(tokens)
+    while index < total:
+        token = str(tokens[index])
+        # Plugin injection is the main collection-poisoning vector.
+        if token in ("-p", "--plugin"):
+            index += 2 if index + 1 < total else 1
+            continue
+        if token.startswith("--plugin=") or (
+            token.startswith("-p") and len(token) > 2
+        ):
+            index += 1
+            continue
+        # Never let nested addopts overrides reintroduce raw config.
+        if token in ("-o", "--override-ini"):
+            nxt = str(tokens[index + 1]) if index + 1 < total else ""
+            if nxt.startswith("addopts="):
+                index += 2 if index + 1 < total else 1
+                continue
+            result.append(token)
+            if index + 1 < total:
+                result.append(tokens[index + 1])
+            index += 2
+            continue
+        if token.startswith("--override-ini=addopts=") or token.startswith(
+            "-oaddopts="
+        ):
+            index += 1
+            continue
+        # Output / verbosity / report-path options.
+        if token in _COLLECTION_ADDOPTS_DROP_FLAGS:
+            index += 1
+            continue
+        if token in _COLLECTION_ADDOPTS_DROP_VALUE_OPTS:
+            index += 2 if index + 1 < total else 1
+            continue
+        if token.startswith(_COLLECTION_ADDOPTS_DROP_PREFIXES):
+            index += 1
+            continue
+        if re.fullmatch(r"-[qv]+", token) or re.fullmatch(r"-r[A-Za-z]+", token):
+            index += 1
+            continue
+        if token.startswith("-W") and len(token) > 2:
+            index += 1
+            continue
+        result.append(token)
+        index += 1
+    return result
+
+
+def _collection_argv(
+    invocation: dict,
+    env: dict[str, str],
+    configured_addopts: list[str] | None = None,
+) -> list[str]:
     """Build an independent ``pytest --collect-only`` argv for an invocation.
 
     The exact interpreter/wrapper prefix extracted from the check command is
     reused (bare ``pytest``, ``venv/bin/pytest``, ``python -m pytest``,
     ``uv run pytest``, ...), so project dependencies resolve in the same
-    environment as the checked command.
+    environment as the checked command.  Selection-affecting project
+    ``addopts`` are preserved (sanitized) so honest projects that declare e.g.
+    ``addopts = -m "not slow"`` collect the same node ids as the real run.
     """
     prefix = list(invocation.get("pytest_prefix") or [])
     if not prefix:
@@ -1923,6 +2435,13 @@ def _collection_argv(invocation: dict, env: dict[str, str]) -> list[str]:
     for index, arg in enumerate(args):
         if skip_next:
             skip_next = False
+            continue
+        if arg in ("-p", "--plugin"):
+            skip_next = True
+            continue
+        if arg.startswith("--plugin=") or (
+            arg.startswith("-p") and len(arg) > 2
+        ):
             continue
         if arg in (
             "--junitxml", "--junit-xml", "--resultlog", "--maxfail",
@@ -1954,8 +2473,14 @@ def _collection_argv(invocation: dict, env: dict[str, str]) -> list[str]:
         ):
             continue
         filtered.append(arg)
+    safe_addopts = _sanitize_collection_addopts(list(configured_addopts or []))
     return prefix + [
-        "--collect-only", "-q", "--color=no", "-o", "addopts=", *filtered
+        "--collect-only",
+        "-q",
+        "--color=no",
+        "-o",
+        "addopts=" + shlex.join(safe_addopts),
+        *filtered,
     ]
 
 
@@ -1976,7 +2501,10 @@ def _collect_expected_tests(
     cwd, cwd_ok = _resolve_invocation_cwd(checkout, invocation.get("cwd"))
     if not cwd_ok:
         return set(), False
-    argv = _collection_argv(invocation, coll_env)
+    configured_addopts = _configured_pytest_addopts(invocation, checkout, cwd)
+    argv = _collection_argv(
+        invocation, coll_env, configured_addopts=configured_addopts
+    )
     try:
         proc = subprocess.run(
             argv,
