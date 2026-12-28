@@ -166,10 +166,17 @@ def _patrol_run_ids(patrol_file: Path) -> list[str]:
     lines (path-like values contribute their obvious run id component).
     """
     try:
-        raw = patrol_file.read_text(encoding="utf-8")
+        raw_bytes = patrol_file.read_bytes()
     except OSError as e:
         raise EnvError(
             f"cannot read patrol file {patrol_file}: {e.strerror or e}",
+            reason="env_error",
+        ) from e
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise EnvError(
+            f"cannot parse patrol file {patrol_file}: invalid UTF-8",
             reason="env_error",
         ) from e
     text = raw.strip()
@@ -196,12 +203,52 @@ def _patrol_run_ids(patrol_file: Path) -> list[str]:
                 found.extend(_from_obj(item))
         return found
 
+    # A patrol file may be JSON, JSONL, or plain whitespace/text lines.  A
+    # malformed whole-JSON document (including deeply nested or truncated JSON)
+    # raises a one-line env error rather than silently treating braces as run
+    # ids.  Valid JSONL remains supported: every nonempty line must parse.
+    json_looking = text.startswith(("{", "["))
     try:
         parsed = json.loads(text)
-    except ValueError:
+    except (ValueError, UnicodeError, RecursionError) as e:
         parsed = None
+        if json_looking:
+            jsonl_items: list[object] = []
+            jsonl_ok = True
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(lines) > 1:
+                for line in lines:
+                    try:
+                        jsonl_items.append(json.loads(line))
+                    except (ValueError, UnicodeError, RecursionError):
+                        jsonl_ok = False
+                        break
+            else:
+                jsonl_ok = False
+            if jsonl_ok:
+                try:
+                    found: list[str] = []
+                    for item in jsonl_items:
+                        found.extend(_from_obj(item))
+                    return _dedupe(found)
+                except RecursionError as rec:
+                    raise EnvError(
+                        f"cannot parse patrol file {patrol_file}: JSON nesting too deep",
+                        reason="env_error",
+                    ) from rec
+            raise EnvError(
+                f"cannot parse patrol file {patrol_file}: malformed JSON "
+                f"({type(e).__name__})",
+                reason="env_error",
+            ) from e
     if parsed is not None:
-        return _dedupe(_from_obj(parsed))
+        try:
+            return _dedupe(_from_obj(parsed))
+        except RecursionError as e:
+            raise EnvError(
+                f"cannot parse patrol file {patrol_file}: JSON nesting too deep",
+                reason="env_error",
+            ) from e
 
     out: list[str] = []
     for line in text.splitlines():
@@ -210,9 +257,15 @@ def _patrol_run_ids(patrol_file: Path) -> list[str]:
             continue
         try:
             item = json.loads(line)
-        except ValueError:
+        except (ValueError, UnicodeError, RecursionError):
             item = line
-        out.extend(_from_obj(item))
+        try:
+            out.extend(_from_obj(item))
+        except RecursionError as e:
+            raise EnvError(
+                f"cannot parse patrol file {patrol_file}: JSON nesting too deep",
+                reason="env_error",
+            ) from e
     return _dedupe(out)
 
 

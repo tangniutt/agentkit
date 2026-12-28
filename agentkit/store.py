@@ -148,10 +148,29 @@ def atomic_write_json(path: Path, obj: dict) -> None:
 
 
 def read_json(path: Path) -> dict | None:
+    """Read a JSON object, returning None for missing/corrupt/wrong-type data.
+
+    Deeply nested JSON can raise RecursionError (not ValueError), and invalid
+    UTF-8 can raise UnicodeDecodeError from read_text.  Treat malformed JSON
+    uniformly: callers get None and decide how to surface a one-line JSON
+    error, never a traceback (issue #75).  Non-object JSON (list/string/number)
+    is also rejected here because every agentkit metadata file is an object.
+    """
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError, RecursionError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_required_json(path: Path, what: str) -> dict:
+    """Read a JSON object that must be present and valid, else EnvError."""
+    data = read_json(path)
+    if data is None:
+        if Path(path).exists():
+            raise EnvError(f"malformed {what}: {path} (expected a JSON object)")
+        return {}
+    return data
 
 
 def append_event(run_dir: Path, kind: str, reason: str | None = None) -> dict:
@@ -160,9 +179,9 @@ def append_event(run_dir: Path, kind: str, reason: str | None = None) -> dict:
     events = run_dir / "events.jsonl"
     seq = 1
     try:
-        with open(events, "r", encoding="utf-8") as f:
+        with open(events, "r", encoding="utf-8", errors="replace") as f:
             seq = sum(1 for line in f if line.strip()) + 1
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, UnicodeError):
         pass
     event = {"seq": seq, "ts": round(time.time(), 3), "kind": kind, "reason": reason}
     event = redact_value(event)
@@ -388,18 +407,100 @@ def live_process_group_members(pgid: int) -> list[int]:
     return members
 
 
-def kill_process_group(pgid: int) -> bool:
-    """SIGKILL surviving members of *pgid* if and only if the group exists.
+# A same-process-group child forked by a worker normally inherits the
+# worker's AGENTKIT_RUN_ID environment marker.  For legacy/synthetic groups
+# without marker metadata we additionally accept a member whose kernel start
+# time is within this small fork window of the recorded worker start.  This
+# keeps genuine same-pgid children reapable while refusing a recycled pgid
+# whose members started before (post-reboot) or long after the old worker.
+_LEGACY_GROUP_START_SKEW_TICKS = 500
 
-    Used after a session/group leader has died.  We never call ``killpg`` for
-    an unrelated numeric id that happens to have been recycled: the /proc scan
-    proves at least one process still belongs to the group, and while a member
-    remains the kernel cannot recycle the group id.
+
+def process_environ(pid: int) -> dict[str, str] | None:
+    """Read a process environment from /proc, or None when unavailable."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    env: dict[str, str] = {}
+    for part in raw.split(b"\0"):
+        if b"=" not in part:
+            continue
+        key, value = part.split(b"=", 1)
+        try:
+            env[key.decode("utf-8", errors="replace")] = value.decode(
+                "utf-8", errors="replace"
+            )
+        except Exception:  # noqa: BLE001 - malformed environ must not crash cleanup
+            continue
+    return env
+
+
+def process_has_run_marker(pid: int, run_id: object) -> bool:
+    """True when *pid* carries the run-id marker written at worker spawn."""
+    if not isinstance(run_id, str) or not run_id:
+        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    needle = b"AGENTKIT_RUN_ID=" + run_id.encode("utf-8")
+    return any(part == needle for part in raw.split(b"\0"))
+
+
+def _member_identity_verified(
+    pid: int,
+    *,
+    expected_start_time: object = None,
+    run_id: object = None,
+) -> bool:
+    if process_has_run_marker(pid, run_id):
+        return True
+    if expected_start_time is None or isinstance(expected_start_time, bool):
+        return False
+    try:
+        expected = int(expected_start_time)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    current = process_start_time(pid)
+    if current is None:
+        # /proc stat identity unavailable -> fail closed.
+        return False
+    delta = current - expected
+    return 0 <= delta <= _LEGACY_GROUP_START_SKEW_TICKS
+
+
+def kill_process_group(
+    pgid: int,
+    expected_start_time: object = None,
+    run_id: object = None,
+) -> bool:
+    """SIGKILL surviving members of *pgid* only after identity verification.
+
+    A numeric process-group id can be recycled after the original group has
+    fully exited.  Merely finding some live process with that pgid is not
+    proof that it is our worker's group (issue #75).  Before signalling, at
+    least one member must carry the worker's inherited ``AGENTKIT_RUN_ID``
+    environment marker, or (for legacy/synthetic status without markers) have
+    a kernel start time consistent with the recorded worker spawn.  When
+    identity cannot be verified we fail closed and leave the group alone.
     """
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
         return False
     members = live_process_group_members(pgid)
     if not members:
+        return False
+    verified = any(
+        _member_identity_verified(
+            member, expected_start_time=expected_start_time, run_id=run_id
+        )
+        for member in members
+    )
+    if not verified:
         return False
     killed = False
     try:
@@ -407,7 +508,8 @@ def kill_process_group(pgid: int) -> bool:
         killed = True
     except OSError:
         pass
-    # Belt and braces if killpg was unavailable/partially failed.
+    # Belt and braces if killpg was unavailable/partially failed.  These
+    # members were all observed in the verified group before signalling.
     for member in members:
         try:
             os.kill(member, signal.SIGKILL)
@@ -422,6 +524,7 @@ def kill_tree(
     grace: float = 0.0,
     *,
     expected_start_time: object = None,
+    run_id: object = None,
 ) -> None:
     """SIGKILL a process, its process group and all its descendants.
 
@@ -458,8 +561,9 @@ def kill_tree(
                 pass
         return
     # The leader is gone; its process group may still contain legitimate
-    # children (docker exec, git, vendor command shells).  Clean by pgid.
-    kill_process_group(pid)
+    # children (docker exec, git, vendor command shells).  Clean by pgid only
+    # after proving member identity; a reused pgid must survive.
+    kill_process_group(pid, expected_start_time=expected_start_time, run_id=run_id)
 
 
 def _same_repo_path(left: object, right: object) -> bool:
@@ -579,7 +683,7 @@ class RunStore:
         the run's brief must match; mismatches are treated as absent.
         """
         with file_lock(self.lock_file):
-            data = read_json(self.keys_file) or {}
+            data = _read_required_json(self.keys_file, "key index")
             rid = data.get(key)
             if not isinstance(rid, str) or not rid:
                 return None
@@ -597,7 +701,7 @@ class RunStore:
 
     def set_key(self, key: str, run_id: str) -> None:
         with file_lock(self.lock_file):
-            data = read_json(self.keys_file) or {}
+            data = _read_required_json(self.keys_file, "key index")
             data[key] = run_id
             try:
                 atomic_write_json(self.keys_file, data)

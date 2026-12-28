@@ -11,8 +11,8 @@ Audience: the manager agent driving agentkit workers. Not for humans, not for wo
 1. Grade the task; small fixes skip ceremony.
 2. Five-boundary spec before dispatch (business boundary, data structures, interface contracts, impact scope, acceptance criteria). Missing one = no dispatch.
 3. Brief <=400 tokens, only what bash cannot find: outcome with contract names/paths pinned, runnable Done-when, blacklist (never whitelist), unfindable facts, assumptions, stuck default.
-4. One worker per box, serial. Parallel only across machines/channels. Two workers on one free box froze twice (measured 2026-12-26).
-5. Explicit wall (120 min default) and fresh idempotent key per retry; retry must change state (capsule note with failure evidence).
+4. Serial is the default: one worker per box in the normal loop, with parallelism across machines/channels. Best-of-N is the deliberate exception — it launches parallel workers via `examples/bestof.py` and picks a winner. Two ad-hoc workers on one free box froze twice (measured 2026-12-26).
+5. Explicit wall (60 min default) and fresh idempotent key per retry; retry must change state (capsule note with failure evidence).
 6. Verify yourself on a clean copy of current main: apply patch, full test suite in clean venv. Worker self-report = 0. Hidden checks fail at baseline (run them at baseline to prove).
 7. Land immediately: branch, PR mapping each checklist item, merge only on CI green for every supported Python (3.10+3.12), push, close issue pending re-audit. Tag per audit round. (#62-#65 merged CI-red; Python 3.10 collection error went undetected until the #71 re-audit.)
 8. Night queue: a scheduled manager wakes every 30 min, silent while worker runs or box cools, verifies+lands+dispatches next. Patrol only watches; manager dispatches. Never leave a finished worker unverified overnight.
