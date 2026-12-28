@@ -30,6 +30,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -1589,6 +1590,10 @@ def _register_worker_pid(store: RunStore, run_id: str) -> None:
             # initially write the wrapper PID; overwriting both fields keeps
             # pid+start-time a consistent identity for the real worker.
             status["pid_start_time"] = st.process_start_time(os.getpid())
+            # Registration is now definitively complete: recovery must never
+            # treat this run as "never started" and spawn a second worker.
+            status["launch_state"] = LAUNCH_STATE_STARTED
+            status["worker_started"] = True
             atomic_write_json(run_dir / "status.json", st.redact_value(status))
     except OSError:
         pass
@@ -2003,7 +2008,9 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     settled = True
                 else:
                     return 0
-            elif pid is None and t - started > 5:
+            elif pid is None and t - started > 5 and not (
+                _is_registered_not_started(status) and _run_launch_owner_alive(status)
+            ):
                 _kill_active_command(run_dir)
                 status.update(
                     state="failed",
@@ -2124,6 +2131,13 @@ def recover_status(
         if status is None:
             return None
         if status.get("state") == "running":
+            # A complete run whose creator was SIGKILLed between the atomic
+            # rename and worker spawn is resumed here (issue #74).  It must be
+            # started exactly once and never turn into a ghost crash card.
+            if _is_registered_not_started(status) and not _run_launch_owner_alive(status):
+                status = _ensure_worker_started(
+                    store, run_id, api_key=_resolve_api_key(), status=status
+                ) or status
             t = now()
             started = float(status.get("started_at") or t)
             wall = int(status.get("wall_limit_s", 0) or 0)
@@ -2175,7 +2189,9 @@ def recover_status(
                 append_event_raw(run_dir, "failed", "crash")
                 st.scrub_run_files(run_dir)
                 healed = True
-            elif pid is None and t - started > 5:
+            elif pid is None and t - started > 5 and not (
+                _is_registered_not_started(status) and _run_launch_owner_alive(status)
+            ):
                 _kill_active_command(run_dir)
                 status.update(
                     state="failed",
@@ -2314,6 +2330,272 @@ def _check_disk(runs_dir: Path) -> None:
         raise EnvError(f"disk full: only {usage.free} bytes free under {runs_dir}")
 
 
+LAUNCH_STATE_REGISTERED = "registered"
+LAUNCH_STATE_STARTING = "starting"
+LAUNCH_STATE_STARTED = "started"
+
+
+def _run_launch_owner_alive(status: dict | None) -> bool:
+    """True when the manager that registered this run is still alive.
+
+    A registered run is only resumed by another process after its creator is
+    gone; this prevents a concurrent supervisor from stealing a start_run that
+    is still preparing to spawn its worker.
+    """
+    if not isinstance(status, dict):
+        return False
+    pid = status.get("launch_owner_pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if not st.pid_alive(pid):
+        return False
+    recorded = status.get("launch_owner_start_time")
+    if isinstance(recorded, int) and not isinstance(recorded, bool):
+        current = st.process_start_time(pid)
+        if current is not None and current != recorded:
+            return False
+    return True
+
+
+def _is_registered_not_started(status: dict | None) -> bool:
+    return (
+        isinstance(status, dict)
+        and status.get("state") == "running"
+        and status.get("launch_state") in (LAUNCH_STATE_REGISTERED, LAUNCH_STATE_STARTING)
+    )
+
+
+def _spawn_guardian(store: RunStore, run_id: str, brief: dict) -> subprocess.Popen:
+    """Spawn the detached wall-clock guardian with the clean worker env."""
+    guardian_cmd = st.isolated_python_command(
+        "agentkit.runner:runner_cli",
+        [
+            "--guardian",
+            "--runs-dir",
+            str(store.runs_dir),
+            "--run-id",
+            run_id,
+        ],
+    )
+    guardian_extra = st.worker_extra_env_allowlist(brief, os.environ)
+    return _spawn_detached(
+        guardian_cmd,
+        "/",
+        st.worker_env(os.environ, extra_allow=guardian_extra),
+        store.run_dir(run_id) / "worker.log",
+    )
+
+
+def _live_worker_pid(store: RunStore, run_id: str, status: dict) -> int | None:
+    """Return the live worker pid for *run_id*, or None."""
+    if _worker_pid_state(status) == "alive":
+        pid = status.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool):
+            return pid
+    return _find_run_worker_pid(run_id)
+
+
+def _ensure_worker_started(
+    store: RunStore,
+    run_id: str,
+    *,
+    api_key: str | None,
+    status: dict | None = None,
+) -> dict:
+    """Ensure a complete registered run has exactly one live worker.
+
+    The run directory is made visible atomically in a ``registered`` state
+    before any process exists.  Two managers (a rerun and a recovery pass) may
+    race to resume it; the per-run flock serializes them and every check below
+    is repeated under that lock.  Once a worker has been observed or launched,
+    ``launch_state`` becomes ``started`` and no second worker is ever spawned.
+    """
+    run_dir = store.run_dir(run_id)
+    with run_lock(run_dir):
+        current = read_json(run_dir / "status.json")
+        if not isinstance(current, dict):
+            return status or {}
+        if current.get("state") != "running":
+            return current
+
+        # A previously launched worker may still be alive even if the manager
+        # was SIGKILLed between Popen and the pid write.  Adopt it instead of
+        # launching a second one.
+        live = _live_worker_pid(store, run_id, current)
+        if current.get("launch_state") == LAUNCH_STATE_STARTED:
+            if live is not None and current.get("pid") is None:
+                current["pid"] = live
+                current["pid_start_time"] = st.process_start_time(live)
+                atomic_write_json(run_dir / "status.json", st.redact_value(current))
+            return current
+        if live is not None:
+            current["pid"] = live
+            current["pid_start_time"] = st.process_start_time(live)
+            current["launch_state"] = LAUNCH_STATE_STARTED
+            current["worker_started"] = True
+            atomic_write_json(run_dir / "status.json", st.redact_value(current))
+            return current
+
+        # The manager that registered this run may still be alive and about to
+        # spawn its worker.  Never race it.
+        if _run_launch_owner_alive(current) and current.get("launch_owner_pid") != os.getpid():
+            return current
+
+        brief = read_json(run_dir / "brief.json")
+        if not isinstance(brief, dict):
+            return current
+        # Repair a key mapping interrupted between the atomic run-dir rename
+        # and keys.json write, so a concurrent same-key start adopts this run.
+        brief_key = brief.get("key")
+        if isinstance(brief_key, str) and brief_key:
+            try:
+                if store.get_key(brief_key) is None:
+                    store.set_key(brief_key, run_id)
+            except Exception:
+                pass
+        current["launch_state"] = LAUNCH_STATE_STARTING
+        current["launch_owner_pid"] = os.getpid()
+        current["launch_owner_start_time"] = st.process_start_time(os.getpid())
+        atomic_write_json(run_dir / "status.json", st.redact_value(current))
+
+        _spawn_guardian(store, run_id, brief)
+        try:
+            proc = _spawn_worker(store, run_id, api_key=api_key)
+        except BaseException:
+            # Leave the run registered for a later recovery attempt, but clear
+            # this (still-live) owner so it is not mistaken for in-flight work.
+            failed = read_json(run_dir / "status.json") or current
+            failed["launch_owner_pid"] = None
+            failed["launch_owner_start_time"] = None
+            try:
+                atomic_write_json(run_dir / "status.json", st.redact_value(failed))
+            except OSError:
+                pass
+            raise
+
+        cur = read_json(run_dir / "status.json") or current
+        if cur.get("state") == "running":
+            existing_pid = cur.get("pid")
+            worker_pid_hint = getattr(proc, "ak_worker_pid", None) or proc.pid
+            if existing_pid is None:
+                cur["pid"] = worker_pid_hint
+                cur["pid_start_time"] = st.process_start_time(worker_pid_hint)
+            elif existing_pid != worker_pid_hint:
+                start = cur.get("pid_start_time")
+                if not isinstance(start, int) or isinstance(start, bool):
+                    cur["pid_start_time"] = st.process_start_time(existing_pid)
+            cur["launch_state"] = LAUNCH_STATE_STARTED
+            cur["worker_started"] = True
+            cur["worker_started_at"] = now()
+            atomic_write_json(run_dir / "status.json", st.redact_value(cur))
+        return cur
+
+
+def _find_existing_run_for_key(
+    store: RunStore, key: str, repo_root: Path, base_sha: str
+) -> str | None:
+    """Find a run for *key* even if its key mapping write was interrupted.
+
+    This closes the window between the atomic run-directory rename (and a
+    possible supervisor recovery that starts the run) and the keys.json write:
+    a same-key rerun adopts the complete run instead of creating a second
+    (ghost) one.  Identity (repo + base commit) must still match.
+    """
+    if not isinstance(key, str) or not key or not store.runs_dir.is_dir():
+        return None
+    ignored = {"worktrees", "queue", "inbox", "groups"}
+    for entry in sorted(store.runs_dir.iterdir(), key=lambda p: p.name):
+        if (
+            not entry.is_dir()
+            or entry.is_symlink()
+            or entry.name in ignored
+            or entry.name.startswith(".")
+        ):
+            continue
+        brief = read_json(entry / "brief.json")
+        if not isinstance(brief, dict) or brief.get("key") != key:
+            continue
+        if not st._brief_identity_matches(brief, repo=str(repo_root), base=base_sha):
+            continue
+        status = read_json(entry / "status.json")
+        if not isinstance(status, dict):
+            continue
+        return entry.name
+    return None
+
+
+def resume_registered_runs(store: RunStore, *, api_key: str | None = None) -> list[str]:
+    """Resume every complete registered-but-never-started run whose creator died.
+
+    Called by the supervisor at the start of a pass (and by status recovery),
+    so a ``kill -9`` between the atomic rename and worker spawn cannot leave a
+    ghost run that later turns into a spurious crash/wall_limit card.
+    """
+    resumed: list[str] = []
+    if not store.runs_dir.is_dir():
+        return resumed
+    ignored = {"worktrees", "queue", "inbox", "groups"}
+    for entry in sorted(store.runs_dir.iterdir(), key=lambda p: p.name):
+        if (
+            not entry.is_dir()
+            or entry.is_symlink()
+            or entry.name in ignored
+            or entry.name.startswith(".")
+        ):
+            continue
+        status = read_json(entry / "status.json")
+        if not _is_registered_not_started(status):
+            continue
+        if _run_launch_owner_alive(status):
+            continue
+        try:
+            after = _ensure_worker_started(store, entry.name, api_key=api_key, status=status)
+        except Exception:  # noqa: BLE001 - one bad run must not wedge others
+            continue
+        if after and after.get("launch_state") == LAUNCH_STATE_STARTED:
+            resumed.append(entry.name)
+    return resumed
+
+
+def _start_result(store: RunStore, existing: str, *, api_key: str | None) -> tuple[dict, int]:
+    """Idempotent same-key start path, including registered-run recovery."""
+    existing_dir = store.run_dir(existing)
+    status = read_json(existing_dir / "status.json")
+    if not status:
+        status = recover_status(store, existing, notify=False)
+    if status is None:
+        # The key index points at an existing run dir but its status is
+        # unreadable.  Refuse to spawn a second worker; reap any orphan first.
+        _kill_active_command(existing_dir)
+        orphan = _find_run_worker_pid(existing)
+        if orphan is not None:
+            _kill_worker(orphan, st.process_start_time(orphan))
+        raise EnvError(
+            f"existing run {existing} has no readable status.json; "
+            f"inspect or remove {existing_dir}"
+        )
+    if status.get("state") in ("done", "failed"):
+        _kill_active_command(existing_dir)
+        pid = status.get("pid")
+        if (
+            isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and (
+                st.pid_alive(pid)
+                or status.get("reason") == "crash"
+            )
+        ):
+            _kill_worker(pid, _status_pid_start(status))
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and st.pid_alive(pid):
+                time.sleep(0.01)
+    elif _is_registered_not_started(status) and not _run_launch_owner_alive(status):
+        status = _ensure_worker_started(store, existing, api_key=api_key, status=status) or status
+    state = status.get("state", "running")
+    nxt = next_for(store, existing, {"state": state})
+    return {"run_id": existing, "state": state, "next": nxt}, 0
+
+
 def start_run(
     store: RunStore,
     *,
@@ -2334,7 +2616,17 @@ def start_run(
     queue_claim: dict | None = None,
     sealed_source_queue: str | None = None,
 ) -> tuple[dict, int]:
-    """Create run + worktree, launch detached worker/guardian; returns (json, exit_code)."""
+    """Create run + worktree, launch detached worker/guardian; returns (json, exit_code).
+
+    Crash consistency (issue #74): the complete run directory (marker, brief,
+    status, started event) is staged in a hidden temp directory and atomically
+    renamed into place.  Only then is the idempotency key mapping written, and
+    only then is the worker spawned.  A run visible in the runs dir is
+    therefore always complete.  If the manager is SIGKILLed before the worker
+    exists, the status carries ``launch_state: registered`` so a same-key
+    rerun, a status read, or the supervisor resumes it exactly once instead of
+    treating it as launched or creating a ghost run.
+    """
     if not task or not task.strip():
         raise UsageError("--task must be non-empty")
     if isinstance(wall_minutes, bool):
@@ -2367,50 +2659,13 @@ def start_run(
         if key:
             existing = store.get_key(key, repo=repo_root, base=base_sha)
             if existing:
-                existing_dir = store.run_dir(existing)
-                status = read_json(existing_dir / "status.json")
-                if not status:
-                    status = recover_status(store, existing, notify=False)
-                if status is not None:
-                    # A same-key rerun must never create a second worker.  If
-                    # the previous run is already terminal but its recorded
-                    # worker/command group somehow survived, confirm it is dead
-                    # before returning the existing run (issue #65).
-                    if status.get("state") in ("done", "failed"):
-                        _kill_active_command(existing_dir)
-                        pid = status.get("pid")
-                        # A recorded live pid (or a dead crashed leader that
-                        # may still own same-group children) is cleaned up; a
-                        # normally-finished run with a dead pid needs no proc
-                        # scan and must never touch a recycled pid.
-                        if (
-                            isinstance(pid, int)
-                            and not isinstance(pid, bool)
-                            and (
-                                st.pid_alive(pid)
-                                or status.get("reason") == "crash"
-                            )
-                        ):
-                            _kill_worker(pid, _status_pid_start(status))
-                            # A same-key rerun confirms the old worker is
-                            # actually gone before returning the existing run.
-                            deadline = time.monotonic() + 1.0
-                            while time.monotonic() < deadline and st.pid_alive(pid):
-                                time.sleep(0.01)
-                    state = status.get("state", "running")
-                    nxt = next_for(store, existing, {"state": state})
-                    return {"run_id": existing, "state": state, "next": nxt}, 0
-                # The key index points at an existing run dir but its status
-                # is unreadable.  Refuse to spawn a second worker; reap any
-                # orphan carrying that run id first.
-                _kill_active_command(existing_dir)
-                orphan = _find_run_worker_pid(existing)
-                if orphan is not None:
-                    _kill_worker(orphan, st.process_start_time(orphan))
-                raise EnvError(
-                    f"existing run {existing} has no readable status.json; "
-                    f"inspect or remove {existing_dir}"
-                )
+                return _start_result(store, existing, api_key=_resolve_api_key())
+            # The atomic rename can land before the key mapping write.  Adopt
+            # that complete registered run instead of creating a duplicate.
+            adopted = _find_existing_run_for_key(store, key, repo_root, base_sha)
+            if adopted:
+                store.set_key(key, adopted)
+                return _start_result(store, adopted, api_key=_resolve_api_key())
 
         env_spec = _normalize_environment(
             environment,
@@ -2428,15 +2683,55 @@ def start_run(
         started_at = now()
         wall_seconds = max(1, int(round(wall_seconds_float)))
         target = [x.strip() for x in (target_files or []) if x.strip()]
+        staging_root = store.runs_dir / ".staging"
+        staging = staging_root / f"{run_id}-{uuid.uuid4().hex[:8]}"
+        committed = False
+        created_worktree = False
+
+        def _cleanup_uncommitted() -> None:
+            try:
+                shutil.rmtree(staging, ignore_errors=True)
+                staging_root.rmdir()
+            except OSError:
+                pass
+            if created_worktree:
+                try:
+                    shutil.rmtree(worktree, ignore_errors=True)
+                except OSError:
+                    pass
+                try:
+                    subprocess.run(
+                        ["git", "-C", str(repo_root), "worktree", "prune"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+                except Exception:
+                    pass
 
         try:
             _check_disk(store.runs_dir)
-            run_dir.mkdir(parents=True, exist_ok=False)
-            store.write_marker(run_dir / st.MARKER, {"kind": "run", "run_id": run_id, "created_at": started_at})
+            # Staging lives under one hidden directory so a SIGKILL mid-start
+            # can never look like a run directory to a flat runs-dir scan.
+            # Creation is serialized by store.exclusive(), so any existing
+            # staging tree is stale from a killed manager.
+            shutil.rmtree(staging_root, ignore_errors=True)
+            staging.mkdir(parents=True, exist_ok=False)
+            store.write_marker(
+                staging / st.MARKER,
+                {"kind": "run", "run_id": run_id, "created_at": started_at},
+            )
             create_worktree(repo_root, worktree, base_sha)
+            created_worktree = True
             store.write_marker(
                 worktree / st.MARKER,
-                {"kind": "worktree", "run_id": run_id, "repo": str(repo_root), "created_at": started_at},
+                {
+                    "kind": "worktree",
+                    "run_id": run_id,
+                    "repo": str(repo_root),
+                    "created_at": started_at,
+                },
             )
             brief = {
                 "run_id": run_id,
@@ -2457,9 +2752,6 @@ def start_run(
             if group:
                 brief["group"] = group
             if isinstance(sealed_checks, dict):
-                # A full queue brief may carry manager-sealed acceptance checks;
-                # the spec travels with the run so its completion is gated even
-                # after the queue item is consumed at launch.
                 brief["sealed_checks"] = sealed_checks
             if isinstance(queue_claim, dict):
                 brief["queue_claim"] = queue_claim
@@ -2467,8 +2759,6 @@ def start_run(
                 brief["sealed_source_queue"] = sealed_source_queue
             if env_spec:
                 brief["environment"] = env_spec
-            atomic_write_json(run_dir / "brief.json", brief)
-            (run_dir / "events.jsonl").write_text("", encoding="utf-8")
             status = {
                 "run_id": run_id,
                 "state": "running",
@@ -2479,11 +2769,39 @@ def start_run(
                 "pid": None,
                 "started_at": started_at,
                 "last_step_at": None,
+                "launch_state": LAUNCH_STATE_REGISTERED,
+                "worker_started": False,
+                "launch_owner_pid": os.getpid(),
+                "launch_owner_start_time": st.process_start_time(os.getpid()),
             }
             if group:
                 status["group"] = group
-            atomic_write_json(run_dir / "status.json", status)
-            append_event_raw(run_dir, "started", None)
+            # Stage every file before making the run directory visible.
+            atomic_write_json(staging / "brief.json", brief)
+            (staging / "events.jsonl").write_text("", encoding="utf-8")
+            atomic_write_json(staging / "status.json", status)
+            append_event_raw(staging, "started", None)
+            try:
+                with open(staging / "events.jsonl", "rb") as f:
+                    os.fsync(f.fileno())
+            except OSError:
+                pass
+
+            # Atomic visibility: either no run dir exists, or a complete one
+            # carrying brief/status/started-event does.
+            os.replace(staging, run_dir)
+            committed = True
+            try:
+                staging_root.rmdir()
+            except OSError:
+                pass
+
+            # Registration key mapping is written LAST (after the complete run
+            # dir is visible) and before any worker exists.  A same-key rerun
+            # that lands in the tiny rename->mapping window adopts the run via
+            # ``_find_registered_run_for_key``.
+            if key:
+                store.set_key(key, run_id)
 
             # Resolve the key before spawning: live env (user CLI) or the
             # in-memory copy handed to a supervisor via fd.  It is passed to
@@ -2492,71 +2810,25 @@ def start_run(
             if api_key:
                 st.set_process_api_key(api_key)
             st.harden_if_credentials()
-
-            # Record the idempotency key before any process is spawned.  If
-            # this manager is SIGKILLed immediately after the worker appears,
-            # a same-key rerun must find this run instead of launching a
-            # second worker (issue #65).
-            if key:
-                store.set_key(key, run_id)
-
-            # The guardian must exist before the worker: if this manager dies
-            # right after spawning the worker, the detached guardian still
-            # enforces the wall clock and reaps the worker group.
-            guardian_cmd = st.isolated_python_command(
-                "agentkit.runner:runner_cli",
-                [
-                    "--guardian",
-                    "--runs-dir",
-                    str(store.runs_dir),
-                    "--run-id",
-                    run_id,
-                ],
-            )
-            # The guardian never needs a credential; give it the same
-            # whitelisted env as the worker (including Docker fixture
-            # pass-through under pytest) so it can remove containers.
-            guardian_extra = st.worker_extra_env_allowlist(brief, os.environ)
-            _spawn_detached(
-                guardian_cmd,
-                "/",
-                st.worker_env(os.environ, extra_allow=guardian_extra),
-                run_dir / "worker.log",
-            )
-            proc = _spawn_worker(store, run_id, api_key=api_key)
-            with run_lock(run_dir):
-                cur = read_json(run_dir / "status.json") or status
-                if cur.get("state") == "running":
-                    existing_pid = cur.get("pid")
-                    worker_pid_hint = getattr(proc, "ak_worker_pid", None) or proc.pid
-                    if existing_pid is None:
-                        cur["pid"] = worker_pid_hint
-                        # Identity for safe kill: pid + kernel start time.  A
-                        # later kill refuses unless both still match, so a
-                        # recycled live pid can never be SIGKILLed.  The worker
-                        # also records its own pid at startup in case the manager
-                        # is killed before reaching this write.
-                        cur["pid_start_time"] = st.process_start_time(worker_pid_hint)
-                    elif existing_pid != worker_pid_hint:
-                        # The worker already self-registered (it may be behind
-                        # a bwrap wrapper whose Popen pid differs).  Preserve
-                        # its identity and repair a missing start time rather
-                        # than mismatching the two fields.
-                        start = cur.get("pid_start_time")
-                        if not isinstance(start, int) or isinstance(start, bool):
-                            cur["pid_start_time"] = st.process_start_time(existing_pid)
-                    atomic_write_json(run_dir / "status.json", cur)
+            _ensure_worker_started(store, run_id, api_key=api_key, status=status)
         except EnvError:
+            if not committed:
+                _cleanup_uncommitted()
             raise
         except OSError as e:
+            if not committed:
+                _cleanup_uncommitted()
             raise EnvError(f"cannot start run: {e}") from e
+        except BaseException:
+            if not committed:
+                _cleanup_uncommitted()
+            raise
 
         return {
             "run_id": run_id,
             "state": "running",
             "next": "agentkit run status " + shlex.quote(run_id) + st.runs_dir_flag(store.runs_dir),
         }, 0
-
 
 def _new_run_id(store: RunStore) -> str:
     import uuid

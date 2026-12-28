@@ -1,6 +1,7 @@
 """Tests for terminal events and the deterministic one-shot supervisor."""
 
 import json
+import shlex
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -228,43 +229,55 @@ def test_done_launches_queued_brief_once(tmp_path, repo):
                     "wall_minutes": 2}),
         encoding="utf-8",
     )
-    stub = write_stub(tmp_path, [
-        "printf 'x\\n' >> hello.txt",
-        "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
-    ])
+    # The supervisor-launched head uses the same stub as the first run.  Use a
+    # marker so the first run completes immediately while the head worker blocks
+    # until the test releases it; this removes the legitimate fast-chain timing
+    # race in the assertions below (issue #74).
+    head_started = tmp_path / "head-started.flag"
+    release_head = tmp_path / "release-head.flag"
+    gate = (
+        f"if [ ! -f {shlex.quote(str(head_started))} ]; then "
+        f"touch {shlex.quote(str(head_started))}; "
+        f"else while [ ! -f {shlex.quote(str(release_head))} ]; do sleep 0.02; done; fi"
+    )
+    stub = write_stub(tmp_path, [gate, "printf 'x\\n' >> hello.txt",
+                                 "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"])
     env = base_env({"AGENTKIT_STUB_TRANSCRIPT": str(stub)})
-    rc, out, raw, err = run_cli(
-        ["run", "start", "--repo", str(repo), "--task", "first", "--key", "head-run",
-         "--runs-dir", str(runs_dir)],
-        env=env,
-    )
-    assert rc == 0, (out, err)
-    first_id = out["run_id"]
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        rc_status, status, _, _ = run_cli(
-            ["run", "status", first_id, "--runs-dir", str(runs_dir)], env=env
+    try:
+        rc, out, raw, err = run_cli(
+            ["run", "start", "--repo", str(repo), "--task", "first", "--key", "head-run",
+             "--runs-dir", str(runs_dir)],
+            env=env,
         )
-        if status and status.get("state") in ("done", "failed"):
-            break
-        time.sleep(0.1)
-    # Head queue item is consumed exactly once; tail stays.
-    assert not (queue_dir / "001.json").exists()
-    assert (queue_dir / "002.json").exists()
-    launched = [
-        d for d in _run_dirs(runs_dir)
-        if json.loads((d / "brief.json").read_text()).get("key") == "queued-head"
-    ]
-    assert len(launched) == 1
-    state = json.loads((runs_dir / first_id / "supervisor-state.json").read_text())
-    assert state["next_started"] is True
+        assert rc == 0, (out, err)
+        first_id = out["run_id"]
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            rc_status, status, _, _ = run_cli(
+                ["run", "status", first_id, "--runs-dir", str(runs_dir)], env=env
+            )
+            if status and status.get("state") in ("done", "failed"):
+                break
+            time.sleep(0.1)
+        # Head queue item is consumed exactly once; tail stays.
+        assert not (queue_dir / "001.json").exists()
+        assert (queue_dir / "002.json").exists()
+        launched = [
+            d for d in _run_dirs(runs_dir)
+            if json.loads((d / "brief.json").read_text()).get("key") == "queued-head"
+        ]
+        assert len(launched) == 1
+        state = json.loads((runs_dir / first_id / "supervisor-state.json").read_text())
+        assert state["next_started"] is True
 
-    # Duplicate invoke must not launch a new run or consume the tail item.
-    rc2, out2, _, _ = run_cli(
-        ["supervise", "--once", "--runs-dir", str(runs_dir)], env=env
-    )
-    assert rc2 == 0 and out2["drained"] == 0
-    assert (queue_dir / "002.json").exists()
+        # Duplicate invoke must not launch a new run or consume the tail item.
+        rc2, out2, _, _ = run_cli(
+            ["supervise", "--once", "--runs-dir", str(runs_dir)], env=env
+        )
+        assert rc2 == 0 and out2["drained"] == 0
+        assert (queue_dir / "002.json").exists()
+    finally:
+        release_head.write_text("go", encoding="utf-8")
 
 
 def test_quota_model_errors_escalate_without_restart(tmp_path, repo):
