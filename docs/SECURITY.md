@@ -20,10 +20,18 @@ key is not readable through same-UID `/proc` after finalization.**
   `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and lowercase
   proxy spellings) are allowlisted so proxied model endpoints work; embedded
   proxy credentials are stripped.
-- Redaction is a backstop only: it covers plain, URL-encoded, base64 and hex
-  representations of the key plus URL credentials in persisted run files. It
-  is not a substitute for isolation and does not attempt every possible
-  encoding.
+- Redaction is a backstop only: it covers plain, URL-encoded, base64/base64url,
+  hex, reversed, rot13, and gzip representations of credentials plus URL
+  credentials in persisted run files. Free-text substring and encoded-variant
+  replacement is limited to credential values at least 8 characters long;
+  shorter values (for example `1`, `true`, `test`, or `e`) are not globally
+  substituted because doing so would corrupt diffs, paths, status text, events,
+  and dashboards. Short credentials are still redacted when their position
+  identifies them as credential material (secret-named fields, URL userinfo or
+  query credentials, Authorization/x-api-key headers, and Bearer tokens). The
+  8-character floor is a false-positive trade-off, not a security boundary: a
+  short credential outside a credential position is not covered. Redaction is
+  not a substitute for isolation and does not attempt every possible encoding.
 - Worker descendants are adopted through Linux child-subreaper support and
   known descendants/session leftovers are SIGKILLed before terminal status is
   published; a process that deliberately clears its environment or detaches

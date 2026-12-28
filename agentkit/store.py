@@ -1921,16 +1921,40 @@ _CREDENTIAL_QUERY_PARAMS = frozenset(
         "credentials",
     }
 )
-_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s@?#]+)@")
+# Free-text substring replacement (including encoded variants) is only
+# applied to secret values at least this long.  Short values such as "1",
+# "true", "test", or "e" are common flags/words: replacing every occurrence
+# would corrupt patches, paths, status reasons, events, and dashboards.  Short
+# credentials are still redacted wherever their position identifies them as a
+# credential (secret-named fields, URL userinfo/query values, auth headers,
+# and Bearer tokens).  Eight characters is a pragmatic floor: real API keys,
+# tokens, and passwords are overwhelmingly longer, while flag-like env values
+# and short common words are excluded from global substitution.
+REDACTION_MIN_SECRET_LENGTH = 8
+
+# Bound the scheme prefix in URL userinfo matching.  An unbounded
+# ``[A-Za-z0-9+.-]*`` before ``://`` made ``finditer`` retry the rest of a
+# long alphanumeric run from every start position (quadratic).  Thirty-two
+# characters covers real URL schemes and keeps each attempt bounded.
+_URL_SCHEME_MAX_LENGTH = 32
+_URL_USERINFO_RE = re.compile(
+    rf"([A-Za-z][A-Za-z0-9+.\-]{{0,{_URL_SCHEME_MAX_LENGTH - 1}}}://)([^/\s@?#]+)@"
+)
 _QUERY_CRED_RE = re.compile(
     r"([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
     r"token|secret|password|passwd|key|credential|credentials|authorization)=)"
     r"([^&#\s\"'<>]+)",
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=\-]{6,})")
+# Bearer tokens are positional credentials and are redacted at any non-empty
+# length; a hard minimum here would leak short tokens.
+_BEARER_RE = re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=\-]+)")
+# Header names may be quoted (JSON-like text) and Authorization commonly
+# carries a Bearer prefix.  Keep the prefix in group 1 so the normal output
+# shape (``Authorization: Bearer ***REDACTED***``) stays readable.
 _HEADER_CRED_RE = re.compile(
-    r"(?i)((?:x-api-key|api-key|authorization)\s*[:=]\s*[\"']?)([^\"'\s,}]+)"
+    r"(?i)(?<![?&#])((?:[\"']?(?:x-api-key|api-key|authorization)[\"']?\s*[:=]\s*[\"']?"
+    r"(?:bearer\s+)?))([^\"'\s,}]+)"
 )
 
 
@@ -1982,9 +2006,14 @@ def _url_credential_values(text: str) -> set[str]:
 
 
 def _secret_variants(secret: str) -> set[str]:
-    """All common textual encodings of a credential that must be redacted."""
+    """All common textual encodings of a credential that must be redacted.
+
+    Values shorter than :data:`REDACTION_MIN_SECRET_LENGTH` have no free-text
+    variants: otherwise a short value's base64/hex/reversed/rot13 form could
+    still nuke common substrings even though the plain value is excluded.
+    """
     text = str(secret)
-    if not text:
+    if len(text) < REDACTION_MIN_SECRET_LENGTH:
         return set()
     out: set[str] = {text}
     if len(text) >= 3:
@@ -1997,7 +2026,7 @@ def _secret_variants(secret: str) -> set[str]:
         try:
             raw = text.encode("utf-8", "surrogatepass")
         except UnicodeEncodeError:
-            return {v for v in out if v}
+            return {v for v in out if len(v) >= REDACTION_MIN_SECRET_LENGTH}
         b64 = base64.b64encode(raw).decode("ascii")
         b64url = base64.urlsafe_b64encode(raw).decode("ascii")
         for encoded in (b64, b64.rstrip("="), b64url, b64url.rstrip("=")):
@@ -2026,57 +2055,81 @@ def _secret_variants(secret: str) -> set[str]:
                     out.add(encoded)
         except Exception:  # noqa: BLE001
             pass
-    return {v for v in out if v}
+    return {v for v in out if len(v) >= REDACTION_MIN_SECRET_LENGTH}
 
 
 def _collect_redaction_secrets(extra: object = None) -> set[str]:
+    """Collect secrets eligible for free-text substring/variant replacement.
+
+    Values below :data:`REDACTION_MIN_SECRET_LENGTH` are intentionally omitted
+    here, whether they come from the process key, env vars, URL credentials,
+    proxy/API-base URLs, or an explicit ``extra`` argument.  They remain
+    protected by positional redaction (fields, URLs, headers, Bearer tokens).
+    """
     values: set[str] = set()
+
+    def add(value: object) -> None:
+        if not value:
+            return
+        text = value if isinstance(value, str) else str(value)
+        if len(text) >= REDACTION_MIN_SECRET_LENGTH:
+            values.add(text)
+
     if _PROCESS_API_KEY_BUF:
         try:
-            values.add(bytes(_PROCESS_API_KEY_BUF).decode("utf-8", errors="replace"))
+            add(bytes(_PROCESS_API_KEY_BUF).decode("utf-8", errors="replace"))
         except Exception:  # noqa: BLE001
             pass
     elif _PROCESS_API_KEY:
-        values.add(_PROCESS_API_KEY)
+        add(_PROCESS_API_KEY)
     try:
         for name, value in os.environ.items():
             if is_secret_env_name(name) and value:
-                values.add(value)
+                add(value)
             if name in PROXY_ENV_NAMES and value:
-                values.update(_url_credential_values(value))
+                for credential in _url_credential_values(value):
+                    add(credential)
     except Exception:  # noqa: BLE001
         pass
     try:
         api_base = os.environ.get("AGENTKIT_API_BASE")
         if api_base:
-            values.update(_url_credential_values(api_base))
+            for credential in _url_credential_values(api_base):
+                add(credential)
     except Exception:  # noqa: BLE001
         pass
     if isinstance(extra, str):
-        if extra:
-            values.add(extra)
+        add(extra)
     elif extra:
         try:
             for item in extra:
-                if item:
-                    values.add(str(item))
+                add(item)
         except TypeError:
-            if extra:
-                values.add(str(extra))
+            add(extra)
     return values
 
 
 def _redact_text_with(text: str, secrets: set[str]) -> str:
-    out = _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", text)
-    out = _QUERY_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
-    out = _HEADER_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
-    out = _BEARER_RE.sub(lambda m: m.group(1) + REDACTED, out)
+    out = text
+    # Cheap marker pre-checks avoid scanning long no-match inputs while each
+    # regex below is itself linear in the length of the text.
+    if "@" in out and "://" in out:
+        out = _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", out)
+    if "?" in out or "&" in out or "#" in out:
+        out = _QUERY_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
+    if ":" in out or "=" in out:
+        out = _HEADER_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
+    if "bearer" in out.lower():
+        out = _BEARER_RE.sub(lambda m: m.group(1) + REDACTED, out)
     variants: set[str] = set()
     for secret in secrets:
+        # _secret_variants applies the free-text length floor and converts
+        # non-string inputs to text (matching the public API's behavior).
         variants.update(_secret_variants(secret))
-    for variant in sorted(variants, key=len, reverse=True):
-        if variant and variant in out:
-            out = out.replace(variant, REDACTED)
+    # Each replacement is a single linear pass; longest-first prevents a
+    # shorter overlapping secret from leaving a suffix of a longer one behind.
+    for variant in sorted(variants, key=lambda v: (-len(v), v)):
+        out = out.replace(variant, REDACTED)
     return out
 
 
