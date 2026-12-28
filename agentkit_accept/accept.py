@@ -2140,51 +2140,141 @@ def _make_junit_capture_env(
 # Direct python -c marker wrapper
 # ---------------------------------------------------------------------------
 
-_DIRECT_RUNNER_SOURCE = '''import os
+_DIRECT_RUNNER_SOURCE = r'''import os
+import secrets
 import socket
+import subprocess
 import sys
 
 _fd = int(sys.argv[1])
-_code = sys.argv[2]
-_code_args = sys.argv[3:]
-# Match `python -c`: the current directory (not the wrapper's temp dir) is
-# sys.path[0].  Project imports must resolve exactly as in the real command.
-sys.path[0] = ""
+_opts_len = int(sys.argv[2])
+_py_opts = sys.argv[3:3 + _opts_len]
+_code = sys.argv[3 + _opts_len]
+_code_args = sys.argv[4 + _opts_len:]
+
 _sock = socket.socket(fileno=_fd)
-sys.argv = ["-c", *_code_args]
-_namespace = {
-    "__name__": "__main__",
-    "__builtins__": __builtins__,
-    "__package__": None,
-    "__spec__": None,
-}
+_worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.py")
+_token = secrets.token_hex(24).encode("ascii")
+_secret_r, _secret_w = os.pipe()
+_done_r, _done_w = os.pipe()
 try:
-    exec(compile(_code, "<string>", "exec"), _namespace, _namespace)
-except SystemExit as _exc:
-    # ``sys.exit(0)`` after assertions is the runner's own success verdict.
-    # Do not let an imported module terminate the check early: only accept
-    # SystemExit(0) raised directly by the checked snippet.
-    _tb = _exc.__traceback__
-    _files = []
-    while _tb is not None:
-        _files.append(_tb.tb_frame.f_code.co_filename)
-        _tb = _tb.tb_next
-    if _exc.code not in (None, 0) or any(
-        _name not in ("<string>", __file__) for _name in _files
-    ):
-        raise
-# A normal completion (or explicit top-level sys.exit(0)) reaches this point.
-# The parent only reveals the random success token after receiving READY.
-# os._exit() never gets here.
-_sock.sendall(b"READY\\n")
+    os.write(_secret_w, _token + b"\n")
+finally:
+    os.close(_secret_w)
+
+_argv = [
+    sys.executable,
+    *_py_opts,
+    _worker,
+    str(_secret_r),
+    str(_done_w),
+    _code,
+    *_code_args,
+]
+_proc = None
+try:
+    _proc = subprocess.Popen(
+        _argv,
+        stdin=subprocess.DEVNULL,
+        pass_fds=(_secret_r, _done_w),
+        close_fds=True,
+    )
+finally:
+    os.close(_secret_r)
+    os.close(_done_w)
+
+_ok = False
+try:
+    _rc = _proc.wait()
+    _data = b""
+    while True:
+        _chunk = os.read(_done_r, 4096)
+        if not _chunk:
+            break
+        _data += _chunk
+    _ok = _rc == 0 and _data.strip() == _token
+except Exception:
+    _ok = False
+finally:
+    os.close(_done_r)
+    if _proc is not None and _proc.poll() is None:
+        _proc.kill()
+
+if not _ok:
+    raise SystemExit(1)
+
+# The untrusted snippet has completed normally and proved it with a token it
+# could not know while running.  Only now reveal READY to the parent checker.
+_sock.sendall(b"READY\n")
 _data = b""
-while not _data.endswith(b"\\n"):
+while not _data.endswith(b"\n"):
     _chunk = _sock.recv(4096)
     if not _chunk:
         raise SystemExit(2)
     _data += _chunk
-_sock.sendall(b"DONE " + _data.strip() + b"\\n")
+_sock.sendall(b"DONE " + _data.strip() + b"\n")
 _sock.close()
+'''
+
+
+_DIRECT_WORKER_SOURCE = r'''import os
+import sys
+
+
+def _main():
+    _secret_fd = int(sys.argv[1])
+    _done_fd = int(sys.argv[2])
+    _code = sys.argv[3]
+    _code_args = sys.argv[4:]
+
+    # The completion token is delivered through a private pipe that is closed
+    # before user code starts, so it is never in argv, env, or a cwd file.
+    _token = b""
+    while True:
+        _chunk = os.read(_secret_fd, 4096)
+        if not _chunk:
+            break
+        _token += _chunk
+    os.close(_secret_fd)
+    _write = os.write
+    _close = os.close
+
+    # Match `python -c`: the current directory (not the wrapper's temp dir) is
+    # sys.path[0].  Project imports must resolve exactly as in the real command.
+    if sys.path:
+        sys.path[0] = ""
+    else:
+        sys.path.insert(0, "")
+    sys.argv = ["-c", *_code_args]
+    _namespace = {
+        "__name__": "__main__",
+        "__builtins__": __builtins__,
+        "__package__": None,
+        "__spec__": None,
+    }
+    try:
+        exec(compile(_code, "<string>", "exec"), _namespace, _namespace)
+    except SystemExit as _exc:
+        # ``sys.exit(0)`` after assertions is the snippet's own success
+        # verdict.  An imported module must not be able to terminate early.
+        _tb = _exc.__traceback__
+        _files = []
+        while _tb is not None:
+            _files.append(_tb.tb_frame.f_code.co_filename)
+            _tb = _tb.tb_next
+        if _exc.code not in (None, 0) or any(
+            _name not in ("<string>", __file__) for _name in _files
+        ):
+            raise
+    # The trusted completion proof is emitted only after every statement in
+    # the snippet returned normally (or an allowed direct sys.exit(0)).
+    # os._exit(0), an assertion failure, or any forged write never gets here.
+    _write(_done_fd, _token.strip() + b"\n")
+    _close(_done_fd)
+
+
+if __name__ == "__main__":
+    _main()
 '''
 
 
@@ -2249,6 +2339,7 @@ def _run_python_c_check(
     runner_dir = Path(tempfile.mkdtemp(prefix="agentkit-accept-direct-"))
     runner_path = runner_dir / "runner.py"
     runner_path.write_text(_DIRECT_RUNNER_SOURCE, encoding="utf-8")
+    (runner_dir / "worker.py").write_text(_DIRECT_WORKER_SOURCE, encoding="utf-8")
     token = secrets.token_hex(24)
     parent_sock, child_sock = socket.socketpair()
     state = {"ok": False}
@@ -2261,6 +2352,8 @@ def _run_python_c_check(
         *py_opts,
         str(runner_path),
         str(child_sock.fileno()),
+        str(len(py_opts)),
+        *py_opts,
         code,
         *code_args,
     ]
@@ -2373,6 +2466,41 @@ def _split_shell_segments(tokens: list[str]) -> list[list[str]]:
         segments.append(current)
     return segments
 
+
+
+
+def _split_shell_plan(tokens: list[str]) -> list[tuple[list[str], str | None]]:
+    """Split tokens into shell segments while preserving binary operators.
+
+    Parentheses are grouping only.  Each item is ``(tokens, op_after)`` where
+    ``op_after`` is one of ``&&``, ``||``, ``;``, ``|`` or ``&``.
+    """
+    plan: list[list] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in _SHELL_OPS:
+            if current:
+                op = token if token in ("&&", "||", ";", "|", "&") else None
+                plan.append([current, op])
+                current = []
+            elif token in ("&&", "||", ";", "|", "&") and plan:
+                plan[-1][1] = token
+        else:
+            current.append(token)
+    if current:
+        plan.append([current, None])
+    return [(list(segment), op) for segment, op in plan]
+
+
+def _format_shell_segment(tokens: list[str]) -> str:
+    """Reconstruct a shell command fragment from analysed tokens."""
+    pieces: list[str] = []
+    for token in tokens:
+        if token in _SHELL_OPS or _REDIR_TOKEN.match(token):
+            pieces.append(token)
+        else:
+            pieces.append(shlex.quote(token))
+    return " ".join(pieces)
 
 def _strip_redirections(tokens: list[str]) -> list[str]:
     out: list[str] = []
@@ -2724,12 +2852,15 @@ def _classify_command(
 ) -> dict:
     """Classify one shell check command.
 
-    Returns a dict with ``kind`` in ``pytest|python_c|direct|opaque|unknown``
-    and extracted pytest/python-c invocations.
+    Returns a dict with ``kind`` in
+    ``pytest|python_c|compound|direct|opaque|unknown`` and extracted
+    pytest/python-c invocations.  A command mixing a ``python -c`` segment
+    with other meaningful segments is ``compound``: each segment is executed
+    and verified independently rather than trusting the shell's final status.
     """
     tokens = _shell_tokens(cmd)
-    segments = _split_shell_segments(tokens)
-    if not segments:
+    plan = _split_shell_plan(tokens)
+    if not plan:
         return _cmd_unknown()
     invocations: list[dict] = []
     python_c_invocations: list[dict] = []
@@ -2737,8 +2868,10 @@ def _classify_command(
     unknown = False
     meaningful = 0
     current_cwd = cwd
-    for segment in segments:
-        segment = _strip_redirections(segment)
+    current_env = dict(env or {})
+    segments: list[dict] = []
+    for raw_segment, op_after in plan:
+        segment = _strip_redirections(raw_segment)
         if not segment:
             continue
         if segment[0] == "cd":
@@ -2749,11 +2882,44 @@ def _classify_command(
                 )
             else:
                 current_cwd = target
+            segments.append(
+                {
+                    "tokens": raw_segment,
+                    "op_after": op_after,
+                    "kind": "cd",
+                    "cwd": current_cwd,
+                }
+            )
             continue
         if segment[0] in ("export", "set", "unset"):
+            if segment[0] == "unset":
+                for name in segment[1:]:
+                    if not name.startswith("-"):
+                        current_env.pop(name, None)
+            else:
+                for token in segment[1:]:
+                    if _ENV_ASSIGN.match(token):
+                        key, value = token.split("=", 1)
+                        current_env[key] = _expand_env_value(value, current_env)
+            segments.append(
+                {
+                    "tokens": raw_segment,
+                    "op_after": op_after,
+                    "kind": segment[0],
+                    "cwd": current_cwd,
+                }
+            )
             continue
         meaningful += 1
-        result = _analyze_tokens(segment, env, current_cwd)
+        result = _analyze_tokens(segment, current_env, current_cwd)
+        segments.append(
+            {
+                "tokens": raw_segment,
+                "op_after": op_after,
+                "cwd": current_cwd,
+                "result": result,
+            }
+        )
         for inv in result.get("pytest", []):
             if inv.get("cwd") is None:
                 inv["cwd"] = current_cwd
@@ -2764,7 +2930,9 @@ def _classify_command(
             python_c_invocations.append(inv)
         opaque = opaque or bool(result.get("opaque"))
         unknown = unknown or bool(result.get("unknown"))
-    if invocations:
+    if python_c_invocations and (meaningful > 1 or invocations):
+        kind = "compound"
+    elif invocations:
         kind = "pytest"
     elif python_c_invocations:
         if (
@@ -2788,8 +2956,8 @@ def _classify_command(
         "python_c": python_c_invocations,
         "opaque": opaque,
         "unknown": unknown,
+        "segments": segments,
     }
-
 
 def _looks_like_pytest_command(cmd: str) -> bool:
     """Whether a check command consults pytest (through common wrappers)."""
@@ -3185,6 +3353,300 @@ def _collect_expected_tests(
     return node_ids, bool(node_ids)
 
 
+
+
+_MAX_SHELL_EXIT = frozenset({"exit", "exit_code", "exit_codes", "returncode"})
+
+
+def _run_pytest_segment_check(
+    invocation: dict,
+    segment_cmd: str,
+    checkout: Path,
+    env: dict[str, str],
+    timeout_s: float,
+    log_path: Path,
+    fmt_norm: str,
+    allow_skips: bool,
+    allow_xfails: bool,
+    collect_timeout: float,
+) -> tuple[dict, bool, bool]:
+    """Run and verify one pytest segment of a compound command."""
+    expected_ids: set[str] = set()
+    collection_ok = True
+    ids, ok = _collect_expected_tests(invocation, checkout, env, collect_timeout)
+    if not ok:
+        collection_ok = False
+    expected_ids |= ids
+    if not expected_ids:
+        collection_ok = False
+    info = {"pytest": [invocation], "python_c": []}
+    summary_suppressed = _pytest_effective_summary_suppressed(info, checkout)
+    cwd, cwd_ok = _resolve_invocation_cwd(checkout, invocation.get("cwd"))
+    if not cwd_ok:
+        return _entry_for_failure(invocation, checkout, log_path), False, True
+
+    want_report = fmt_norm not in _MAX_SHELL_EXIT and fmt_norm in (
+        "auto", "", "junit", "pytest"
+    )
+    report_channel: dict | None = None
+    report_reader: threading.Thread | None = None
+    plugin_dir: Path | None = None
+    report_nonce: str | None = None
+    report_text = ""
+    run_env = env
+    if want_report:
+        report_channel = _open_report_channel()
+        run_env, plugin_dir, report_nonce = _make_junit_capture_env(
+            env, report_channel
+        )
+        report_reader = _start_report_reader(report_channel)
+    try:
+        junit_fd = (
+            report_channel["fd"]
+            if report_channel is not None
+            and report_channel.get("kind") == "socket"
+            else None
+        )
+        entry, timed_out = _run_check(
+            segment_cmd,
+            checkout,
+            run_env,
+            timeout_s,
+            log_path,
+            junit_fd=junit_fd,
+            cwd=cwd,
+        )
+        if report_channel is not None:
+            report_text = _finish_report_channel(report_channel, report_reader)
+            report_channel = None
+    finally:
+        if report_channel is not None:
+            _finish_report_channel(report_channel, report_reader)
+        if plugin_dir is not None:
+            shutil.rmtree(plugin_dir, ignore_errors=True)
+
+    exit_failed = entry["exit_code"] is not None and entry["exit_code"] != 0
+    failed = exit_failed
+    if fmt_norm in _MAX_SHELL_EXIT:
+        pass
+    elif fmt_norm in ("junit", "pytest"):
+        try:
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+        if _pytest_evidence_failed(
+            report_text,
+            log_text,
+            report_nonce,
+            expected_ids,
+            collection_ok,
+            allow_skips,
+            allow_xfails,
+            exit_code=entry.get("exit_code"),
+            summary_suppressed=summary_suppressed,
+        ):
+            failed = True
+    elif fmt_norm not in ("auto", ""):
+        failed = True
+    else:
+        try:
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+        if _pytest_evidence_failed(
+            report_text,
+            log_text,
+            report_nonce,
+            expected_ids,
+            collection_ok,
+            allow_skips,
+            allow_xfails,
+            exit_code=entry.get("exit_code"),
+            summary_suppressed=summary_suppressed,
+        ):
+            failed = True
+    return entry, timed_out, failed
+
+
+def _run_compound_check(
+    info: dict,
+    cmd: str,
+    checkout: Path,
+    env: dict[str, str],
+    timeout_s: float,
+    logs_dir: Path,
+    index: int,
+    fmt_norm: str,
+    allow_skips: bool,
+    allow_xfails: bool,
+    collect_timeout: float,
+) -> tuple[list[dict], bool, bool]:
+    """Execute a compound check segment by segment.
+
+    Shell operators control whether a segment runs.  Every executed pytest or
+    ``python -c`` segment is independently verified, so a later fallback cannot
+    mask a failed assertion or a forged completion handshake.  A short-circuited
+    segment is not run and does not count as passing evidence.
+    """
+    segments = list(info.get("segments") or [])
+    if not segments:
+        log_path = logs_dir / f"check-{index}.log"
+        return [_entry_for_failure({"cmd": cmd}, checkout, log_path)], False, True
+
+    current_cwd = checkout
+    local_env = dict(env)
+    any_timeout = False
+    failed = False
+    executed = False
+    last_status = 0
+    total_duration = 0.0
+    last_log: Path | None = None
+    prev_op: str | None = None
+
+    for seg_index, segment in enumerate(segments):
+        op_before = prev_op
+        prev_op = segment.get("op_after")
+        if op_before in ("|", "&"):
+            failed = True
+            break
+        should_run = True
+        if op_before == "&&":
+            should_run = last_status == 0
+        elif op_before == "||":
+            should_run = last_status != 0
+        if not should_run:
+            continue
+
+        tokens = list(segment.get("tokens") or [])
+        if not tokens:
+            continue
+        kind = segment.get("kind")
+        if kind == "cd":
+            target = tokens[1] if len(tokens) > 1 else "."
+            candidate = Path(target) if os.path.isabs(target) else current_cwd / target
+            try:
+                current_cwd = candidate.resolve()
+                last_status = 0 if current_cwd.is_dir() else 1
+            except OSError:
+                last_status = 1
+            executed = True
+            continue
+        if kind in ("export", "set", "unset"):
+            if kind == "unset":
+                for name in tokens[1:]:
+                    if not name.startswith("-"):
+                        local_env.pop(name, None)
+            else:
+                for token in tokens[1:]:
+                    if _ENV_ASSIGN.match(token):
+                        key, value = token.split("=", 1)
+                        local_env[key] = _expand_env_value(value, local_env)
+            last_status = 0
+            executed = True
+            continue
+
+        result = segment.get("result") or _analyze_tokens(
+            tokens, local_env, str(current_cwd)
+        )
+        seg_kind = result.get("kind")
+        log_path = logs_dir / f"check-{index}-seg-{seg_index}.log"
+        last_log = log_path
+        seg_cmd = _format_shell_segment(tokens)
+        timed_out = False
+        seg_failed = False
+
+        if seg_kind == "pytest":
+            invocations = result.get("pytest") or []
+            if len(invocations) != 1:
+                entry = _entry_for_failure({"cmd": seg_cmd}, checkout, log_path)
+                seg_failed = True
+            else:
+                invocation = dict(invocations[0])
+                if invocation.get("cwd") is None:
+                    invocation["cwd"] = str(current_cwd)
+                entry, timed_out, seg_failed = _run_pytest_segment_check(
+                    invocation,
+                    seg_cmd,
+                    checkout,
+                    local_env,
+                    timeout_s,
+                    log_path,
+                    fmt_norm,
+                    allow_skips,
+                    allow_xfails,
+                    collect_timeout,
+                )
+        elif seg_kind == "python_c":
+            invocations = result.get("python_c") or []
+            if len(invocations) != 1:
+                entry = _entry_for_failure({"cmd": seg_cmd}, checkout, log_path)
+                seg_failed = True
+            else:
+                invocation = dict(invocations[0])
+                invocation["cmd"] = seg_cmd
+                entry, timed_out, marker_ok = _run_python_c_check(
+                    invocation, checkout, local_env, timeout_s, log_path
+                )
+                exit_failed = (
+                    entry["exit_code"] is not None and entry["exit_code"] != 0
+                )
+                if fmt_norm in _MAX_SHELL_EXIT:
+                    seg_failed = exit_failed
+                else:
+                    seg_failed = exit_failed or not marker_ok
+        elif seg_kind == "direct":
+            entry, timed_out = _run_check(
+                seg_cmd,
+                checkout,
+                local_env,
+                timeout_s,
+                log_path,
+                cwd=current_cwd,
+            )
+            # A direct command's exit status participates in shell chaining;
+            # only the chain's final status or assertion segments decide.
+            seg_failed = False
+        else:
+            entry, timed_out = _run_check(
+                seg_cmd,
+                checkout,
+                local_env,
+                timeout_s,
+                log_path,
+                cwd=current_cwd,
+            )
+            exit_failed = (
+                entry["exit_code"] is not None and entry["exit_code"] != 0
+            )
+            seg_failed = exit_failed if fmt_norm in _MAX_SHELL_EXIT else True
+
+        executed = True
+        total_duration += float(entry.get("duration_s") or 0.0)
+        last_status = (
+            1 if entry.get("exit_code") is None else int(entry["exit_code"])
+        )
+        any_timeout = any_timeout or timed_out
+        failed = failed or seg_failed
+        if timed_out:
+            failed = True
+            break
+
+    if not executed or last_status != 0:
+        failed = True
+    if last_log is None:
+        last_log = logs_dir / f"check-{index}.log"
+        try:
+            last_log.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+    final_entry = {
+        "cmd": cmd,
+        "exit_code": None if any_timeout else last_status,
+        "duration_s": total_duration,
+        "log_path": str(last_log),
+    }
+    return [final_entry], any_timeout, failed
+
 def _run_check(
     cmd: str,
     checkout: Path,
@@ -3193,6 +3655,7 @@ def _run_check(
     log_path: Path,
     *,
     junit_fd: int | None = None,
+    cwd: Path | None = None,
 ) -> tuple[dict, bool]:
     """Run one check command; return its verdict entry and timeout flag.
 
@@ -3211,7 +3674,7 @@ def _run_check(
         proc = subprocess.Popen(
             cmd,
             shell=True,
-            cwd=str(checkout),
+            cwd=str(cwd if cwd is not None else checkout),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
@@ -3483,6 +3946,25 @@ def verify(
                 summary_suppressed = _pytest_effective_summary_suppressed(info, checkout)
                 kind = info["kind"]
                 fmt_norm = (fmt or "").strip().lower()
+
+                if kind == "compound":
+                    entries, compound_timeout, compound_failed = _run_compound_check(
+                        info,
+                        cmd,
+                        checkout,
+                        env,
+                        timeout,
+                        logs_dir,
+                        index,
+                        fmt_norm,
+                        skips_allowed,
+                        xfails_allowed,
+                        collect_timeout,
+                    )
+                    check_results.extend(entries)
+                    any_timeout = any_timeout or compound_timeout
+                    any_failed = any_failed or compound_failed
+                    continue
 
                 expected_ids: set[str] = set()
                 collection_ok = True
