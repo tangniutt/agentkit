@@ -372,23 +372,38 @@ def invoke_supervisor(
     """
     _reap_detached_supervisors()
     try:
-        cmd = [
-            sys.executable,
-            "-m",
-            "agentkit",
-            "supervise",
-            "--once",
-            "--runs-dir",
-            str(store.runs_dir),
-        ]
-        read_fd = api_key_fd if api_key_fd is not None else st.make_secret_pipe(api_key)
+        # Issue #73: refuse the credential handoff by default when no true
+        # cross-UID isolation exists and the operator has not explicitly
+        # opted in.  The supervisor still runs to drain events and execute
+        # sealed checks; it simply cannot launch credentialed follow-up runs.
+        allowed = st.key_handoff_allowed()
+        if not allowed:
+            if api_key_fd is not None:
+                try:
+                    os.close(api_key_fd)
+                except OSError:
+                    pass
+                api_key_fd = None
+            api_key = None
+            read_fd = None
+        else:
+            read_fd = api_key_fd if api_key_fd is not None else st.make_secret_pipe(api_key)
+        cmd = st.isolated_python_command(
+            "agentkit.cli:main",
+            [
+                "supervise",
+                "--once",
+                "--runs-dir",
+                str(store.runs_dir),
+            ],
+        )
         if read_fd is not None:
             cmd += ["--api-key-fd", str(read_fd)]
         proc: subprocess.Popen | None = None
         try:
             proc = subprocess.Popen(
                 cmd,
-                cwd=str(st.next_dir_of_package()),
+                cwd="/",
                 env=_supervisor_subprocess_env(env),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -838,7 +853,31 @@ def _run_sealed_check(
             watch_r, watch_w = os.pipe()
         except OSError:
             return False, SEALED_CHECK_FAILED_REASON, None
-        bridge_cmd = [sys.executable, "-c", bridge_code, str(watch_r), *cmd]
+        # -I -S: the bridge is stdlib-only and must not import sitecustomize,
+        # usercustomize or .pth files from worker-writable paths (issue #73).
+        # When bubblewrap is available, the *bridge* runs inside the sandbox
+        # and spawns the sealed command as its child: the check's parent is
+        # then the clean bridge (readable minimal env, no key), while the
+        # command itself cannot write source/package dirs.  The bridge and
+        # bwrap stay in the same process group for timeout cleanup.
+        bridge_cmd = [sys.executable, "-I", "-S", "-c", bridge_code, str(watch_r), *cmd]
+        try:
+            brief = read_json(run_dir / "brief.json") or {}
+            ro_paths = [
+                str(brief.get("repo") or ""),
+                str(st.next_dir_of_package()),
+                str(st.next_dir_of_package() / "vendor"),
+                *st._site_package_dirs(),
+            ]
+            git_rw = st.git_metadata_write_paths(brief.get("worktree"))
+            bridge_cmd = st.sandbox_command(
+                bridge_cmd,
+                read_write_paths=[str(cwd), str(run_dir), str(store.runs_dir)],
+                read_only_paths=ro_paths,
+                read_write_overrides=git_rw,
+            )
+        except Exception:  # noqa: BLE001 - fall back to the unwrapped bridge
+            bridge_cmd = [sys.executable, "-I", "-S", "-c", bridge_code, str(watch_r), *cmd]
         try:
             proc = subprocess.Popen(
                 bridge_cmd,
@@ -2563,13 +2602,24 @@ def supervise_once(
     ``EnvError`` for the CLI to format); 2 is handled by argparse usage errors.
     """
     store.ensure()
-    # A user-invoked ``supervise --once`` may carry the key in its own env; hold
-    # it in memory (never forward it in a child env) so restarts/queued runs
-    # spawned from here can still reach the model.
-    if not st.get_process_api_key():
-        st.set_process_api_key(
-            os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        )
+    # A user-invoked ``supervise --once`` may carry the key in its own env.
+    # Holding it is allowed only under true isolation or explicit opt-in
+    # (issue #73); otherwise the credential is refused and the supervisor
+    # continues keyless.  The refusal is reported in the JSON summary.
+    key_present = bool(st.get_process_api_key()) or bool(
+        os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    )
+    key_handoff = None
+    if key_present:
+        if st.key_handoff_allowed():
+            if not st.get_process_api_key():
+                st.set_process_api_key(
+                    os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+                )
+            key_handoff = "accepted"
+        else:
+            st.clear_process_api_key()
+            key_handoff = "refused_no_isolation"
     st.harden_if_credentials()
     if inbox:
         inbox_dir = Path(inbox).expanduser().resolve()
@@ -2650,4 +2700,6 @@ def supervise_once(
             + shlex.quote(str(store.runs_dir))
         ),
     }
+    if key_handoff is not None:
+        summary["key_handoff"] = key_handoff
     return summary, (1 if errors else 0)

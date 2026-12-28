@@ -1,15 +1,83 @@
 # Security principles
 
-## Secrets never reach the worker
+## Credential handling (what is and is not guaranteed)
 
-- The model API key is captured before launch, then the worker
-  environment is scrubbed: every `*_API_KEY`, `*_TOKEN`, `*_SECRET`
-  variable is removed from what worker bash can see.
-- No secrets in code, tests, logs, or docs. Status output carries
-  paths and diffstats only, never worker free text that could echo a
-  credential back to the manager.
-- The tool holds no accounts and does no telemetry, account rotation,
-  or limit bypass.
+AgentKit's model client runs inside the worker process, so the worker
+process necessarily holds the API key in memory while the agent loop is
+running. The guarantee is narrower than "the worker never sees the key":
+**worker bash commands and managed artifacts do not receive the key, and the
+key is not readable through same-UID `/proc` after finalization.**
+
+- The key is captured before launch, delivered only over an inherited pipe
+  fd (never argv or child environment), held in a mutable `bytearray`, and
+  overwritten with zeroes when the run finishes. The pipe fd is closed once
+  used; the worker never restores `PR_SET_DUMPABLE=1`.
+- Worker bash children get a strict whitelist environment. Secret-looking
+  names (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, cloud/DB credentials) are
+  dropped; `AGENTKIT_API_BASE` and proxy URLs are stripped of userinfo and
+  credential query parameters before entering the worker.
+- Proxy and CA variables (`HTTP(S)_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`,
+  `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and lowercase
+  proxy spellings) are allowlisted so proxied model endpoints work; embedded
+  proxy credentials are stripped.
+- Redaction is a backstop only: it covers plain, URL-encoded, base64 and hex
+  representations of the key plus URL credentials in persisted run files. It
+  is not a substitute for isolation and does not attempt every possible
+  encoding.
+- Worker descendants (including double-fork/`setsid` survivors) are adopted
+  through Linux child-subreaper support and SIGKILLed before terminal status
+  is published. The worker's `/proc/<pid>/mem` and `/proc/<pid>/environ`
+  remain non-dumpable for its entire lifetime.
+- Where the unprivileged probe finds working bubblewrap, untrusted worker
+  bash commands and manager-sealed checks run inside it: `/` is read-only,
+  source/package/site-packages (and repo `.git` hooks/config) are read-only
+  even below `/tmp`, and only the worktree, run dir and tmp paths are
+  writable. This is filesystem confinement and user/IPC/UTS namespaces, not
+  a UID change.
+- No secrets in code, tests, logs, or docs. Status output carries paths and
+  diffstats only. The tool holds no accounts and does no telemetry, account
+  rotation, or limit bypass.
+
+## Residual risk and explicit opt-in
+
+The feasibility probe in this environment found unprivileged user namespaces
+(`unshare -Ur`), bubblewrap present, nsjail absent, and no `newuidmap`/subuid
+helper; an unprivileged bubblewrap namespace preserves the caller's host UID
+and cannot mount a fresh `/proc` here. Bubblewrap is still used for worker
+command and sealed-check filesystem confinement, but **true cross-UID
+isolation is not available by default.** The worker runtime process itself
+must stay outside the bwrap mount namespace so its supervisor hook can create
+follow-up worktrees. Consequences:
+
+- Any same-UID process can still read files the user can read, and code
+  running as the same UID can modify user-writable installation paths. A
+  malicious worker with a pre-existing write capability is not fully
+  contained by AgentKit alone; use a dedicated UID, container, or host-level
+  sandbox for hostile repositories.
+- The manager/CLI process has a brief interpreter-startup window after
+  `exec` before Python code can set `PR_SET_DUMPABLE=0`. An already-running
+  same-UID attacker can read the inherited environment during that window.
+  Likewise, an externally invoked key-bearing `agentkit` CLI started with a
+  poisoned `PYTHONPATH`/cwd can execute `sitecustomize` before the package
+  is imported; agentkit cannot retroactively control the parent user's
+  interpreter flags. Do not export `AGENTKIT_API_KEY` in a long-lived shell
+  shared with untrusted processes and do not launch the CLI with an
+  attacker-writable `PYTHONPATH`; prefer a dedicated environment or secret
+  fd. Agentkit-spawned key-holding processes use `python -I -S` with an
+  explicit sys.path and clear cwd/PYTHONPATH.
+- Supervisor and key-holding Python subprocesses are started with `-I -S`,
+  an explicit trusted `sys.path`, no `PYTHONPATH` and a cwd outside the
+  worktree, so `sitecustomize.py`, `usercustomize.py`, `.pth` files and cwd
+  import poisoning from worker-writable paths are not imported.
+- Handing the API key to a supervisor (automatic retry/queue chaining) is
+  **refused by default** when no true UID isolation is available. The
+  supervisor still drains events and runs sealed checks, but it cannot pass a
+  credential to follow-up runs. Operators who accept the same-UID residual
+  risk can explicitly opt in with `AGENTKIT_ALLOW_UNISOLATED_KEY=1` (or
+  `agentkit supervise --once --allow-unisolated-key`). This opt-in is never
+  enabled implicitly.
+- `agentkit doctor` reports the measured probe result and the residual-risk
+  warning. It does not print credential values.
 
 ## Isolation
 
@@ -20,7 +88,8 @@
 - Docker runs are killed with their container; no orphan containers.
 - Local worker commands run in a per-command session; agentkit reaps that
   session after each command and on cancel/wall-kill, so `nohup`/`&`
-  background processes do not survive run end.
+  background processes do not survive run end. Worker subreaper cleanup kills
+  escaped `setsid` descendants before terminal status is published.
 
 ## Acceptance cannot be gamed by editing tests
 

@@ -182,6 +182,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     sv = sub.add_parser("supervise", help="run deterministic duty actions once")
     sv.add_argument("--once", action="store_true", help="drain pending terminal events and exit")
+    sv.add_argument(
+        "--allow-unisolated-key",
+        action="store_true",
+        help=(
+            "explicitly allow holding the API key without UID/sandbox isolation "
+            "(same-UID residual risk; also AGENTKIT_ALLOW_UNISOLATED_KEY=1)"
+        ),
+    )
+    sv.add_argument(
+        "--key-handoff-refused",
+        dest="key_handoff_refused",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     sv.add_argument("--runs-dir", default=None)
     sv.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
     # Private inherited pipe fd carrying the API key (never an env var/argv value).
@@ -380,35 +394,34 @@ def cmd_run_list(ns) -> int:
 
 
 def _supervise_clean_intermediate(ns, store: RunStore) -> int:
-    """Replace this CLI process with a clean-env ``supervise --once`` (issue #63).
+    """Replace this CLI process with a clean, isolated ``supervise --once``.
 
-    A user-invoked ``agentkit supervise`` may carry AGENTKIT_API_KEY in its
-    process environment.  Spawning a clean child with ``subprocess.run`` left
-    the key-holding outer CLI alive while sealed checks ran, so a sealed check
-    could read ``/proc/<grandparent>/environ``.  ``os.execve`` replaces this
-    process image in place: there is no key-holding parent, and the key needed
-    for any later restart/chain action travels over a private pipe fd.
+    Issue #63: ``os.execve`` avoids a key-holding parent above sealed checks.
+    Issue #73: the replacement interpreter is started with ``-I -S`` and an
+    explicit sys.path, never inheriting PYTHONPATH/cwd/sitecustomize from a
+    worker-writable directory; and the key is only passed over a private fd
+    when key_handoff_allowed() permits it (true isolation or explicit opt-in).
     """
     key = (
         st.get_process_api_key()
         or os.environ.get("AGENTKIT_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
     )
-    cmd = [
-        sys.executable,
-        "-m",
-        "agentkit",
-        "supervise",
-        "--once",
-        "--runs-dir",
-        str(store.runs_dir),
-    ]
+    refused = bool(key) and not st.key_handoff_allowed()
+    if not st.key_handoff_allowed():
+        st.clear_process_api_key()
+        key = None
+    args = ["supervise", "--once", "--runs-dir", str(store.runs_dir)]
+    if refused:
+        args.append("--key-handoff-refused")
     inbox = getattr(ns, "inbox", None)
     if inbox:
-        cmd += ["--inbox", str(inbox)]
-    read_fd = st.make_secret_pipe(key)
+        args += ["--inbox", str(inbox)]
+    if getattr(ns, "allow_unisolated_key", False):
+        args.append("--allow-unisolated-key")
+    cmd = st.isolated_python_command("agentkit.cli:main", args)
+    read_fd = st.make_secret_pipe(key) if key else None
     if read_fd is not None:
-        # os.execve preserves only inheritable fds.
         try:
             os.set_inheritable(read_fd, True)
         except OSError:
@@ -421,7 +434,7 @@ def _supervise_clean_intermediate(ns, store: RunStore) -> int:
     except Exception:  # noqa: BLE001 - captured stream without fileno
         pass
     try:
-        os.chdir(str(st.next_dir_of_package()))
+        os.chdir("/")
         os.execve(sys.executable, cmd, env)
     except OSError as e:
         if read_fd is not None:
@@ -439,18 +452,37 @@ def cmd_supervise(ns) -> int:
     # Key handed over by a worker/daemon over a private pipe fd (issue #58).
     # Validate before reading: fd 1 used to be read+closed, swallowing stdout,
     # and huge ints raised OverflowError (issue #65).
+    if getattr(ns, "allow_unisolated_key", False):
+        os.environ[st.UNISOLATED_KEY_OPT_IN_ENV] = "1"
     fd = getattr(ns, "api_key_fd", None)
     if fd is not None and not st.secret_fd_ready(fd):
         raise UsageError("--api-key-fd must be an open inherited pipe fd >= 3")
+    env_key_present = bool(
+        os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    )
+    had_key = bool(fd is not None or st.get_process_api_key() or env_key_present)
+    # Refuse to even read the credential from the handoff fd when no true
+    # isolation is available and the operator has not opted in.
+    refused = bool(had_key and not st.key_handoff_allowed())
+    if fd is not None and not st.key_handoff_allowed():
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        fd = None
     api_key = st.read_secret_fd(fd)
     if api_key:
         st.set_process_api_key(api_key)
+    elif not st.key_handoff_allowed():
+        st.clear_process_api_key()
     store = _store(ns)
     if not api_key and st.env_needs_scrub():
         # This process still carries credentials (or non-whitelisted env);
         # replace it with a clean-env supervisor before any sealed check runs.
         return _supervise_clean_intermediate(ns, store)
     out, rc = supervisor.supervise_once(store, inbox=getattr(ns, "inbox", None))
+    if refused or getattr(ns, "key_handoff_refused", False):
+        out["key_handoff"] = "refused_no_isolation"
     emit(out)
     return rc
 
@@ -533,15 +565,15 @@ def cmd_doctor(ns) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    # Remember any user-supplied credential in memory only (never passed on in
-    # a child environment) so-duty hooks launched from this process can hand it
-    # over a private fd.
+    # First thing: disable same-UID /proc access before parsing or dispatching.
+    # (agentkit/__init__.py also does a lighter check at package import, before
+    # the heavier CLI modules load.)
     if not st.get_process_api_key():
         st.set_process_api_key(
             os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
         )
     st.harden_if_credentials()
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)
