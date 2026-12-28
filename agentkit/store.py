@@ -30,7 +30,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -884,18 +884,41 @@ SEALED_ENV_ALLOWLIST = (
     "LOGNAME",
     "SHELL",
     "TERM",
-    "PYTHONPATH",
+)
+
+# Model/network variables needed by the in-worker model client.  They are
+# explicitly allowlisted (issue #73 regression: dropping them made proxied
+# endpoints fail with model_error) and credentials embedded in proxy URLs are
+# stripped before they can reach worker bash.
+PROXY_ENV_NAMES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+CERT_ENV_NAMES = (
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
 )
 
 # Worker/supervisor/guardian environment: the sealed-check whitelist plus the
 # small, non-secret runtime configuration those agentkit processes need.
 # Everything else (including arbitrary cloud/DB credentials that do not match
-# the old *_API_KEY blacklist) is dropped.
+# the old *_API_KEY blacklist) is dropped.  PYTHONPATH is deliberately absent:
+# internal Python children are launched with -I -S and explicit sys.path
+# entries, and inherited PYTHONPATH entries are never forwarded.
 WORKER_ENV_ALLOWLIST = tuple(
     dict.fromkeys(
         (
             *SEALED_ENV_ALLOWLIST,
-            "PYTHONPATH",
+            *PROXY_ENV_NAMES,
+            *CERT_ENV_NAMES,
             "MSWEA_SILENT_STARTUP",
             "MSWEA_COST_TRACKING",
             "MSWEA_DOCKER_EXECUTABLE",
@@ -909,14 +932,23 @@ WORKER_ENV_ALLOWLIST = tuple(
             "AGENTKIT_DOCKER_CWD",
             "AGENTKIT_ENVIRONMENT",
             "AGENTKIT_ENVIRONMENT_CLASS",
+            # Explicit opt-in for handing a credential to a supervisor when
+            # no UID/sandbox isolation is available (issue #73).  This is
+            # never set by agentkit itself.
+            "AGENTKIT_ALLOW_UNISOLATED_KEY",
         )
     )
 )
 
-# In-process API key holder. Set from an inherited pipe fd (or the process's
-# own environment for user-invoked CLI commands). Never written to disk and
-# never copied into a child's environment.
+# In-process API key holder.  The canonical copy is a mutable bytearray so it
+# can be overwritten with zeroes when no longer needed (issue #73).  Set from an
+# inherited pipe fd (or the process's own environment for user-invoked CLI
+# commands).  Never written to disk and never copied into a child's environment.
+_PROCESS_API_KEY_BUF: bytearray | None = None
+# Retained for backwards compatibility with code/tests that looked for the
+# attribute; production code reads _PROCESS_API_KEY_BUF.
 _PROCESS_API_KEY: str | None = None
+UNISOLATED_KEY_OPT_IN_ENV = "AGENTKIT_ALLOW_UNISOLATED_KEY"
 
 
 def is_secret_env_name(name: object) -> bool:
@@ -944,8 +976,15 @@ def disable_dumpable() -> bool:
 
 
 def restore_dumpable() -> bool:
-    """Restore PR_SET_DUMPABLE=1 after a worker has dropped its credential."""
-    return _linux_prctl(PR_SET_DUMPABLE, 1)
+    """Retained name for compatibility; intentionally does not restore.
+
+    Issue #73: a worker may still have key material in allocator arenas and a
+    preloaded supervisor pipe fd while the terminal transition is published.
+    Re-enabling same-UID /proc access at that point turned every later reader
+    into a credential exfiltration path.  Hardening is monotonic for the
+    lifetime of a key-holding process.
+    """
+    return False
 
 
 def get_dumpable() -> int | None:
@@ -958,6 +997,88 @@ def get_dumpable() -> int | None:
         return value if value in (0, 1, 2) else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def set_child_subreaper(enabled: bool = True) -> bool:
+    """Make this process adopt orphaned descendants (Linux PR_SET_CHILD_SUBREAPER).
+
+    A worker command can double-fork and call setsid(), which escapes both the
+    command's process group and the worker's session.  Making the worker a
+    child subreaper guarantees those orphaned processes are reparented to the
+    worker so they can be found and SIGKILLed before terminal status is
+    published (issue #73).
+    """
+    return _linux_prctl(36, 1 if enabled else 0)  # PR_SET_CHILD_SUBREAPER = 36
+
+
+def zero_secret_buffer(buf: bytearray | None) -> None:
+    """Overwrite a mutable secret buffer in place, then clear it."""
+    if not isinstance(buf, bytearray):
+        return
+    for index in range(len(buf)):
+        buf[index] = 0
+    buf.clear()
+
+
+def _strip_url_userinfo(value: str) -> str:
+    """Remove ``user:pass@`` userinfo from a URL without changing other parts."""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return _URL_USERINFO_RE.sub(r"\1", value)
+    if not parts.scheme or not parts.netloc:
+        return value
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _strip_url_credentials(value: str, *, drop_fragment: bool = True) -> str:
+    """Return *value* with userinfo and credential query parameters removed.
+
+    Used before AGENTKIT_API_BASE / proxy variables cross into a worker
+    process (issue #73 items 3 and 4).  Non-credential query parameters are
+    preserved; malformed values still have obvious userinfo text stripped.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        cleaned = _URL_USERINFO_RE.sub(r"\1", value)
+        return cleaned.split("#", 1)[0] if drop_fragment else cleaned
+    if not parts.scheme or not parts.netloc:
+        # Could be a bare host:port or an invalid URL with userinfo text.
+        cleaned = _URL_USERINFO_RE.sub(r"\1", value)
+        return cleaned.split("#", 1)[0] if drop_fragment else cleaned
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    query_pairs = [
+        (key, val)
+        for key, val in parse_qsl(parts.query, keep_blank_values=True)
+        if not _is_credential_param(key)
+    ]
+    query = urlencode(query_pairs, doseq=True) if query_pairs else ""
+    fragment = "" if drop_fragment else parts.fragment
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def sanitize_api_base(value: str) -> str:
+    """Strip embedded credentials/fragments from AGENTKIT_API_BASE."""
+    return _strip_url_credentials(value, drop_fragment=True)
+
+
+def sanitize_proxy_url(value: str) -> str:
+    """Strip embedded proxy credentials; keep scheme/host/port for model calls."""
+    return _strip_url_credentials(value, drop_fragment=True)
+
+
+def _url_has_userinfo(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parts = urlsplit(value)
+        return bool(parts.username or parts.password)
+    except ValueError:
+        return False
 
 
 def _api_base_has_credentials(value: object) -> bool:
@@ -975,6 +1096,14 @@ def _api_base_has_credentials(value: object) -> bool:
     return False
 
 
+def _proxy_env_has_credentials(name: str, value: object) -> bool:
+    if name not in PROXY_ENV_NAMES:
+        return False
+    if _url_has_userinfo(value):
+        return True
+    return False
+
+
 def env_needs_scrub(base: dict[str, str] | None = None) -> bool:
     """True when *base* carries credentials or vars outside the worker whitelist."""
     src = os.environ if base is None else base
@@ -986,6 +1115,8 @@ def env_needs_scrub(base: dict[str, str] | None = None) -> bool:
             return True
         if name == "AGENTKIT_API_BASE" and _api_base_has_credentials(value):
             return True
+        if _proxy_env_has_credentials(name, value):
+            return True
     return False
 
 
@@ -996,25 +1127,65 @@ def scrub_secret_env(base: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def minimal_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """Minimal whitelist environment for sealed checks (no secrets, no AGENTKIT_*)."""
+    """Minimal whitelist environment for sealed checks (no secrets, no AGENTKIT_*).
+
+    PYTHONPATH is intentionally not forwarded: manager-sealed checks must not
+    inherit worker-writable import paths (issue #73).
+    """
     src = os.environ if base is None else base
     return {k: v for k, v in src.items() if k in SEALED_ENV_ALLOWLIST}
 
 
-def set_process_api_key(key: str | None) -> None:
-    global _PROCESS_API_KEY
-    _PROCESS_API_KEY = key or None
-    if _PROCESS_API_KEY:
-        disable_dumpable()
+def set_process_api_key(key: str | bytes | bytearray | None) -> None:
+    """Hold a credential only in a zeroable bytearray and disable dumpability."""
+    global _PROCESS_API_KEY, _PROCESS_API_KEY_BUF
+    zero_secret_buffer(_PROCESS_API_KEY_BUF)
+    _PROCESS_API_KEY_BUF = None
+    _PROCESS_API_KEY = None
+    if not key:
+        return
+    if isinstance(key, bytearray):
+        buf = bytearray(key)
+    elif isinstance(key, bytes):
+        buf = bytearray(key)
+    else:
+        buf = bytearray(str(key).encode("utf-8"))
+    _PROCESS_API_KEY_BUF = buf
+    disable_dumpable()
 
 
 def get_process_api_key() -> str | None:
-    return _PROCESS_API_KEY
+    """Return a temporary string view of the in-memory credential.
+
+    Callers should not retain the returned value; the canonical copy is the
+    bytearray returned by :func:`process_api_key_bytes`, which
+    :func:`clear_process_api_key` overwrites with zeroes.
+    """
+    buf = _PROCESS_API_KEY_BUF
+    if not buf:
+        return None
+    try:
+        return bytes(buf).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def process_api_key_bytes() -> bytearray | None:
+    """Return the canonical mutable key buffer (for in-process model clients)."""
+    return _PROCESS_API_KEY_BUF
+
+
+def clear_process_api_key() -> None:
+    """Overwrite and drop the in-process credential.  Never restores dumpable."""
+    global _PROCESS_API_KEY, _PROCESS_API_KEY_BUF
+    zero_secret_buffer(_PROCESS_API_KEY_BUF)
+    _PROCESS_API_KEY_BUF = None
+    _PROCESS_API_KEY = None
 
 
 def harden_if_credentials() -> bool:
     """Set dumpable=0 when this process has any credential in env/memory."""
-    has = bool(_PROCESS_API_KEY)
+    has = bool(_PROCESS_API_KEY_BUF)
     if not has:
         try:
             has = any(
@@ -1026,6 +1197,14 @@ def harden_if_credentials() -> bool:
     if not has:
         try:
             has = _api_base_has_credentials(os.environ.get("AGENTKIT_API_BASE"))
+        except Exception:  # noqa: BLE001
+            has = False
+    if not has:
+        try:
+            has = any(
+                _proxy_env_has_credentials(name, value)
+                for name, value in os.environ.items()
+            )
         except Exception:  # noqa: BLE001
             has = False
     if has:
@@ -1071,33 +1250,59 @@ def read_secret_fd(fd: int | None) -> str | None:
         return None
     if not secret_fd_ready(fd_int):
         return None
+    buf = bytearray()
     try:
-        chunks: list[bytes] = []
         while True:
             chunk = os.read(fd_int, 4096)
             if not chunk:
                 break
-            chunks.append(chunk)
-        data = b"".join(chunks).decode("utf-8", errors="replace")
+            buf.extend(chunk)
+        data = bytes(buf).decode("utf-8", errors="replace")
         return data or None
     except (OSError, OverflowError, ValueError):
         return None
     finally:
+        zero_secret_buffer(buf)
         try:
             os.close(fd_int)
         except (OSError, OverflowError, ValueError):
             pass
 
 
-def make_secret_pipe(secret: str | None) -> int | None:
-    """Create a pipe pre-loaded with *secret*; return the read fd for pass_fds."""
+def make_secret_pipe(secret: str | bytes | bytearray | None) -> int | None:
+    """Create a pipe pre-loaded with *secret*; return the read fd for pass_fds.
+
+    The temporary bytearray used to write the secret is overwritten with zeroes
+    immediately after the write (issue #73).  The kernel pipe contents are only
+    readable by the intended child inheriting the fd, and the fd is closed in
+    the parent as soon as the child is spawned.
+    """
     if not secret:
         return None
+    if isinstance(secret, bytearray):
+        buf = bytearray(secret)
+    elif isinstance(secret, bytes):
+        buf = bytearray(secret)
+    else:
+        buf = bytearray(str(secret).encode("utf-8"))
     read_fd, write_fd = os.pipe()
+    view = None
     try:
-        os.write(write_fd, str(secret).encode("utf-8"))
+        view = memoryview(buf)
+        written = 0
+        while written < len(view):
+            written += os.write(write_fd, view[written:])
     finally:
-        os.close(write_fd)
+        if view is not None:
+            try:
+                view.release()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            os.close(write_fd)
+        except OSError:
+            pass
+        zero_secret_buffer(buf)
     return read_fd
 
 
@@ -1139,8 +1344,13 @@ def worker_env(
 
     Only names in ``WORKER_ENV_ALLOWLIST`` (plus an explicit per-run
     ``extra_allow`` set for opted-in Docker forward_env names) are copied.
-    Secret-looking names are always dropped even if explicitly listed.  The
-    package root and vendor dir are prepended to PYTHONPATH.
+    Secret-looking names are always dropped even if explicitly listed.
+
+    PYTHONPATH is deliberately never copied or synthesized here: key-holding
+    outliers are started with ``python -I -S`` and an explicit, trusted
+    ``sys.path`` bootstrap (issue #73).  Credentials embedded in
+    ``AGENTKIT_API_BASE`` or proxy URLs are stripped before the environment is
+    handed to a worker.
     """
     src = os.environ if base is None else base
     allowed = set(WORKER_ENV_ALLOWLIST)
@@ -1151,16 +1361,422 @@ def worker_env(
         for k, v in src.items()
         if k in allowed and not is_secret_env_name(k)
     }
-    nxt = str(next_dir_of_package())
-    vendor = str(next_dir_of_package() / "vendor")
-    parts = [nxt, vendor]
-    existing = env.get("PYTHONPATH", "")
-    if existing:
-        parts.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(parts)
+    if "AGENTKIT_API_BASE" in env:
+        env["AGENTKIT_API_BASE"] = sanitize_api_base(env["AGENTKIT_API_BASE"])
+    for name in PROXY_ENV_NAMES:
+        if name in env:
+            env[name] = sanitize_proxy_url(env[name])
     env["MSWEA_SILENT_STARTUP"] = "1"
     env.setdefault("MSWEA_COST_TRACKING", "ignore_errors")
     return env
+
+
+def _site_package_dirs() -> list[str]:
+    """Return this interpreter's purelib/platlib directories (no .pth processing).
+
+    Under ``python -I -S`` sys.prefix can fall back to the base interpreter
+    (e.g. ``/usr``) even when ``sys.executable`` is a virtualenv symlink.  The
+    manager normally runs with site enabled, but a key-holding supervisor also
+    needs to spawn workers after a retry; deriving the venv directory from
+    ``sys.executable`` keeps the venv dependencies importable without loading
+    site/.pth files.
+    """
+    out: list[str] = []
+    try:
+        import sysconfig
+
+        paths = sysconfig.get_paths()
+        for key in ("purelib", "platlib"):
+            value = paths.get(key)
+            if value and Path(value).is_dir() and value not in out:
+                out.append(value)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        exe = Path(sys.executable).resolve()
+        # Do not resolve the symlink away from the virtualenv bin directory.
+        raw_exe = Path(sys.executable).absolute()
+        prefixes = [raw_exe.parent.parent]
+        if exe.parent.parent not in prefixes:
+            prefixes.append(exe.parent.parent)
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        for prefix in prefixes:
+            for rel in (Path("lib") / version / "site-packages", Path("lib64") / version / "site-packages"):
+                cand = prefix / rel
+                if cand.is_dir() and str(cand) not in out:
+                    out.append(str(cand))
+    except Exception:  # noqa: BLE001
+        pass
+    # Also include any site-packages dir already on sys.path (normal mode).
+    for entry in sys.path:
+        if entry and ("site-packages" in entry or "dist-packages" in entry):
+            if Path(entry).is_dir() and entry not in out:
+                out.append(entry)
+    return out
+
+
+def isolated_python_command(
+    entry: str,
+    args: list[str] | tuple[str, ...] = (),
+    *,
+    include_site_packages: bool = False,
+    extra_paths: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Build an interpreter command that ignores PYTHONPATH/site customisation.
+
+    Runs ``python -I -S`` (isolated mode plus no ``site`` import): no
+    ``sitecustomize``/``usercustomize``, no ``.pth`` files, no user site, no
+    cwd/script-dir on sys.path and no PYTHON* environment variables.  Only the
+    explicitly listed package/vendor/extra directories (and, for workers,
+    this interpreter's purelib/platlib package directories) are inserted.
+    Third-party ``.pth`` files are intentionally not executed.  ``entry`` has
+    the form ``"package.module:callable"``.
+    """
+    module, _, attr = entry.partition(":")
+    if not module or not attr:
+        raise ValueError(f"invalid isolated python entry: {entry!r}")
+    root = next_dir_of_package()
+    paths: list[str] = [str(root), str(root / "vendor")]
+    if include_site_packages:
+        for path in _site_package_dirs():
+            if path not in paths:
+                paths.append(path)
+    for path in extra_paths:
+        if path and path not in paths:
+            paths.append(str(path))
+    boot = (
+        "import importlib, sys\n"
+        f"sys.path[:0] = {paths!r}\n"
+        f"m = importlib.import_module({module!r})\n"
+        f"raise SystemExit(getattr(m, {attr!r})(sys.argv[1:]))\n"
+    )
+    return [sys.executable, "-I", "-S", "-c", boot, *[str(a) for a in args]]
+
+
+def inherited_python_paths(base: dict[str, str] | None = None) -> list[str]:
+    """Pre-existing PYTHONPATH entries for a *parent-controlled* bootstrap.
+
+    The manager may legitimately rely on PYTHONPATH for an optional model
+    client or test fixture.  Resolve it once when spawning the worker and pass
+    it as explicit bootstrap paths; do not leave PYTHONPATH in the child's
+    environment where it can be inherited by later key-holding processes.
+    """
+    src = os.environ if base is None else base
+    raw = src.get("PYTHONPATH", "")
+    out: list[str] = []
+    for part in str(raw).split(os.pathsep):
+        if part and part not in out:
+            out.append(part)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# sandbox / isolation detection and supervisor key-handoff opt-in (issue #73)
+# ---------------------------------------------------------------------------
+
+_SANDBOX_PROBE_CACHE: dict | None = None
+# Operator opt-in for handing credentials to an unisolated supervisor.  Set
+# this only when the same-UID residual risk is understood and accepted.
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def unisolated_key_opt_in(base: dict[str, str] | None = None) -> bool:
+    """True only when the operator explicitly opted into unisolated handoff."""
+    src = os.environ if base is None else base
+    raw = str(src.get(UNISOLATED_KEY_OPT_IN_ENV, "")).strip().lower()
+    return raw in _TRUE_VALUES
+
+
+def _probe_cmd(cmd: list[str], timeout: float = 2.0) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = (res.stdout or "").strip().splitlines()
+        return res.returncode == 0, (out[0] if out else "")
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}"
+
+
+def _subuid_range_available() -> bool:
+    """True when an unprivileged helper can map a distinct host UID."""
+    if not (shutil.which("newuidmap") and shutil.which("newgidmap")):
+        return False
+    user = os.environ.get("USER") or ""
+    if not user:
+        try:
+            import pwd
+
+            user = pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        for line in Path("/etc/subuid").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[0] == user:
+                try:
+                    if int(parts[2]) > 0:
+                        return True
+                except ValueError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def probe_sandbox(force: bool = False) -> dict:
+    """Measure available unprivileged isolation routes without assuming.
+
+    The result is cached per process; ``force=True`` re-runs the probes.
+    It never raises and never prints environment values.
+    """
+    global _SANDBOX_PROBE_CACHE
+    if _SANDBOX_PROBE_CACHE is not None and not force:
+        return dict(_SANDBOX_PROBE_CACHE)
+    bwrap_path = shutil.which("bwrap")
+    nsjail_path = shutil.which("nsjail")
+    userns_ok, userns_detail = _probe_cmd(["unshare", "-Ur", "true"])
+    bwrap_ok = False
+    bwrap_version = ""
+    bwrap_basic = False
+    bwrap_proc = False
+    if bwrap_path:
+        ok_v, version = _probe_cmd([bwrap_path, "--version"])
+        bwrap_version = version if ok_v else ""
+        bwrap_basic, _ = _probe_cmd(
+            [
+                bwrap_path,
+                "--unshare-user",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "/bin/true",
+            ]
+        )
+        bwrap_ok = bool(bwrap_basic)
+        if bwrap_ok:
+            bwrap_proc, _ = _probe_cmd(
+                [
+                    bwrap_path,
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "/bin/true",
+                ]
+            )
+    # Capability is not isolation: agentkit never actually drops to a
+    # distinct UID (nor maps one via newuidmap), so root/subuid capability
+    # must not count as applied isolation or bypass the key-handoff gate
+    # (manager self-review, issue #73).  Record capability for doctor only.
+    separate_uid_capable = _subuid_range_available() or (
+        hasattr(os, "geteuid") and os.geteuid() == 0
+    )
+    separate_uid = False
+    if bwrap_ok:
+        # bubblewrap can confine the filesystem and create user/PID namespaces,
+        # but unprivileged bwrap keeps the caller's host kuid.  The 'proc'
+        # field records whether a fresh procfs could be mounted (false here
+        # often means the host /proc stays visible inside the sandbox).
+        route = "bubblewrap"
+    else:
+        route = "none"
+    result = {
+        "unprivileged_userns": bool(userns_ok),
+        "unprivileged_userns_detail": userns_detail,
+        "bwrap": bwrap_path or "",
+        "bwrap_version": bwrap_version,
+        "bwrap_basic": bool(bwrap_ok),
+        "bwrap_proc_mount": bool(bwrap_proc),
+        "nsjail": nsjail_path or "",
+        "separate_uid": bool(separate_uid),
+        "separate_uid_capable": bool(separate_uid_capable),
+        "route": route,
+    }
+    _SANDBOX_PROBE_CACHE = dict(result)
+    return result
+
+
+def _existing_abs(path: object) -> str | None:
+    if not path:
+        return None
+    try:
+        p = Path(str(path))
+        if not p.is_absolute():
+            p = p.absolute()
+        if p.exists() and str(p) != "/":
+            return str(p)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def git_metadata_write_paths(worktree: object) -> list[str]:
+    """Return the minimal git metadata dirs a worktree needs for ``git add``.
+
+    The shared object store and the per-worktree gitdir must be writable for
+    patch extraction; the rest of the source repo (including hooks/config)
+    stays read-only in the bwrap sandbox.
+    """
+    if not worktree:
+        return []
+    out: list[str] = []
+    try:
+        wt = str(worktree)
+        gitdir = subprocess.run(
+            ["git", "-C", wt, "rev-parse", "--absolute-git-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if gitdir.returncode == 0:
+            gd = Path(gitdir.stdout.strip())
+            if gd.is_dir():
+                out.append(str(gd))
+        common = subprocess.run(
+            ["git", "-C", wt, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if common.returncode == 0 and common.stdout.strip():
+            cpath = Path(common.stdout.strip())
+            if not cpath.is_absolute():
+                cpath = (Path(wt) / cpath).resolve()
+            obj = cpath / "objects"
+            if obj.is_dir() and str(obj) not in out:
+                out.append(str(obj))
+    except Exception:  # noqa: BLE001 - sandbox metadata is best effort
+        pass
+    return out
+
+
+def _is_same_or_under(path: str, parent: str) -> bool:
+    try:
+        p = Path(path)
+        par = Path(parent)
+        return p == par or par in p.parents
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def sandbox_command(
+    cmd: list[str] | tuple[str, ...],
+    *,
+    read_write_paths: list[str] | tuple[str, ...] = (),
+    read_only_paths: list[str] | tuple[str, ...] = (),
+    read_write_overrides: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Wrap *cmd* in unprivileged bubblewrap when the measured probe works.
+
+    The wrapper keeps the host PID namespace (so ``/proc/self`` and tests that
+    inspect ``/proc/<ppid>/environ`` behave normally), does not pretend to
+    change the host UID, makes ``/`` read-only, grants read-write only to the
+    listed run worktree/tmp paths (deduplicating nested paths), and re-mounts
+    source/package paths read-only only when they would otherwise inherit a
+    writable parent mount (e.g. a checkout under /tmp).  If bwrap is absent or
+    the probe failed, the original command is returned unchanged.
+    """
+    base = [str(x) for x in cmd]
+    try:
+        probe = probe_sandbox()
+    except Exception:  # noqa: BLE001
+        return base
+    bwrap = str(probe.get("bwrap") or "")
+    if not bwrap or not probe.get("bwrap_basic"):
+        return base
+    out: list[str] = [
+        bwrap,
+        "--unshare-user",
+        "--unshare-ipc",
+        "--unshare-uts",
+        # Deliberately no --die-with-parent and no --new-session: callers
+        # already put the sandbox process in its own session, and timeout
+        # cleanup must be able to SIGKILL the sandbox + child as one process
+        # group.  The sealed-check bridge has its own parent-death pipe.
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+    ]
+    # /tmp and /var/tmp are usually the only writable roots a run needs;
+    # putting them first lets nested run/worktree paths be skipped.
+    rw_roots: list[str] = []
+    for raw in ("/tmp", "/var/tmp", *read_write_paths):
+        path = _existing_abs(raw)
+        if not path:
+            continue
+        if any(_is_same_or_under(path, root) for root in rw_roots):
+            continue
+        # Do not skip a parent just because a child was added first.
+        rw_roots = [root for root in rw_roots if not _is_same_or_under(root, path)]
+        rw_roots.append(path)
+    for path in rw_roots:
+        out += ["--bind", path, path]
+    out += ["--tmpfs", "/dev/shm"]
+    # Only paths covered by a writable parent need an explicit read-only
+    # override; everything else is already read-only under --ro-bind / /.
+    ro_seen: set[str] = set()
+    for raw in read_only_paths:
+        path = _existing_abs(raw)
+        if not path or path in ro_seen:
+            continue
+        if not any(_is_same_or_under(path, root) for root in rw_roots):
+            continue
+        ro_seen.add(path)
+        out += ["--ro-bind", path, path]
+    override_seen: set[str] = set()
+    for raw in read_write_overrides:
+        path = _existing_abs(raw)
+        if not path or path in override_seen:
+            continue
+        override_seen.add(path)
+        out += ["--bind", path, path]
+    out += ["--", *base]
+    return out
+
+
+def isolation_route() -> str:
+    """Return the strongest measured route: separate-uid, bubblewrap, or none."""
+    try:
+        return str(probe_sandbox().get("route") or "none")
+    except Exception:  # noqa: BLE001
+        return "none"
+
+
+def key_handoff_isolation_available() -> bool:
+    """True when the host provides true cross-UID isolation for key holders.
+
+    A bubblewrap user namespace does *not* change the caller's host kuid in an
+    unprivileged setup, so it is not counted as true same-UID isolation here.
+    The supervisor key-handoff gate therefore requires explicit opt-in unless
+    a genuinely distinct UID is available (or the caller has opted in).
+    """
+    try:
+        return bool(probe_sandbox().get("separate_uid"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def key_handoff_allowed(base: dict[str, str] | None = None) -> bool:
+    """Whether a credential may be handed to a supervisor in this process."""
+    return key_handoff_isolation_available() or unisolated_key_opt_in(base)
 
 
 # ---------------------------------------------------------------------------
@@ -1287,17 +1903,43 @@ def _secret_variants(secret: str) -> set[str]:
         if hx:
             out.add(hx)
             out.add(hx.upper())
+        # Cheap backstops only (not an encoding zoo): reversed/rot13/gzip.
+        try:
+            out.add(text[::-1])
+            import codecs
+
+            out.add(codecs.encode(text, "rot_13"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import gzip
+
+            gz = gzip.compress(raw, mtime=0)
+            gz_b64 = base64.b64encode(gz).decode("ascii")
+            gz_hex = gz.hex()
+            for encoded in (gz_b64, gz_b64.rstrip("="), gz_hex, gz_hex.upper()):
+                if encoded:
+                    out.add(encoded)
+        except Exception:  # noqa: BLE001
+            pass
     return {v for v in out if v}
 
 
 def _collect_redaction_secrets(extra: object = None) -> set[str]:
     values: set[str] = set()
-    if _PROCESS_API_KEY:
+    if _PROCESS_API_KEY_BUF:
+        try:
+            values.add(bytes(_PROCESS_API_KEY_BUF).decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001
+            pass
+    elif _PROCESS_API_KEY:
         values.add(_PROCESS_API_KEY)
     try:
         for name, value in os.environ.items():
             if is_secret_env_name(name) and value:
                 values.add(value)
+            if name in PROXY_ENV_NAMES and value:
+                values.update(_url_credential_values(value))
     except Exception:  # noqa: BLE001
         pass
     try:

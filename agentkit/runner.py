@@ -411,20 +411,40 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
 
 _PENDING_HOOK_KEY_FD: int | None = None
 _WORKER_KEY_STATE: dict[str, Any] | None = None
+_WORKER_REAP_ENABLED = False
+
+
+def _secret_buffer(value: Any) -> bytearray | None:
+    """Copy key material into a mutable bytearray buffer."""
+    if not value:
+        return None
+    if isinstance(value, bytearray):
+        return bytearray(value)
+    if isinstance(value, bytes):
+        return bytearray(value)
+    return bytearray(str(value).encode("utf-8"))
 
 
 def _clear_model_secret(model: Any) -> None:
-    """Drop the API key from a model object once the agent loop is finished."""
+    """Drop and overwrite the API key held by a model object."""
     if model is None:
         return
-    for attr in ("api_key", "_ak_api_key", "api_key_value"):
+    for attr in ("api_key", "_ak_api_key", "api_key_value", "_api_key_buf", "_ak_api_key_buf"):
         try:
             if hasattr(model, attr):
-                setattr(model, attr, None)
+                value = getattr(model, attr, None)
+                if isinstance(value, (bytearray, bytes)):
+                    if isinstance(value, bytearray):
+                        st.zero_secret_buffer(value)
+                    elif isinstance(value, str):
+                        setattr(model, attr, None)
+                else:
+                    setattr(model, attr, None)
+                if attr in ("_api_key_buf", "_ak_api_key_buf"):
+                    setattr(model, attr, None)
         except Exception:  # noqa: BLE001
             pass
-    # Litellm seccret-safe wrapper stores only an internal attribute, but
-    # scrub any serializable config defensively if a future model adds one.
+    # Defensive scrub of serializable config if a future model adds one.
     try:
         cfg = getattr(model, "config", None)
         if cfg is not None and hasattr(cfg, "model_kwargs"):
@@ -436,14 +456,8 @@ def _clear_model_secret(model: Any) -> None:
         pass
 
 
-def _stash_hook_key(api_key: str | None) -> int | None:
-    """Pre-load the supervisor pipe and drop the key from worker memory.
-
-    The worker no longer needs the credential once the agent loop and
-    trajectory serialization have finished.  Keeping it only in a pipe read
-    fd (for the terminal supervisor hook) lets the worker restore dumpable=1
-    and clear its memory while the supervisor still receives the key securely.
-    """
+def _stash_hook_key(api_key: Any) -> int | None:
+    """Pre-load the supervisor pipe with *api_key* (never via environment)."""
     global _PENDING_HOOK_KEY_FD
     if api_key and _PENDING_HOOK_KEY_FD is None:
         _PENDING_HOOK_KEY_FD = st.make_secret_pipe(api_key)
@@ -451,48 +465,122 @@ def _stash_hook_key(api_key: str | None) -> int | None:
 
 
 def _release_worker_key_for_terminal() -> None:
-    """Drop the worker's in-memory key and accept a clean terminal environ.
+    """Overwrite the worker's in-memory key and never restore dumpability.
 
     Called by ``_finalize`` immediately before the terminal status becomes
-    visible.  The key needed by the supervisor hook was pre-loaded into a
-    private pipe fd; the worker itself is no longer a key holder.
+    visible.  A preloaded pipe fd may carry the credential to the supervisor
+    only when the supervisor key-handoff policy allows it (issue #73); either
+    way the in-process bytearray is zeroed and PR_SET_DUMPABLE stays 0.
     """
-    global _WORKER_KEY_STATE
+    global _WORKER_KEY_STATE, _PENDING_HOOK_KEY_FD
     state = _WORKER_KEY_STATE
-    if not state:
-        return
-    key = st.get_process_api_key()
-    if key:
-        _stash_hook_key(key)
-    _clear_model_secret(state.get("model"))
-    env_snapshot = state.get("env_snapshot")
-    if isinstance(env_snapshot, dict):
-        for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
-            env_snapshot.pop(name, None)
+    buf = st.process_api_key_bytes()
+    if buf and st.key_handoff_allowed():
+        _stash_hook_key(buf)
+    elif _PENDING_HOOK_KEY_FD is not None:
+        try:
+            os.close(_PENDING_HOOK_KEY_FD)
+        except OSError:
+            pass
+        _PENDING_HOOK_KEY_FD = None
+    if state:
+        _clear_model_secret(state.get("model"))
+        env_snapshot = state.get("env_snapshot")
+        if isinstance(env_snapshot, dict):
+            for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
+                env_snapshot.pop(name, None)
+        state["api_key"] = None
+        state["model"] = None
+        state["env_snapshot"] = None
+        _WORKER_KEY_STATE = None
     for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
         os.environ.pop(name, None)
-    state["api_key"] = None
-    state["model"] = None
-    state["env_snapshot"] = None
-    _WORKER_KEY_STATE = None
-    st.set_process_api_key(None)
-    st.restore_dumpable()
+    st.clear_process_api_key()
+    # Issue #73: never call restore_dumpable() here.  Key bytes may remain in
+    # allocator arenas and the preloaded pipe fd is still open until the
+    # supervisor is spawned; dumpable=1 made both readable post-finalize.
+
+
+def _reap_worker_leftovers(run_dir: Path) -> int:
+    """SIGKILL all worker descendants/session leftovers before terminal publish.
+
+    The worker marks itself a child subreaper at startup, so even a
+    double-fork+setsid command survivor is reparented to the worker rather
+    than init.  We kill descendants and any remaining members of the worker's
+    session, then reap zombies, so no same-UID process can observe the
+    post-finalize window.
+    """
+    _kill_active_command(run_dir)
+    if not _WORKER_REAP_ENABLED or os.name != "posix":
+        return 0
+    me = os.getpid()
+    killed = 0
+    deadline = time.monotonic() + 1.0
+    my_sid = None
+    try:
+        my_sid = os.getsid(0)
+    except OSError:
+        pass
+    while time.monotonic() < deadline:
+        targets: set[int] = set(st._descendants(me))
+        if my_sid is not None:
+            try:
+                for name in os.listdir("/proc"):
+                    if not name.isdigit():
+                        continue
+                    pid = int(name)
+                    if pid == me:
+                        continue
+                    try:
+                        if os.getsid(pid) == my_sid:
+                            targets.add(pid)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+        targets.discard(me)
+        if not targets:
+            break
+        for pid in sorted(targets, reverse=True):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except OSError:
+                pass
+        time.sleep(0.02)
+    # Reap adopted zombies without blocking.  ChildProcessError means none.
+    try:
+        while True:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                break
+    except (ChildProcessError, OSError):
+        pass
+    return killed
 
 
 def _invoke_supervisor(store: RunStore) -> None:
-    """Invoke the duty hook, handing over the API key over a private fd.
+    """Invoke the duty hook, handing over the API key only when permitted.
 
-    The key is never placed in the supervisor subprocess environment; it is
-    read from an inherited pipe fd only if the hook needs to launch a retry or
-    a queued brief.
+    The key is never placed in the supervisor subprocess environment.  When no
+    real cross-UID isolation exists and the operator has not explicitly opted
+    in, the key is not handed over at all: the supervisor still drains terminal
+    events and runs sealed checks, but retries/queued runs it launches will not
+    receive a credential (issue #73).
     """
     global _PENDING_HOOK_KEY_FD
     fd = _PENDING_HOOK_KEY_FD
     _PENDING_HOOK_KEY_FD = None
-    if fd is not None:
+    if fd is not None and st.key_handoff_allowed():
         duty.invoke_supervisor(store, api_key_fd=fd)
-    else:
-        duty.invoke_supervisor(store, api_key=st.get_process_api_key())
+        return
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    key = st.get_process_api_key() if st.key_handoff_allowed() else None
+    duty.invoke_supervisor(store, api_key=key)
 
 
 def _finalize(
@@ -518,6 +606,12 @@ def _finalize(
     with run_lock(run_dir):
         status = read_json(run_dir / "status.json") or {"run_id": run_id}
         if status.get("state") in ("done", "failed"):
+            # Another actor (cancel/guardian) already published terminal state.
+            # Still reap escaped descendants and zero the credential before the
+            # worker exits; _finalize must never leave key material or a
+            # setsid survivor behind (issue #73).
+            _reap_worker_leftovers(run_dir)
+            st.clear_process_api_key()
             return False
         t = now()
         started = float(status.get("started_at") or t)
@@ -527,12 +621,14 @@ def _finalize(
         status["finished_at"] = t
         status["elapsed_s"] = int(max(0.0, t - started))
         status = st.redact_value(status)
+        # Kill every worker command/descendant leftover BEFORE the terminal
+        # status becomes visible (issue #73).
+        _reap_worker_leftovers(run_dir)
         # Defense in depth while the key is still known to the redactor:
         # scrub any log/patch/trajectory artifact already on disk.
         st.scrub_run_files(run_dir)
-        # The worker has finished with the credential: it lives only in the
-        # pre-loaded supervisor pipe fd (if any) before terminal status is
-        # published, so the worker can restore a readable clean environ.
+        # Overwrite the in-memory key and keep dumpable=0.  A supervisor pipe
+        # fd is prepared only if key_handoff_allowed() has approved it.
         _release_worker_key_for_terminal()
         atomic_write_json(run_dir / "status.json", status)
         try:
@@ -707,8 +803,10 @@ class _MinimalOpenAIModel:
         if not api_base:
             raise ModelError("no API base configured (set AGENTKIT_API_BASE)")
         self.model_name = model_name
-        self.api_base = api_base.rstrip("/")
-        self.api_key = api_key
+        self.api_base = st.sanitize_api_base(api_base.rstrip("/")) if api_base else api_base
+        # Keep the credential in a zeroable buffer rather than a persistent str.
+        self._api_key_buf = _secret_buffer(api_key)
+        self.api_key = None
         self._context_window = int(context_window)
         self._observation_template = observation_template or _mini_observation_template()
         self._format_error_template = format_error_template or (
@@ -730,8 +828,9 @@ class _MinimalOpenAIModel:
             payload["tool_choice"] = "auto"
         data = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self._api_key_buf:
+            key = bytes(self._api_key_buf).decode("utf-8", errors="replace")
+            headers["Authorization"] = f"Bearer {key}"
         req = urllib.request.Request(self.api_base + "/chat/completions", data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
@@ -886,11 +985,18 @@ class _SecretSafeLitellmModelMixin:
     and injects it into the completion call at query time only.
     """
 
-    def _ak_store_key(self, api_key: str | None) -> None:
-        self._ak_api_key = api_key
+    def _ak_store_key(self, api_key: str | bytes | bytearray | None) -> None:
+        self._ak_api_key_buf = _secret_buffer(api_key)
+        self._ak_api_key = None
+
+    def _ak_materialize_key(self) -> str | None:
+        buf = getattr(self, "_ak_api_key_buf", None)
+        if not buf:
+            return None
+        return bytes(buf).decode("utf-8", errors="replace")
 
     def _ak_inject_key(self, kwargs: dict) -> dict:
-        key = getattr(self, "_ak_api_key", None)
+        key = self._ak_materialize_key()
         if key:
             kwargs = dict(kwargs)
             kwargs.setdefault("api_key", key)
@@ -900,14 +1006,10 @@ class _SecretSafeLitellmModelMixin:
         return super()._query(messages, **self._ak_inject_key(kwargs))
 
     def get_template_vars(self, **kwargs):  # type: ignore[override]
-        return redact_secrets(
-            super().get_template_vars(**kwargs), getattr(self, "_ak_api_key", None)
-        )
+        return redact_secrets(super().get_template_vars(**kwargs), self._ak_materialize_key())
 
     def serialize(self):  # type: ignore[override]
-        return redact_secrets(
-            super().serialize(), getattr(self, "_ak_api_key", None)
-        )
+        return redact_secrets(super().serialize(), self._ak_materialize_key())
 
 
 def _make_secret_safe_litellm_model(cls):
@@ -1332,7 +1434,7 @@ def _find_run_worker_pid(run_id: str) -> int | None:
             continue
         if rid != run_id:
             continue
-        if any(a == "agentkit.runner" or a.endswith("agentkit.runner") for a in args):
+        if any("agentkit.runner" in a for a in args):
             return pid
     return None
 
@@ -1345,19 +1447,46 @@ def _run_command_reaping(command, cwd, env, timeout, run_dir):
     outlive the command and the worker (issue #65 hint 7a).  We keep the same
     isolation and timeout semantics, then kill any survivors left in the
     command's process group and clear the active-command marker.
+
+    Issue #73: untrusted commands run inside unprivileged bubblewrap when the
+    probe works: source/package/site-packages stay read-only, only the worktree
+    and tmp dirs are writable, and the host PID namespace/UID remain unchanged
+    (PR_SET_DUMPABLE=0 still protects worker memory).
     """
-    process = subprocess.Popen(
-        command,
-        shell=True,
-        text=True,
-        cwd=cwd,
-        env=env,
-        encoding="utf-8",
-        errors="replace",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=os.name == "posix",
-    )
+    popen_kwargs: dict[str, Any] = {
+        "text": True,
+        "cwd": cwd,
+        "env": env,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "start_new_session": os.name == "posix",
+    }
+    raw_cmd = ["/bin/sh", "-c", str(command)]
+    sandboxed = raw_cmd
+    if os.name == "posix":
+        try:
+            brief = read_json(Path(run_dir) / "brief.json") or {}
+            ro_paths = [
+                str(brief.get("repo") or ""),
+                str(st.next_dir_of_package()),
+                str(st.next_dir_of_package() / "vendor"),
+                *st._site_package_dirs(),
+            ]
+            git_rw = st.git_metadata_write_paths(cwd)
+            sandboxed = st.sandbox_command(
+                raw_cmd,
+                read_write_paths=[str(cwd), str(run_dir)],
+                read_only_paths=ro_paths,
+                read_write_overrides=git_rw,
+            )
+        except Exception:  # noqa: BLE001 - degrade gracefully to unwrapped shell
+            sandboxed = raw_cmd
+    if os.name == "posix" and sandboxed and sandboxed[0] != raw_cmd[0]:
+        process = subprocess.Popen(sandboxed, shell=False, **popen_kwargs)
+    else:
+        process = subprocess.Popen(command, shell=True, **popen_kwargs)
     _record_active_command(Path(run_dir), process.pid)
     try:
         try:
@@ -1455,15 +1584,22 @@ def _register_worker_pid(store: RunStore, run_id: str) -> None:
             if not isinstance(status, dict) or status.get("state") != "running":
                 return
             status["pid"] = os.getpid()
-            start = status.get("pid_start_time")
-            if not isinstance(start, int) or isinstance(start, bool):
-                status["pid_start_time"] = st.process_start_time(os.getpid())
+            # Always record *our own* start time.  When a sandbox wrapper
+            # (bwrap) sits between the manager and the worker, the manager may
+            # initially write the wrapper PID; overwriting both fields keeps
+            # pid+start-time a consistent identity for the real worker.
+            status["pid_start_time"] = st.process_start_time(os.getpid())
             atomic_write_json(run_dir / "status.json", st.redact_value(status))
     except OSError:
         pass
 
 
 def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> int:
+    global _WORKER_REAP_ENABLED
+    # Adopt orphaned double-fork/setsid survivors so _finalize can kill them
+    # before publishing terminal status (issue #73).
+    st.set_child_subreaper(True)
+    _WORKER_REAP_ENABLED = True
     st.ensure_vendor_on_path()
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
@@ -1490,8 +1626,11 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
     env_snapshot = dict(os.environ)
     if api_key and not _api_key_from(env_snapshot):
         env_snapshot["AGENTKIT_API_KEY"] = api_key
+    # Drop the immutable string local; the canonical copy is now a zeroable
+    # bytearray in store and model clients copy it into their own buffers.
+    api_key = None
     _WORKER_KEY_STATE = {
-        "api_key": api_key,
+        "api_key": None,
         "model": None,
         "env_snapshot": env_snapshot,
     }
@@ -1513,6 +1652,11 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
             model_cfg=model_cfg if docker_mode else None,
             apply_model_config=docker_mode,
         )
+        # The model client now owns its own zeroable key buffer.  Remove the
+        # credential string from the snapshot so no persistent str copy stays
+        # reachable in this frame/state until finalize.
+        for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
+            env_snapshot.pop(name, None)
         if _WORKER_KEY_STATE is not None:
             _WORKER_KEY_STATE["model"] = model
     except ModelError as e:
@@ -2089,6 +2233,29 @@ def _spawn_detached(
         )
 
 
+def _first_child_pid(parent_pid: int, timeout: float = 0.5) -> int | None:
+    """Find the real child PID behind a thin wrapper such as bubblewrap.
+
+    Linux exposes direct children at /proc/<pid>/task/<pid>/children.  The
+    worker should be recorded with its own PID (not the wrapper's), so pid +
+    kernel start time remain a consistent identity for guardian/cancel.
+    """
+    if not isinstance(parent_pid, int) or parent_pid <= 1:
+        return None
+    children_path = Path(f"/proc/{parent_pid}/task/{parent_pid}/children")
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            parts = children_path.read_text(encoding="utf-8").split()
+            if parts:
+                return int(parts[0])
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.005)
+
+
 def _spawn_worker(
     store: RunStore,
     run_id: str,
@@ -2099,23 +2266,31 @@ def _spawn_worker(
     brief = read_json(store.run_dir(run_id) / "brief.json")
     extra_allow = st.worker_extra_env_allowlist(brief, os.environ)
     env = st.worker_env(os.environ, extra_allow=extra_allow)
-    worker_cmd = [
-        sys.executable,
-        "-m",
-        "agentkit.runner",
-        "--worker",
-        "--runs-dir",
-        str(store.runs_dir),
-        "--run-id",
-        run_id,
-    ]
+    # -I -S bootstrap: no PYTHONPATH, cwd, sitecustomize, usercustomize or .pth
+    # can influence a key-holding worker.  The manager's pre-existing
+    # PYTHONPATH entries are frozen into the bootstrap paths once, here.
+    worker_cmd = st.isolated_python_command(
+        "agentkit.runner:runner_cli",
+        [
+            "--worker",
+            "--runs-dir",
+            str(store.runs_dir),
+            "--run-id",
+            run_id,
+        ],
+        include_site_packages=True,
+        extra_paths=st.inherited_python_paths(),
+    )
     read_fd = st.make_secret_pipe(api_key)
     if read_fd is not None:
         worker_cmd += ["--api-key-fd", str(read_fd)]
+    # The worker runtime stays outside bubblewrap so its supervisor hook can
+    # create follow-up worktrees; untrusted agent commands executed by
+    # _run_command_reaping are bwrap-confined instead (issue #73).
     try:
         return _spawn_detached(
             worker_cmd,
-            st.next_dir_of_package(),
+            "/",
             env,
             store.run_dir(run_id) / "worker.log",
             pass_fds=(read_fd,) if read_fd is not None else (),
@@ -2328,23 +2503,23 @@ def start_run(
             # The guardian must exist before the worker: if this manager dies
             # right after spawning the worker, the detached guardian still
             # enforces the wall clock and reaps the worker group.
-            guardian_cmd = [
-                sys.executable,
-                "-m",
-                "agentkit.runner",
-                "--guardian",
-                "--runs-dir",
-                str(store.runs_dir),
-                "--run-id",
-                run_id,
-            ]
+            guardian_cmd = st.isolated_python_command(
+                "agentkit.runner:runner_cli",
+                [
+                    "--guardian",
+                    "--runs-dir",
+                    str(store.runs_dir),
+                    "--run-id",
+                    run_id,
+                ],
+            )
             # The guardian never needs a credential; give it the same
             # whitelisted env as the worker (including Docker fixture
             # pass-through under pytest) so it can remove containers.
             guardian_extra = st.worker_extra_env_allowlist(brief, os.environ)
             _spawn_detached(
                 guardian_cmd,
-                store.runs_dir,
+                "/",
                 st.worker_env(os.environ, extra_allow=guardian_extra),
                 run_dir / "worker.log",
             )
@@ -2352,13 +2527,24 @@ def start_run(
             with run_lock(run_dir):
                 cur = read_json(run_dir / "status.json") or status
                 if cur.get("state") == "running":
-                    cur["pid"] = proc.pid
-                    # Identity for safe kill: pid + kernel start time.  A
-                    # later kill refuses unless both still match, so a
-                    # recycled live pid can never be SIGKILLed.  The worker
-                    # also records its own pid at startup in case the manager
-                    # is killed before reaching this write.
-                    cur["pid_start_time"] = st.process_start_time(proc.pid)
+                    existing_pid = cur.get("pid")
+                    worker_pid_hint = getattr(proc, "ak_worker_pid", None) or proc.pid
+                    if existing_pid is None:
+                        cur["pid"] = worker_pid_hint
+                        # Identity for safe kill: pid + kernel start time.  A
+                        # later kill refuses unless both still match, so a
+                        # recycled live pid can never be SIGKILLed.  The worker
+                        # also records its own pid at startup in case the manager
+                        # is killed before reaching this write.
+                        cur["pid_start_time"] = st.process_start_time(worker_pid_hint)
+                    elif existing_pid != worker_pid_hint:
+                        # The worker already self-registered (it may be behind
+                        # a bwrap wrapper whose Popen pid differs).  Preserve
+                        # its identity and repair a missing start time rather
+                        # than mismatching the two fields.
+                        start = cur.get("pid_start_time")
+                        if not isinstance(start, int) or isinstance(start, bool):
+                            cur["pid_start_time"] = st.process_start_time(existing_pid)
                     atomic_write_json(run_dir / "status.json", cur)
         except EnvError:
             raise

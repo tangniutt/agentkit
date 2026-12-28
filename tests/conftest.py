@@ -28,6 +28,11 @@ def base_env(extra: dict | None = None) -> dict:
     env["MSWEA_COST_TRACKING"] = "ignore_errors"
     env.pop("AGENTKIT_RUNS_DIR", None)
     env.pop("AGENTKIT_STUB_TRANSCRIPT", None)
+    # Issue #73: existing tests carry fake API keys and expect credentialed
+    # supervisor follow-ups.  Explicitly opt in here (test helper only); the
+    # production default remains refuse-unisolated-key-handoff.  Tests that
+    # exercise the default pop this variable.
+    env.setdefault("AGENTKIT_ALLOW_UNISOLATED_KEY", "1")
     if extra:
         env.update(extra)
     return env

@@ -246,8 +246,13 @@ anything outside are never touched.
 
 - Env scrub: before any bash action the worker deletes every `*_API_KEY`,
   `*_TOKEN`, `*_SECRET` var from its own process so bash children never inherit
-  them; the model client keeps its own copy. Docker `forward_env` is opt-in
-  and still filters secret-looking names.
+  them; the model client keeps its own copy in a zeroable buffer. Proxy/CA
+  variables needed by the model client are allowlisted, with embedded URL
+  credentials stripped from proxy URLs and `AGENTKIT_API_BASE`. Docker
+  `forward_env` is opt-in and still filters secret-looking names. See
+  [docs/SECURITY.md](docs/SECURITY.md) for the residual same-UID risk and the
+  explicit opt-in required before a supervisor receives the key without true
+  UID isolation.
 - Model client: vendored mini's `LitellmModel` when `litellm` is importable,
   else a built-in minimal OpenAI-compatible client
   (`AGENTKIT_MODEL_CLIENT=auto|litellm|minimal`).

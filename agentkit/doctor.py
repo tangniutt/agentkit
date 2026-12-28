@@ -13,12 +13,12 @@ import stat
 import sys
 from typing import Callable
 
-from .store import default_runs_dir
+from .store import UNISOLATED_KEY_OPT_IN_ENV, default_runs_dir, probe_sandbox
 
 MIN_PYTHON = (3, 10)
 
 
-def _one_line(text: object, limit: int = 240) -> str:
+def _one_line(text: object, limit: int = 420) -> str:
     """Collapse whitespace so a detail string stays manager-readable."""
     flat = " ".join(str(text).split())
     if len(flat) > limit:
@@ -88,26 +88,57 @@ def _check_runs_dir(override: str | None) -> tuple[bool, str]:
     return True, f"{path} exists and is writable"
 
 
-_SANDBOX_WARNING = (
-    "warning: no sandbox or uid separation; workers, supervisors and sealed "
-    "checks share this uid (PR_SET_DUMPABLE=0 is best-effort only)"
-)
+def _sandbox_warning() -> str:
+    """Return a truthful, measured isolation warning (never env values)."""
+    try:
+        probe = probe_sandbox()
+    except Exception as exc:  # noqa: BLE001 - diagnostics must degrade
+        return (
+            "WARNING: sandbox probe failed ("
+            + _one_line(exc, 80)
+            + "); no true uid isolation; workers/supervisors/sealed checks share "
+            "this uid (PR_SET_DUMPABLE=0 only); supervisor API-key handoff refused "
+            f"by default (opt-in {UNISOLATED_KEY_OPT_IN_ENV}=1)"
+        )
+    userns = "yes" if probe.get("unprivileged_userns") else "no"
+    bwrap = probe.get("bwrap") or "absent"
+    if bwrap != "absent":
+        bwrap_ver = probe.get("bwrap_version") or "unknown"
+        proc = "yes" if probe.get("bwrap_proc_mount") else "no"
+        bwrap_desc = f"{bwrap} ({bwrap_ver}, proc-mount={proc})"
+    else:
+        bwrap_desc = "absent"
+    nsjail = probe.get("nsjail") or "absent"
+    route = probe.get("route") or "none"
+    if route == "separate-uid" and probe.get("separate_uid"):
+        return (
+            "sandbox probe: separate-uid isolation active; "
+            f"unshare-userns={userns}, bwrap={bwrap_desc}, nsjail={nsjail}"
+        )
+    return (
+        "WARNING: no true UID isolation (same-uid residual); worker/supervisor/"
+        "sealed-check memory and files share this uid; PR_SET_DUMPABLE=0 is "
+        f"best-effort only. probe: unshare-userns={userns}, bwrap={bwrap_desc}, "
+        f"nsjail={nsjail}, route={route}. Supervisor API-key handoff is REFUSED "
+        f"by default; explicit opt-in only: {UNISOLATED_KEY_OPT_IN_ENV}=1"
+    )
 
 
 def _check_model_env() -> tuple[bool, str]:
     required = ("AGENTKIT_MODEL", "AGENTKIT_API_BASE", "AGENTKIT_API_KEY")
     missing = [name for name in required if not (os.environ.get(name) or "").strip()]
+    warning = _sandbox_warning()
     if missing:
         names = ", ".join(missing)
         pronoun = "it" if len(missing) == 1 else "them"
         return False, (
             f"missing {names}; set {pronoun} in the manager environment; "
-            + _SANDBOX_WARNING
+            + warning
         )
     # Deliberately report names only; never echo values (API keys are secrets).
     return True, (
         "AGENTKIT_MODEL, AGENTKIT_API_BASE, AGENTKIT_API_KEY are set; "
-        + _SANDBOX_WARNING
+        + warning
     )
 
 
