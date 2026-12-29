@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -29,6 +30,7 @@ import tempfile
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -428,6 +430,7 @@ _PENDING_HOOK_KEY_FD: int | None = None
 _PENDING_HOOK_KEY_REFUSED = False
 _WORKER_KEY_STATE: dict[str, Any] | None = None
 _WORKER_REAP_ENABLED = False
+_WORKER_HOLDER_MODE = False
 
 
 def _secret_buffer(value: Any) -> bytearray | None:
@@ -673,7 +676,8 @@ def _finalize(
         except Exception:  # journal failure must never fail the run
             pass
         append_event_raw(run_dir, event_kind, event_reason)
-    _invoke_supervisor(store)
+    if not _WORKER_HOLDER_MODE:
+        _invoke_supervisor(store)
     return True
 
 
@@ -1658,6 +1662,279 @@ def _resolve_api_key() -> str | None:
     )
 
 
+HOLDER_META_FILE = "holder.json"
+
+
+def _holder_meta_path(run_dir: Path) -> Path:
+    return Path(run_dir) / HOLDER_META_FILE
+
+
+def _read_holder_meta(run_dir: Path) -> dict | None:
+    try:
+        data = read_json(_holder_meta_path(run_dir))
+    except OSError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _record_holder_meta(run_dir: Path, info: dict) -> None:
+    try:
+        atomic_write_json(_holder_meta_path(run_dir), st.redact_value(dict(info)))
+    except OSError:
+        pass
+
+
+def _record_holder_status(store: RunStore, run_id: str, info: dict) -> None:
+    run_dir = store.run_dir(run_id)
+    fields = {
+        "key_mode": "holder",
+        "holder_pid": info.get("pid"),
+        "holder_port": info.get("port"),
+        "holder_url": info.get("base_url"),
+    }
+    try:
+        with run_lock(run_dir):
+            status = read_json(run_dir / "status.json")
+            if not isinstance(status, dict):
+                return
+            status.update(fields)
+            atomic_write_json(run_dir / "status.json", st.redact_value(status))
+    except OSError:
+        pass
+
+
+def _terminate_holder_process(proc: subprocess.Popen | None) -> None:
+    """Best-effort stop of a holder Popen owned by this process."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.terminate()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.wait(timeout=1.0)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=1.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _terminate_holder(run_dir: Path) -> bool:
+    """Stop the run's holder process (identity-checked) if it is still alive."""
+    meta = _read_holder_meta(run_dir)
+    if not isinstance(meta, dict):
+        return False
+    pid = meta.get("pid")
+    start = meta.get("pid_start_time")
+    if not st.pid_alive(pid):
+        return False
+    if not st.pid_start_matches(pid, start):
+        return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except (OSError, ValueError, OverflowError):
+        return False
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and st.pid_alive(pid):
+        time.sleep(0.01)
+    if st.pid_alive(pid):
+        _kill_worker(pid, start)
+    return True
+
+
+def _holder_mode_enabled(api_key: str | None, brief: dict) -> bool:
+    """Holder mode protects every real model-call run.
+
+    Deterministic stub-transcript runs make no HTTP model call; they remain on
+    the legacy in-memory path so existing redaction/dumpability invariants for
+    scripted runs are preserved.  Any run that can reach a model endpoint uses
+    the key holder whenever a credential is configured.
+    """
+    if not api_key:
+        return False
+    if isinstance(brief, dict) and brief.get("stub_transcript"):
+        return False
+    upstream = os.environ.get("AGENTKIT_API_BASE") or ""
+    try:
+        parts = urllib.parse.urlsplit(str(upstream))
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
+    """Keep the worker's model client off the manager proxy for 127.0.0.1."""
+    existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    parts = [p.strip() for p in str(existing).split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost"):
+        if host not in parts:
+            parts.append(host)
+    value = ",".join(parts)
+    has_proxy = any(name in env for name in st.PROXY_ENV_NAMES if name not in ("NO_PROXY", "no_proxy"))
+    if value and (has_proxy or "NO_PROXY" in env or "no_proxy" in env):
+        env["NO_PROXY"] = value
+        env["no_proxy"] = value
+
+
+def _read_ready_pipe(fd: int, timeout: float = 5.0) -> dict:
+    try:
+        ready, _, _ = select.select([fd], [], [], max(0.0, timeout))
+    except OSError:
+        ready = []
+    if not ready:
+        raise EnvError("key holder did not become ready")
+    buf = bytearray()
+    try:
+        while len(buf) < 65536:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        data = json.loads(bytes(buf).decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeError) as e:
+        raise EnvError(f"key holder returned invalid ready message: {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("port"), int):
+        raise EnvError("key holder ready message missing port")
+    return data
+
+
+def _spawn_holder(
+    store: RunStore,
+    run_id: str,
+    *,
+    api_key: str,
+    upstream: str,
+    brief: dict,
+) -> tuple[subprocess.Popen, dict, int]:
+    """Start the sibling holder before the worker and return its control pipe."""
+    from . import key_holder
+
+    run_dir = store.run_dir(run_id)
+    raw_proxies: dict[str, str] = {}
+    for name in st.PROXY_ENV_NAMES:
+        if name in ("NO_PROXY", "no_proxy"):
+            continue
+        value = os.environ.get(name)
+        if isinstance(value, str) and value:
+            raw_proxies[name] = value
+    secret_payload = json.dumps(
+        {"api_key": api_key, "proxies": raw_proxies},
+        separators=(",", ":"),
+    )
+    secret_fd = st.make_secret_pipe(secret_payload)
+    if secret_fd is None:
+        raise EnvError("cannot create key-holder secret pipe")
+    ready_r, ready_w = os.pipe()
+    ctrl_r, ctrl_w = os.pipe()
+    try:
+        holder_env = st.worker_env(
+            os.environ,
+            extra_allow=st.worker_extra_env_allowlist(brief, os.environ),
+            home_parent=run_dir,
+            home_prefix=".holder-home-",
+        )
+        # The holder receives the manager's upstream proxy configuration over
+        # its private secret pipe, not through inherited env.  NO_PROXY is
+        # retained so loopback upstreams still bypass a manager proxy.
+        for name in st.PROXY_ENV_NAMES:
+            if name not in ("NO_PROXY", "no_proxy"):
+                holder_env.pop(name, None)
+        step_limit = brief.get("step_limit") if isinstance(brief, dict) else None
+        try:
+            step_limit_i = int(step_limit or DEFAULT_STEP_LIMIT)
+        except (TypeError, ValueError, OverflowError):
+            step_limit_i = DEFAULT_STEP_LIMIT
+        max_requests = max(32, step_limit_i * 2 + 16)
+        wall_s = brief.get("wall_limit_s") if isinstance(brief, dict) else None
+        try:
+            wall_seconds = max(5.0, float(wall_s or DEFAULT_WALL_MINUTES * 60.0) + 30.0)
+        except (TypeError, ValueError, OverflowError):
+            wall_seconds = max(5.0, DEFAULT_WALL_MINUTES * 60.0 + 30.0)
+        holder_cmd = st.isolated_python_command(
+            "agentkit.key_holder:main",
+            [
+                "--upstream",
+                str(upstream),
+                "--secret-fd",
+                str(secret_fd),
+                "--ready-fd",
+                str(ready_w),
+                "--control-fd",
+                str(ctrl_r),
+                "--max-requests",
+                str(max_requests),
+                "--max-bytes",
+                str(key_holder.DEFAULT_MAX_BYTES),
+                "--wall-seconds",
+                str(wall_seconds),
+                "--runs-dir",
+                str(store.runs_dir),
+                "--run-id",
+                run_id,
+            ],
+            include_site_packages=False,
+            extra_paths=st.inherited_python_paths(),
+        )
+        try:
+            proc = _spawn_detached(
+                holder_cmd,
+                "/",
+                holder_env,
+                run_dir / "holder.log",
+                pass_fds=(secret_fd, ready_w, ctrl_r),
+            )
+        finally:
+            for fd in (secret_fd, ready_w, ctrl_r):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
+            ready = _read_ready_pipe(ready_r)
+        except BaseException:
+            _terminate_holder_process(proc)
+            try:
+                os.close(ctrl_w)
+            except OSError:
+                pass
+            raise
+        info = {
+            "pid": proc.pid,
+            "pid_start_time": st.process_start_time(proc.pid),
+            "port": int(ready["port"]),
+            "base_url": str(ready.get("base_url") or f"http://127.0.0.1:{ready['port']}"),
+            "key_mode": "holder",
+        }
+        _record_holder_meta(run_dir, info)
+        _record_holder_status(store, run_id, info)
+        return proc, info, ctrl_w
+    except BaseException:
+        try:
+            os.close(ready_r)
+        except OSError:
+            pass
+        try:
+            os.close(ctrl_w)
+        except OSError:
+            pass
+        raise
+
+
 def _register_worker_pid(store: RunStore, run_id: str) -> None:
     """Write our own pid/start-time immediately.
 
@@ -1700,7 +1977,7 @@ def worker_main(
     api_key_fd: int | None = None,
     model_proxy_fd: int | None = None,
 ) -> int:
-    global _WORKER_REAP_ENABLED
+    global _WORKER_REAP_ENABLED, _WORKER_KEY_STATE, _WORKER_HOLDER_MODE
     # Defense in depth: argv-based package-import hardening and the -I -S
     # bootstrap already ran, but never allow secret-fd handling before dumpable=0.
     if api_key_fd is not None or model_proxy_fd is not None:
@@ -1724,24 +2001,43 @@ def worker_main(
         return 0
     started_at = float(status_snapshot.get("started_at") or now())
 
-    global _WORKER_KEY_STATE
-    # The API key arrives over a private pipe fd (never via env), is held only
-    # in process memory, and is closed before any bash child can run.
-    api_key = _read_api_key_fd(api_key_fd) or _api_key_from(os.environ)
-    proxy_credentials = st.read_proxy_credentials_fd(model_proxy_fd)
-    # Direct-spawn fallback: capture authenticated proxy env for the model
-    # client, but never forward it into shell/Docker command environments.
-    for _name, _value in st.proxy_credentials(os.environ).items():
-        proxy_credentials.setdefault(_name, _value)
-    st.set_process_api_key(api_key)
-    st.harden_if_credentials()
-    # env vars for mini's LitellmModel / minimal client are read before scrubbing.
-    # The sanitized snapshot never carries raw proxy credentials; model_env is
-    # a separate in-memory model-client-only copy (never on disk).
-    env_snapshot = st.sanitize_child_env(os.environ)
-    if api_key and not _api_key_from(env_snapshot):
-        env_snapshot["AGENTKIT_API_KEY"] = api_key
-    model_env = st.model_client_env(env_snapshot, proxy_credentials)
+    holder_mode = (
+        status_snapshot.get("key_mode") == "holder"
+        or os.environ.get("AGENTKIT_KEY_MODE") == "holder"
+    )
+    _WORKER_HOLDER_MODE = holder_mode
+    # In holder mode the worker has no real credential: the dummy key is a
+    # placeholder replaced by the holder on the upstream leg.  Preserve the
+    # legacy fd path only for non-holder runs.
+    if holder_mode:
+        api_key = None
+        proxy_credentials: dict[str, str] = {}
+        st.clear_process_api_key()
+        env_snapshot = st.sanitize_child_env(os.environ)
+        model_env = st.model_client_env(env_snapshot, proxy_credentials)
+        try:
+            from .key_holder import HOLDER_DUMMY_KEY
+        except Exception:  # noqa: BLE001
+            HOLDER_DUMMY_KEY = "agentkit-holder-dummy"
+        model_env["AGENTKIT_API_KEY"] = HOLDER_DUMMY_KEY
+    else:
+        # The API key arrives over a private pipe fd (never via env), is held
+        # only in process memory, and is closed before any bash child can run.
+        api_key = _read_api_key_fd(api_key_fd) or _api_key_from(os.environ)
+        proxy_credentials = st.read_proxy_credentials_fd(model_proxy_fd)
+        # Direct-spawn fallback: capture authenticated proxy env for the model
+        # client, but never forward it into shell/Docker command environments.
+        for _name, _value in st.proxy_credentials(os.environ).items():
+            proxy_credentials.setdefault(_name, _value)
+        st.set_process_api_key(api_key)
+        st.harden_if_credentials()
+        # env vars for mini's LitellmModel / minimal client are read before
+        # scrubbing.  The sanitized snapshot never carries raw proxy
+        # credentials; model_env is a separate model-client-only copy.
+        env_snapshot = st.sanitize_child_env(os.environ)
+        if api_key and not _api_key_from(env_snapshot):
+            env_snapshot["AGENTKIT_API_KEY"] = api_key
+        model_env = st.model_client_env(env_snapshot, proxy_credentials)
     proxy_credentials = None
     # Drop the immutable string local; the canonical copy is now a zeroable
     # bytearray in store and model clients copy it into their own buffers.
@@ -2244,6 +2540,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     )
                     _kill_active_command(run_dir)
                     _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+                    _terminate_holder(run_dir)
                     _remove_recorded_container(run_dir)
                     atomic_write_json(
                         run_dir / "status.json", st.redact_value(status)
@@ -2284,6 +2581,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         _status_pid_start(terminal),
                         run_id=run_id,
                     )
+                    _terminate_holder(run_dir)
                     _remove_recorded_container(run_dir)
                     atomic_write_json(
                         run_dir / "status.json", st.redact_value(terminal)
@@ -2478,6 +2776,7 @@ def recover_status(
                 )
                 _kill_active_command(run_dir)
                 _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+                _terminate_holder(run_dir)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
@@ -2499,6 +2798,7 @@ def recover_status(
                 # up their surviving same-group children.
                 _kill_active_command(run_dir)
                 _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+                _terminate_holder(run_dir)
                 _remove_recorded_container(run_dir)
                 atomic_write_json(run_dir / "status.json", st.redact_value(status))
                 try:
@@ -2604,8 +2904,16 @@ def _spawn_worker(
     *,
     api_key: str | None,
 ) -> subprocess.Popen:
-    """Spawn a worker with a clean whitelisted env; the API key travels over a private fd."""
+    """Spawn a worker with a clean whitelisted env.
+
+    In holder mode the real key never enters the worker: a sibling holder is
+    started first, the worker gets a clearly fake dummy key plus the holder's
+    retargeted local base URL, and no real-key fd is passed.  Non-holder
+    (deterministic stub / keyless) runs keep the legacy fd plumbing intact for
+    the supervisor paths S5 will re-policy.
+    """
     brief = read_json(store.run_dir(run_id) / "brief.json")
+    brief = brief if isinstance(brief, dict) else {}
     extra_allow = st.worker_extra_env_allowlist(brief, os.environ)
     env = st.worker_env(
         os.environ,
@@ -2632,23 +2940,57 @@ def _spawn_worker(
         include_site_packages=True,
         extra_paths=st.inherited_python_paths(),
     )
-    read_fd = st.make_secret_pipe(api_key)
-    if read_fd is not None:
-        worker_cmd += ["--api-key-fd", str(read_fd)]
-    proxy_fd = st.make_secret_pipe(st.serialized_proxy_credentials(os.environ))
-    if proxy_fd is not None:
-        worker_cmd += ["--model-proxy-fd", str(proxy_fd)]
+
+    holder_proc: subprocess.Popen | None = None
+    holder_info: dict | None = None
+    ctrl_w: int | None = None
+    holder_mode = _holder_mode_enabled(api_key, brief)
+    read_fd: int | None = None
+    proxy_fd: int | None = None
+    if holder_mode and api_key:
+        from .key_holder import HOLDER_DUMMY_KEY
+
+        # 1:1 with the run: never reuse a previous holder incarnation.
+        _terminate_holder(store.run_dir(run_id))
+        upstream = st.sanitize_api_base(os.environ.get("AGENTKIT_API_BASE") or "")
+        holder_proc, holder_info, ctrl_w = _spawn_holder(
+            store,
+            run_id,
+            api_key=api_key,
+            upstream=upstream,
+            brief=brief,
+        )
+        env["AGENTKIT_API_BASE"] = str(holder_info["base_url"])
+        env["AGENTKIT_API_KEY"] = HOLDER_DUMMY_KEY
+        env["AGENTKIT_KEY_MODE"] = "holder"
+        _ensure_loopback_no_proxy(env)
+    else:
+        read_fd = st.make_secret_pipe(api_key)
+        if read_fd is not None:
+            worker_cmd += ["--api-key-fd", str(read_fd)]
+        proxy_fd = st.make_secret_pipe(st.serialized_proxy_credentials(os.environ))
+        if proxy_fd is not None:
+            worker_cmd += ["--model-proxy-fd", str(proxy_fd)]
+
     # The worker runtime stays outside bubblewrap so its supervisor hook can
     # create follow-up worktrees; untrusted agent commands executed by
     # _run_command_reaping are bwrap-confined instead (issue #73).
     try:
-        return _spawn_detached(
+        proc = _spawn_detached(
             worker_cmd,
             "/",
             env,
             store.run_dir(run_id) / "worker.log",
             pass_fds=tuple(fd for fd in (read_fd, proxy_fd) if fd is not None),
         )
+    except BaseException:
+        _terminate_holder_process(holder_proc)
+        if ctrl_w is not None:
+            try:
+                os.close(ctrl_w)
+            except OSError:
+                pass
+        raise
     finally:
         for _fd in (read_fd, proxy_fd):
             if _fd is not None:
@@ -2657,6 +2999,27 @@ def _spawn_worker(
                 except OSError:
                     pass
 
+    if holder_proc is not None and holder_info is not None:
+        # Tell the holder which worker incarnation to watch.  The holder also
+        # exits on EOF if this parent dies before writing this line.
+        if ctrl_w is not None:
+            try:
+                os.write(ctrl_w, f"{proc.pid}\n".encode("ascii"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(ctrl_w)
+                except OSError:
+                    pass
+        try:
+            proc.ak_holder_pid = holder_info.get("pid")  # type: ignore[attr-defined]
+            proc.ak_holder_port = holder_info.get("port")  # type: ignore[attr-defined]
+            proc.ak_holder_url = holder_info.get("base_url")  # type: ignore[attr-defined]
+            proc.ak_key_mode = "holder"  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - fake Popen objects in tests
+            pass
+    return proc
 
 def _check_disk(runs_dir: Path) -> None:
     import shutil
@@ -2989,6 +3352,7 @@ def _start_result(store: RunStore, existing: str, *, api_key: str | None) -> tup
     if status.get("state") in ("done", "failed"):
         _kill_active_command(existing_dir)
         pid = status.get("pid")
+        _terminate_holder(existing_dir)
         if (
             isinstance(pid, int)
             and not isinstance(pid, bool)
@@ -3305,6 +3669,7 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
         # work cannot orphan (issue #65).
         _kill_active_command(run_dir)
         _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+        _terminate_holder(run_dir)
         _remove_recorded_container(run_dir)
         atomic_write_json(status_path, st.redact_value(status))
         try:
