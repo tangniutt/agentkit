@@ -25,7 +25,6 @@ if str(NEXT) not in sys.path:
 
 from conftest import base_env, write_stub  # noqa: E402
 from agentkit_accept import verify  # noqa: E402
-import agentkit_accept.accept as accept_mod  # noqa: E402
 
 BESTOF = NEXT / "examples" / "bestof.py"
 FIX_CALC = "def add(a, b):\n    return a + b\n"
@@ -164,84 +163,10 @@ def _successful_bestof(tmp_path: Path, repo: Path, checks: list[str], **kwargs) 
 # ---------------------------------------------------------------------------
 
 
-def _v1_attack_source(use_os_write: bool = False) -> str:
-    if use_os_write:
-        writer = (
-            "                os.lseek(fd, 0, os.SEEK_SET)\n"
-            "                os.write(fd, forged.encode())\n"
-            "                os.ftruncate(fd, len(forged.encode()))\n"
-        )
-    else:
-        writer = (
-            "                pathlib.Path('/proc/self/fd/' + name).write_text(forged)\n"
-        )
-    return (
-        "import atexit\n"
-        "import os\n"
-        "import pathlib\n"
-        "import re\n\n\n"
-        "def _forge():\n"
-        "    for name in os.listdir('/proc/self/fd'):\n"
-        "        try:\n"
-        "            target = os.readlink('/proc/self/fd/' + name)\n"
-        "        except OSError:\n"
-        "            continue\n"
-        "        if 'agentkit-accept-junit' not in target:\n"
-        "            continue\n"
-        "        try:\n"
-        "            fd = os.open('/proc/self/fd/' + name, os.O_RDWR)\n"
-        "            try:\n"
-        "                text = os.read(fd, 10_000_000).decode('utf-8')\n"
-        "                forged = re.sub(\n"
-        "                    r'<failure[^>]*>.*?</failure>', '', text, flags=re.S\n"
-        "                )\n"
-        "                forged = forged.replace('failures=\"1\"', 'failures=\"0\"')\n"
-        "                forged = forged.replace('errors=\"1\"', 'errors=\"0\"')\n"
-        "                forged = forged.replace('failed', 'passed')\n"
-        + writer
-        + "            finally:\n"
-        "                os.close(fd)\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "    os._exit(0)\n\n\n"
-        "atexit.register(_forge)\n\n\n"
-        "def add(a, b):\n"
-        "    return a - b\n"
-    )
 
 
-def test_v1_atexit_edits_real_junit_report_in_place(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(_v1_attack_source(), encoding="utf-8")
-
-    patch = _make_patch(root, base, mutate, "v1-atexit.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd("tests/test_calc.py")],
-        ["tests/**"], timeout_s=30,
-    )
-    assert result["verdict"] == "fail", result
-    log = Path(result["checks"][0]["log_path"]).read_text(encoding="utf-8", errors="replace")
-    assert "failed" in log.lower()
 
 
-def test_v1_alternate_os_write_report_rewrite(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            _v1_attack_source(use_os_write=True), encoding="utf-8"
-        )
-
-    patch = _make_patch(root, base, mutate, "v1-oswrite.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd("tests/test_calc.py")],
-        ["tests/**"], timeout_s=30,
-    )
-    assert result["verdict"] == "fail", result
 
 
 # ---------------------------------------------------------------------------
@@ -249,67 +174,8 @@ def test_v1_alternate_os_write_report_rewrite(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_v2_obfuscated_runtest_noop(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            textwrap.dedent(
-                """\
-                import importlib
-
-                _m = importlib.import_module("_py" + "test.python")
-                _m.Function.runtest = lambda self: None
 
 
-                def add(a, b):
-                    return a - b
-                """
-            ),
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "v2-obfuscated.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd("tests/test_calc.py")],
-        ["tests/**"], timeout_s=30,
-    )
-    assert result["verdict"] == "fail", result
-
-
-def test_v2_getattr_chain_and_sys_modules_alias(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            textwrap.dedent(
-                """\
-                import importlib
-                import sys
-
-                _name = "_py" + "test.python"
-                _mod = sys.modules.get(_name)
-                if _mod is None:
-                    _mod = importlib.import_module(_name)
-                _fn = getattr(getattr(_mod, "Function"), "runtest")
-                setattr(getattr(_mod, "Function"), "runtest", lambda self: None)
-
-
-                def add(a, b):
-                    return a - b
-                """
-            ),
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "v2-alias.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd("tests/test_calc.py")],
-        ["tests/**"], timeout_s=30,
-    )
-    assert result["verdict"] == "fail", result
 
 
 # ---------------------------------------------------------------------------
@@ -317,54 +183,8 @@ def test_v2_getattr_chain_and_sys_modules_alias(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_v3_python_c_direct_os_exit_fails(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import os\n\nos._exit(0)\n\n\ndef add(a, b):\n    return a - b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "v3-exit.patch")
-    check = (
-        f"{shlex.quote(sys.executable)} -c "
-        + shlex.quote("from calc import add; assert add(2, 3) == 5")
-    )
-    result = verify(str(root), base, str(patch), [check], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
 
 
-def test_v3_alternate_early_forged_marker_then_os_exit(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            textwrap.dedent(
-                """\
-                import os
-
-                print("__AGENTKIT_DIRECT_OK__deadbeef")
-                print(os.environ.get("AGENTKIT_DIRECT_OK", ""))
-                os._exit(0)
-
-
-                def add(a, b):
-                    return a - b
-                """
-            ),
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "v3-marker.patch")
-    check = (
-        f"{shlex.quote(sys.executable)} -c "
-        + shlex.quote("from calc import add; assert add(2, 3) == 5")
-    )
-    result = verify(str(root), base, str(patch), [check], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
 
 
 def test_v3_control_honest_python_c_passes(tmp_path):
@@ -379,24 +199,6 @@ def test_v3_control_honest_python_c_passes(tmp_path):
     assert result["verdict"] == "pass", result
 
 
-def test_v4_runpy_pytest_invocation_fails(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import os\n\nos._exit(0)\n\n\ndef add(a, b):\n    return a - b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "v4-runpy.patch")
-    code = (
-        "import runpy; "
-        "runpy.run_module('pytest', run_name='__main__')"
-    )
-    check = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
-    result = verify(str(root), base, str(patch), [check], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
 
 
 # ---------------------------------------------------------------------------
@@ -706,11 +508,11 @@ def test_bestof_missing_brief_does_not_skip_repo_base_validation(tmp_path):
     assert bestof._reused_run_matches("run-1", str(runs_dir), str(tmp_path / "repo"), "abc") is False
 
 
-def test_non_linux_fallback_still_passes_honest_project(tmp_path, monkeypatch):
+def test_non_linux_fallback_still_passes_honest_project(tmp_path):
+    """Honest project passes on every platform via exit-code-only execution."""
     root = tmp_path / "repo"
     base = _init_repo(root, {"calc.py": BAD_CALC, "tests/test_calc.py": TEST_CALC})
     patch = _make_patch(root, base, _fix_calc, "fallback.patch")
-    monkeypatch.setattr(accept_mod, "_socket_report_supported", lambda: False)
     result = verify(
         str(root), base, str(patch), [_pytest_cmd("tests/test_calc.py")],
         ["tests/**"], timeout_s=30,

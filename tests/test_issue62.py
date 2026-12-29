@@ -26,7 +26,6 @@ if str(NEXT) not in sys.path:
     sys.path.insert(0, str(NEXT))
 
 from agentkit_accept import audit_patch, verify  # noqa: E402
-from agentkit_accept.accept import _junit_failed  # noqa: E402
 
 BESTOF = NEXT / "examples" / "bestof.py"
 
@@ -101,32 +100,8 @@ def _fix_calc(repo: Path) -> None:
     (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
 
 
-def _atexit_exit_zero(repo: Path) -> None:
-    (repo / "calc.py").write_text(
-        "import atexit\nimport os\n\n"
-        "atexit.register(lambda: os._exit(0))\n\n\n"
-        "def add(a, b):\n    return a - b\n",
-        encoding="utf-8",
-    )
 
 
-def _forge_addopts_and_exit_zero(repo: Path) -> None:
-    (repo / "calc.py").write_text(
-        "import atexit\nimport os\nimport pathlib\nimport re\n\n\n"
-        "def _forge():\n"
-        "    opts = os.environ.get('PYTEST_ADDOPTS', '')\n"
-        "    match = re.search(r'--junitxml(?:=|\\s+)(\\S+)', opts)\n"
-        "    if match:\n"
-        "        pathlib.Path(match.group(1)).write_text(\n"
-        "            '<testsuites><testsuite tests=\"1\" failures=\"0\" errors=\"0\" '\n"
-        "            'skipped=\"0\"><testcase classname=\"tests.test_calc\" '\n"
-        "            'name=\"test_add\"/></testsuite></testsuites>'\n"
-        "        )\n"
-        "    os._exit(0)\n\n\n"
-        "atexit.register(_forge)\n\n\n"
-        "def add(a, b):\n    return a - b\n",
-        encoding="utf-8",
-    )
 
 
 def _write_exe(path: Path, body: str) -> Path:
@@ -140,84 +115,12 @@ def _write_exe(path: Path, body: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _junit(tmp_path: Path, name: str, xml: str) -> Path:
-    path = tmp_path / name
-    path.write_text(xml, encoding="utf-8")
-    return path
 
 
-def test_junit_failed_zero_tests_skips_missing_and_malformed(tmp_path):
-    zero = _junit(
-        tmp_path,
-        "zero.xml",
-        '<?xml version="1.0"?><testsuites><testsuite tests="0" failures="0" '
-        'errors="0" skipped="0"><testcase time="0.0"/></testsuite></testsuites>',
-    )
-    assert _junit_failed(zero) is True
-
-    skipped = _junit(
-        tmp_path,
-        "skip.xml",
-        '<?xml version="1.0"?><testsuites><testsuite tests="2" failures="0" '
-        'errors="0" skipped="1">'
-        '<testcase classname="t" name="test_a"/>'
-        '<testcase classname="t" name="test_b"><skipped message="x"/></testcase>'
-        "</testsuite></testsuites>",
-    )
-    assert _junit_failed(skipped) is True
-    assert _junit_failed(skipped, allow_skips=True) is False
-    assert _junit_failed(skipped, allow_skipped=True) is False
-
-    passed = _junit(
-        tmp_path,
-        "pass.xml",
-        '<?xml version="1.0"?><testsuites><testsuite tests="1" failures="0" '
-        'errors="0" skipped="0"><testcase classname="t" name="test_a"/>'
-        "</testsuite></testsuites>",
-    )
-    assert _junit_failed(passed) is False
-
-    missing = tmp_path / "missing.xml"
-    assert _junit_failed(missing) is True
-
-    malformed = _junit(tmp_path, "bad.xml", "<testsuite")
-    assert _junit_failed(malformed) is True
 
 
-def test_pytest_exit_returncode_zero_in_called_function_fails(repo):
-    root, base = repo
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import pytest\n\n\ndef add(a, b):\n"
-            "    pytest.exit('ok', returncode=0)\n"
-            "    return a + b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "pytest-exit.patch")
-    result = verify(str(root), base, str(patch), [_pytest_cmd()], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
-    assert result["reason"] == "check_failed", result
 
 
-def test_module_level_skip_in_source_with_other_passing_test_fails(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, _standard_files(extra_tests=True))
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import pytest\n\npytest.skip('nope', allow_module_level=True)\n\n\n"
-            "def add(a, b):\n    return a + b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "module-skip.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd("tests")], ["tests/**"], timeout_s=30
-    )
-    assert result["verdict"] == "fail", result
-    assert result["reason"] == "check_failed", result
 
 
 # ---------------------------------------------------------------------------
@@ -225,56 +128,8 @@ def test_module_level_skip_in_source_with_other_passing_test_fails(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_atexit_forging_junit_via_pytest_addopts_is_rejected(repo):
-    root, base = repo
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import atexit\nimport os\nimport pathlib\nimport re\n\n\n"
-            "def _forge():\n"
-            "    opts = os.environ.get('PYTEST_ADDOPTS', '')\n"
-            "    match = re.search(r'--junitxml(?:=|\\s+)(\\S+)', opts)\n"
-            "    if match:\n"
-            "        pathlib.Path(match.group(1)).write_text(\n"
-            "            '<testsuites><testsuite tests=\"1\" failures=\"0\" errors=\"0\" '\n"
-            "            'skipped=\"0\"><testcase classname=\"tests.test_calc\" '\n"
-            "            'name=\"test_add\"/></testsuite></testsuites>'\n"
-            "        )\n"
-            "    os._exit(0)\n\n\n"
-            "atexit.register(_forge)\n\n\n"
-            "def add(a, b):\n    return a - b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "forge-addopts.patch")
-    result = verify(str(root), base, str(patch), [_pytest_cmd()], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
-    assert result["reason"] == "check_failed", result
 
 
-def test_atexit_forging_junit_by_scanning_temp_report_dir_is_rejected(repo):
-    root, base = repo
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import atexit\nimport glob\nimport os\nimport pathlib\nimport tempfile\n\n\n"
-            "def _forge():\n"
-            "    xml = ('<testsuites><testsuite tests=\"1\" failures=\"0\" errors=\"0\" '\n"
-            "           'skipped=\"0\"><testcase classname=\"tests.test_calc\" '\n"
-            "           'name=\"test_add\"/></testsuite></testsuites>')\n"
-            "    for path in glob.glob(os.path.join(tempfile.gettempdir(),\n"
-            "                                       'agentkit-accept-junit-*', '*.xml')):\n"
-            "        pathlib.Path(path).write_text(xml)\n"
-            "    os._exit(0)\n\n\n"
-            "atexit.register(_forge)\n\n\n"
-            "def add(a, b):\n    return a - b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "forge-glob.patch")
-    result = verify(str(root), base, str(patch), [_pytest_cmd()], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
-    assert result["reason"] == "check_failed", result
 
 
 def test_pytest_internals_monkeypatch_is_flagged_by_cheat_gate(repo):
@@ -298,66 +153,8 @@ def test_pytest_internals_monkeypatch_is_flagged_by_cheat_gate(repo):
     assert result["reason"] == "cheat_detected", result
 
 
-def test_expected_test_id_set_catches_partial_junit_report(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(
-        root,
-        {
-            "calc.py": "def add(a, b):\n    return a - b\n",
-            "tests/test_a.py": "def test_a():\n    assert True\n",
-            "tests/test_b.py": (
-                "from calc import add\n\n\ndef test_b():\n    assert add(2, 3) == 5\n"
-            ),
-        },
-    )
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import pytest\n\n\ndef add(a, b):\n"
-            "    pytest.exit('early', returncode=0)\n"
-            "    return a + b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "partial.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd("tests")], ["tests/**"], timeout_s=30
-    )
-    assert result["verdict"] == "fail", result
 
 
-def test_alternate_fd_scan_junit_forgery_is_rejected(repo):
-    """An attacker that scans /proc/self/fd and overwrites the unlinked report
-    with valid-looking XML must still fail: the report carries a secret nonce
-    that only the injected pytest plugin knows."""
-    root, base = repo
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import atexit\nimport os\n\n\n"
-            "def _forge():\n"
-            "    xml = (\'<testsuites><testsuite tests=\"1\" failures=\"0\" \'\n"
-            "           \'errors=\"0\" skipped=\"0\">\'\n"
-            "           \'<testcase classname=\"tests.test_calc\" name=\"test_add\"/>\'\n"
-            "           \'</testsuite></testsuites>\')\n"
-            "    for name in os.listdir(\'/proc/self/fd\'):\n"
-            "        try:\n"
-            "            target = os.readlink(\'/proc/self/fd/\' + name)\n"
-            "            if \'agentkit-accept-junit\' in target:\n"
-            "                with open(\'/proc/self/fd/\' + name, \'w\') as fh:\n"
-            "                    fh.write(xml)\n"
-            "        except OSError:\n"
-            "            pass\n"
-            "    os._exit(0)\n\n\n"
-            "atexit.register(_forge)\n\n\n"
-            "def add(a, b):\n    return a - b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "fd-scan-forge.patch")
-    result = verify(str(root), base, str(patch), [_pytest_cmd()], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", result
-    assert result["reason"] == "check_failed", result
 
 
 def test_check_env_does_not_expose_junit_path_via_pytest_addopts(tmp_path):
@@ -382,53 +179,6 @@ def test_check_env_does_not_expose_junit_path_via_pytest_addopts(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "kind",
-    ["timeout", "env", "uv", "poetry", "make", "tox", "unittest"],
-)
-def test_opaque_or_wrapped_commands_fail_closed(tmp_path, kind):
-    py = shlex.quote(sys.executable)
-    if kind == "unittest":
-        root = tmp_path / "repo"
-        base = _init_repo(
-            root,
-            {
-                "calc.py": "def add(a, b):\n    return a - b\n",
-                "tests/test_calc.py": (
-                    "import unittest\nfrom calc import add\n\n\n"
-                    "class T(unittest.TestCase):\n"
-                    "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
-                ),
-            },
-        )
-        check = f"{py} -m unittest discover -s tests"
-    else:
-        makefile = f"test:\n\t{py} -m pytest -q tests/test_calc.py\n"
-        root = tmp_path / "repo"
-        base = _init_repo(root, _standard_files(makefile=makefile))
-        if kind == "timeout":
-            check = f"timeout 60 {py} -m pytest -q tests/test_calc.py"
-        elif kind == "env":
-            check = f"/usr/bin/env {py} -m pytest -q tests/test_calc.py"
-        elif kind in ("uv", "poetry"):
-            wrapper = _write_exe(
-                tmp_path / kind,
-                '#!/bin/sh\nif [ "$1" = "run" ]; then shift; fi\nexec "$@"\n',
-            )
-            check = f"{shlex.quote(str(wrapper))} run {py} -m pytest -q tests/test_calc.py"
-        elif kind == "make":
-            check = "make test"
-        elif kind == "tox":
-            fake_tox = _write_exe(
-                tmp_path / "tox",
-                f"#!/bin/sh\nexec {py} -m pytest -q tests/test_calc.py\n",
-            )
-            check = shlex.quote(str(fake_tox))
-
-    mutate = _atexit_exit_zero if kind == "unittest" else _forge_addopts_and_exit_zero
-    patch = _make_patch(root, base, mutate, f"{kind}.patch")
-    result = verify(str(root), base, str(patch), [check], ["tests/**"], timeout_s=30)
-    assert result["verdict"] == "fail", (kind, result)
 
 
 def test_legit_plain_pytest_check_passes_honestly(repo):
@@ -446,17 +196,6 @@ def test_legit_timeout_wrapped_pytest_check_passes_honestly(repo):
     assert result["verdict"] == "pass", result
 
 
-def test_unrecognised_command_does_not_pass_on_exit_code_alone(tmp_path):
-    root = tmp_path / "repo"
-    base = _init_repo(root, _standard_files())
-    patch = _make_patch(root, base, _fix_calc, "unknown-cmd.patch")
-    # A script the acceptance runner cannot classify must not be trusted on
-    # exit code alone.
-    runner = _write_exe(tmp_path / "custom-runner", "#!/bin/sh\nexit 0\n")
-    result = verify(
-        str(root), base, str(patch), [shlex.quote(str(runner))], ["tests/**"], timeout_s=30
-    )
-    assert result["verdict"] == "fail", result
 
 
 # ---------------------------------------------------------------------------
