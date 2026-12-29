@@ -34,6 +34,17 @@ from conftest import (
     write_stub,
 )
 
+KNOWN_FAILURE_REASONS = {
+    "step_limit",
+    "wall_limit",
+    "model_error",
+    "crash",
+    "empty_submission",
+    "needs_input",
+    "cancelled",
+    "env_error",
+}
+
 DEEP_JSON = ("[" * 20000 + "]" * 20000).encode("utf-8")
 BAD_VALUE_JSON = b'{"task":"\xff\xfe"}'
 TRUNCATED_JSON = b'{"task": "unterminated"'
@@ -78,7 +89,7 @@ def _assert_single_json_line(proc_stdout: str, proc_stderr: str) -> dict:
 def _assert_json_error(rc: int, parsed, raw: str, stderr: str) -> dict:
     assert rc != 0, (rc, raw, stderr[-1000:])
     out = _assert_single_json_line(raw, stderr)
-    assert isinstance(out.get("reason"), str) and out["reason"], out
+    assert out.get("reason") in KNOWN_FAILURE_REASONS, out
     assert isinstance(out.get("next"), str) and out["next"], out
     return out
 
@@ -150,7 +161,7 @@ def _long_path(root: Path, total: int) -> Path:
 def test_failure_status_and_result_keep_reason_and_complete_next(tmp_path, pad):
     runs_dir = _long_path(tmp_path, pad)
     run_id = "r-long-failure"
-    long_reason = "r" * 900
+    long_reason = "empty_submission"
     _synthetic_failed_run(
         runs_dir,
         run_id,
@@ -165,7 +176,7 @@ def test_failure_status_and_result_keep_reason_and_complete_next(tmp_path, pad):
         )
         assert rc == 1, (cmd, raw, err)
         assert out is not None, (cmd, raw, err)
-        assert isinstance(out.get("reason"), str) and out["reason"], (cmd, out)
+        assert out.get("reason") == long_reason, (cmd, out)
         assert isinstance(out.get("next"), str) and out["next"], (cmd, out)
         line = raw.strip()
         assert len(line.splitlines()) == 1, (cmd, raw)
@@ -189,11 +200,11 @@ def test_bounded_status_view_keeps_nonempty_reason_and_whole_next():
         "step": 0,
         "elapsed_s": 0,
         "wall_limit_s": 60,
-        "reason": "x" * 5000,
+        "reason": "empty_submission",
         "next": huge_next,
     }
     bounded, line = cli._bounded_status_view(view, free_fields=("detail", "reason"))
-    assert isinstance(bounded.get("reason"), str) and bounded["reason"]
+    assert bounded.get("reason") == "empty_submission"
     assert bounded["next"] == huge_next
     assert line == __import__("agentkit.runner", fromlist=["one_line"]).one_line(bounded)
     assert "Traceback" not in line

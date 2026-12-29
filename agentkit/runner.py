@@ -927,7 +927,11 @@ class _MinimalOpenAIModel:
             actions = parse_toolcall_actions(
                 _ToolCallShim.wrap(tool_calls),
                 format_error_template=self._format_error_template,
-                template_kwargs={"finish_reason": finish_reason, "has_tool_calls": bool(tool_calls)},
+                # parse_toolcall_actions() supplies ``has_tool_calls`` itself
+                # when rendering format errors; passing it again raises a
+                # duplicate-keyword TypeError on text-only or malformed tool
+                # replies (issue #86).  Keep only the caller context.
+                template_kwargs={"finish_reason": finish_reason},
             )
         except FormatError as e:
             e.messages[0].setdefault("extra", {}).update(
@@ -2051,64 +2055,220 @@ def _worker_pid_state(status: dict) -> str:
     return "alive"
 
 
+CORRUPT_STATUS_GRACE_S = 1.0
+
+
+def _brief_wall_limit_s(brief: dict) -> int:
+    """Best-effort wall limit (seconds) from a run brief.
+
+    ``wall_minutes`` is the canonical manager input; legacy/synthetic briefs
+    may only carry ``wall_limit_s``.
+    """
+    if not isinstance(brief, dict):
+        return 0
+    minutes = brief.get("wall_minutes")
+    if isinstance(minutes, (int, float)) and not isinstance(minutes, bool):
+        try:
+            value = float(minutes)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        if math.isfinite(value) and value > 0:
+            return max(1, int(round(value * 60.0)))
+    seconds = brief.get("wall_limit_s")
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        try:
+            value = float(seconds)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        if math.isfinite(value) and value > 0:
+            return max(1, int(round(value)))
+    return 0
+
+
+def _best_effort_run_start(run_dir: Path, status_path: Path) -> float:
+    """Recover an approximate wall-clock start from events or file mtimes."""
+    events_path = run_dir / "events.jsonl"
+    candidates: list[float] = []
+    try:
+        with open(events_path, "r", encoding="utf-8", errors="replace") as f:
+            for _ in range(25):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    obj = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(obj, dict):
+                    ts = _finite_timestamp(obj.get("ts"))
+                    if ts is not None and ts > 0:
+                        candidates.append(ts)
+                        break
+    except OSError:
+        pass
+    for path in (events_path, status_path):
+        try:
+            mtime = float(path.stat().st_mtime)
+        except OSError:
+            continue
+        if math.isfinite(mtime):
+            candidates.append(mtime)
+    if candidates:
+        # Earliest plausible origin: best-effort wall enforcement must not
+        # under-count elapsed time when any timestamp/mtime survived.
+        return min(candidates)
+    for path in (run_dir / "brief.json", run_dir):
+        try:
+            mtime = float(path.stat().st_mtime)
+        except OSError:
+            continue
+        if math.isfinite(mtime):
+            return mtime
+    return now()
+
+
+def _recover_corrupt_guardian_status(run_dir: Path, run_id: str, pid: int) -> dict:
+    """Build a running status for an adopted worker when status.json is bad."""
+    brief = read_json(run_dir / "brief.json") or {}
+    started = _best_effort_run_start(run_dir, run_dir / "status.json")
+    return {
+        "run_id": run_id,
+        "state": "running",
+        "step": 0,
+        "elapsed_s": 0,
+        "wall_limit_s": _brief_wall_limit_s(brief),
+        "reason": None,
+        "pid": pid,
+        "pid_start_time": st.process_start_time(pid),
+        "started_at": started,
+        "worker_started_at": started,
+        "launch_state": LAUNCH_STATE_STARTED,
+        "worker_started": True,
+    }
+
+
 def guardian_main(runs_dir: Path, run_id: str) -> int:
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
+    corrupt_since: float | None = None
     while True:
         sleep_for = 0.25
         settled = False
         with run_lock(run_dir):
             status = read_json(run_dir / "status.json")
-            if not status or status.get("state") != "running":
+            if isinstance(status, dict) and status.get("state") in ("done", "failed"):
                 return 0
-            pid = status.get("pid")
-            if pid is None:
-                # The manager may have been SIGKILLed after spawning the worker
-                # but before writing its pid.  Adopt the live worker by its
-                # command line instead of falsely declaring it never launched.
+            if not isinstance(status, dict) or status.get("state") != "running":
+                # Corrupt or missing status.json must not silently kill
+                # supervision while the worker is alive (issue #86).
                 found = _find_run_worker_pid(run_id)
                 if found is not None:
-                    pid = found
-                    status["pid"] = found
-                    status["pid_start_time"] = st.process_start_time(found)
-                    if _finite_timestamp(status.get("worker_started_at")) is None:
-                        status["worker_started_at"] = now()
-                        if _launch_pending(status):
-                            status["started_at"] = status["worker_started_at"]
-                    status["launch_state"] = LAUNCH_STATE_STARTED
-                    status["worker_started"] = True
-                    atomic_write_json(run_dir / "status.json", st.redact_value(status))
-            started = _worker_clock_start(status, run_dir / "status.json")
-            try:
-                wall = int(status.get("wall_limit_s", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                wall = 0
-            t = now()
-            pending_launch = _launch_pending(status)
-            if not pending_launch and wall > 0 and t - started >= wall:
-                status.update(
-                    state="failed",
-                    reason="wall_limit",
-                    finished_at=t,
-                    elapsed_s=int(max(0.0, t - started)),
-                    detail=f"wall limit {wall}s exceeded; worker killed",
-                )
-                _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
-                _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", st.redact_value(status))
+                    status = _recover_corrupt_guardian_status(run_dir, run_id, found)
+                    atomic_write_json(
+                        run_dir / "status.json", st.redact_value(status)
+                    )
+                    corrupt_since = None
+                else:
+                    if corrupt_since is None:
+                        corrupt_since = time.monotonic()
+                    remaining = CORRUPT_STATUS_GRACE_S - (
+                        time.monotonic() - corrupt_since
+                    )
+                    if remaining > 0:
+                        sleep_for = max(0.02, min(sleep_for, remaining))
+                    else:
+                        t = now()
+                        brief = read_json(run_dir / "brief.json") or {}
+                        status = {
+                            "run_id": run_id,
+                            "state": "failed",
+                            "reason": "crash",
+                            "finished_at": t,
+                            "elapsed_s": 0,
+                            "wall_limit_s": _brief_wall_limit_s(brief),
+                            "detail": "status.json unreadable and no live worker found",
+                        }
+                        _kill_active_command(run_dir)
+                        _remove_recorded_container(run_dir)
+                        atomic_write_json(
+                            run_dir / "status.json", st.redact_value(status)
+                        )
+                        try:
+                            duty.append_terminal_event(
+                                store,
+                                run_id,
+                                status=st.redact_value(status),
+                                locked=True,
+                            )
+                        except Exception:
+                            pass
+                        append_event_raw(run_dir, "failed", "crash")
+                        st.scrub_run_files(run_dir)
+                        settled = True
+
+            if not settled and isinstance(status, dict) and status.get("state") == "running":
+                pid = status.get("pid")
+                if pid is None:
+                    # The manager may have been SIGKILLed after spawning the
+                    # worker but before writing its pid.  Adopt the live worker
+                    # by its command line instead of falsely declaring it
+                    # never launched.
+                    found = _find_run_worker_pid(run_id)
+                    if found is not None:
+                        pid = found
+                        status["pid"] = found
+                        status["pid_start_time"] = st.process_start_time(found)
+                        if _finite_timestamp(status.get("worker_started_at")) is None:
+                            status["worker_started_at"] = now()
+                            if _launch_pending(status):
+                                status["started_at"] = status["worker_started_at"]
+                        status["launch_state"] = LAUNCH_STATE_STARTED
+                        status["worker_started"] = True
+                        atomic_write_json(
+                            run_dir / "status.json", st.redact_value(status)
+                        )
+                started = _worker_clock_start(status, run_dir / "status.json")
                 try:
-                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
-                except Exception:
-                    pass
-                append_event_raw(run_dir, "failed", "wall_limit")
-                st.scrub_run_files(run_dir)
-                settled = True
-            elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
-                # double-check: maybe worker finalised just before dying
-                status2 = read_json(run_dir / "status.json")
-                if status2 and status2.get("state") == "running":
-                    status2.update(
+                    wall = int(status.get("wall_limit_s", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    wall = 0
+                t = now()
+                pending_launch = _launch_pending(status)
+                if not pending_launch and wall > 0 and t - started >= wall:
+                    status.update(
+                        state="failed",
+                        reason="wall_limit",
+                        finished_at=t,
+                        elapsed_s=int(max(0.0, t - started)),
+                        detail=f"wall limit {wall}s exceeded; worker killed",
+                    )
+                    _kill_active_command(run_dir)
+                    _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+                    _remove_recorded_container(run_dir)
+                    atomic_write_json(
+                        run_dir / "status.json", st.redact_value(status)
+                    )
+                    try:
+                        duty.append_terminal_event(
+                            store, run_id, status=st.redact_value(status), locked=True
+                        )
+                    except Exception:
+                        pass
+                    append_event_raw(run_dir, "failed", "wall_limit")
+                    st.scrub_run_files(run_dir)
+                    settled = True
+                elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
+                    # Double-check: maybe worker finalised just before dying.
+                    status2 = read_json(run_dir / "status.json")
+                    if isinstance(status2, dict) and status2.get("state") in ("done", "failed"):
+                        return 0
+                    terminal = (
+                        status2
+                        if isinstance(status2, dict)
+                        and status2.get("state") == "running"
+                        else status
+                    )
+                    terminal.update(
                         state="failed",
                         reason="crash",
                         finished_at=t,
@@ -2119,47 +2279,57 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     # recycled live pid is refused by _kill_worker's identity
                     # check, so the stale-pid safety rule is preserved.
                     _kill_active_command(run_dir)
-                    _kill_worker(status2.get("pid"), _status_pid_start(status2), run_id=run_id)
+                    _kill_worker(
+                        terminal.get("pid"),
+                        _status_pid_start(terminal),
+                        run_id=run_id,
+                    )
                     _remove_recorded_container(run_dir)
-                    atomic_write_json(run_dir / "status.json", st.redact_value(status2))
+                    atomic_write_json(
+                        run_dir / "status.json", st.redact_value(terminal)
+                    )
                     try:
-                        duty.append_terminal_event(store, run_id, status=st.redact_value(status2), locked=True)
+                        duty.append_terminal_event(
+                            store, run_id, status=st.redact_value(terminal), locked=True
+                        )
                     except Exception:
                         pass
                     append_event_raw(run_dir, "failed", "crash")
                     st.scrub_run_files(run_dir)
                     settled = True
-                else:
-                    return 0
-            elif (
-                not pending_launch
-                and pid is None
-                and t - started > 5
-                and _spawn_marker_set(status)
-                and not (
-                    _is_registered_not_started(status)
-                    and _run_launch_owner_alive(status)
-                )
-            ):
-                _kill_active_command(run_dir)
-                status.update(
-                    state="failed",
-                    reason="crash",
-                    finished_at=t,
-                    elapsed_s=int(max(0.0, t - started)),
-                    detail="worker was never launched",
-                )
-                _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", st.redact_value(status))
-                try:
-                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
-                except Exception:
-                    pass
-                append_event_raw(run_dir, "failed", "crash")
-                st.scrub_run_files(run_dir)
-                settled = True
-            elif wall > 0:
-                sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
+                elif (
+                    not pending_launch
+                    and pid is None
+                    and t - started > 5
+                    and _spawn_marker_set(status)
+                    and not (
+                        _is_registered_not_started(status)
+                        and _run_launch_owner_alive(status)
+                    )
+                ):
+                    _kill_active_command(run_dir)
+                    status.update(
+                        state="failed",
+                        reason="crash",
+                        finished_at=t,
+                        elapsed_s=int(max(0.0, t - started)),
+                        detail="worker was never launched",
+                    )
+                    _remove_recorded_container(run_dir)
+                    atomic_write_json(
+                        run_dir / "status.json", st.redact_value(status)
+                    )
+                    try:
+                        duty.append_terminal_event(
+                            store, run_id, status=st.redact_value(status), locked=True
+                        )
+                    except Exception:
+                        pass
+                    append_event_raw(run_dir, "failed", "crash")
+                    st.scrub_run_files(run_dir)
+                    settled = True
+                elif wall > 0:
+                    sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
         if settled:
             # Hook after releasing the per-run flock (issue #59 deadlock).
             _invoke_supervisor(store)
@@ -3090,51 +3260,146 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
     run_dir = store.checked_run_dir(run_id)
     if not run_dir.is_dir():
         raise EnvError(f"unknown run: {run_id}")
+    status_path = run_dir / "status.json"
     cancelled = False
-    current = read_json(run_dir / "status.json") or {}
-    if current.get("state") == "running":
-        with run_lock(run_dir):
-            status = read_json(run_dir / "status.json") or {}
-            if status.get("state") == "running":
-                t = now()
-                started = float(status.get("started_at") or t)
-                status.update(
-                    state="failed",
-                    reason="cancelled",
-                    finished_at=t,
-                    elapsed_s=int(max(0.0, t - started)),
-                    detail="cancelled by manager",
-                )
-                pid = status.get("pid")
-                if pid is None:
-                    pid = _find_run_worker_pid(run_id)
-                    if pid is not None:
-                        status["pid"] = pid
-                        status["pid_start_time"] = st.process_start_time(pid)
-                # Verify pid identity before SIGKILL; a stale/reused pid is
-                # left untouched.  Dead leaders still have their same-pgid
-                # children reaped, and any active vendor command session is
-                # killed so nohup/background work cannot orphan (issue #65).
-                _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
-                _remove_recorded_container(run_dir)
-                atomic_write_json(run_dir / "status.json", st.redact_value(status))
-                try:
-                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
-                except Exception:
-                    pass
-                append_event_raw(run_dir, "cancelled", "cancelled")
-                st.scrub_run_files(run_dir)
-                cancelled = True
-        # Hook after releasing the per-run lock (issue #59).
-        if cancelled:
-            _invoke_supervisor(store)
-    else:
-        status = recover_status(store, run_id) or current
-    status = read_json(run_dir / "status.json") or status
-    view = status_view(store, run_id, status)
-    return view, 0
+    loud_rc = 0
 
+    def _cancel_locked(status: dict, *, detail: str, pid_hint: int | None = None) -> None:
+        t = now()
+        started = _finite_timestamp(status.get("started_at"))
+        if started is None:
+            started = _best_effort_run_start(run_dir, status_path)
+            status["started_at"] = started
+        status.update(
+            run_id=run_id,
+            state="failed",
+            reason="cancelled",
+            finished_at=t,
+            elapsed_s=int(max(0.0, t - started)),
+            detail=detail,
+        )
+        if not status.get("wall_limit_s"):
+            brief = read_json(run_dir / "brief.json") or {}
+            wall = _brief_wall_limit_s(brief)
+            if wall:
+                status["wall_limit_s"] = wall
+        pid = status.get("pid")
+        if pid is None:
+            pid = pid_hint if pid_hint is not None else _find_run_worker_pid(run_id)
+            if pid is not None:
+                status["pid"] = pid
+                status["pid_start_time"] = st.process_start_time(pid)
+        # Verify pid identity before SIGKILL; a stale/reused pid is left
+        # untouched.  Dead leaders still have their same-pgid children reaped,
+        # and any active vendor command session is killed so nohup/background
+        # work cannot orphan (issue #65).
+        _kill_active_command(run_dir)
+        _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+        _remove_recorded_container(run_dir)
+        atomic_write_json(status_path, st.redact_value(status))
+        try:
+            duty.append_terminal_event(
+                store, run_id, status=st.redact_value(status), locked=True
+            )
+        except Exception:
+            pass
+        append_event_raw(run_dir, "cancelled", "cancelled")
+        st.scrub_run_files(run_dir)
+
+    raw_current = read_json(status_path)
+    current = raw_current if isinstance(raw_current, dict) else {}
+    state = current.get("state")
+    if state == "running":
+        action = "healthy"
+    elif state in ("done", "failed"):
+        action = "terminal"
+    else:
+        action = "corrupt"
+
+    if action == "healthy":
+        with run_lock(run_dir):
+            status = read_json(status_path)
+            if isinstance(status, dict) and status.get("state") == "running":
+                _cancel_locked(status, detail="cancelled by manager")
+                cancelled = True
+            elif not (
+                isinstance(status, dict) and status.get("state") in ("done", "failed")
+            ):
+                # The healthy status became corrupt while acquiring the lock.
+                action = "corrupt"
+
+    if action == "terminal":
+        status = recover_status(store, run_id) or current
+    elif action == "corrupt":
+        with run_lock(run_dir):
+            status = read_json(status_path)
+            if isinstance(status, dict) and status.get("state") in ("done", "failed"):
+                current = status
+            elif isinstance(status, dict) and status.get("state") == "running":
+                _cancel_locked(status, detail="cancelled by manager")
+                cancelled = True
+            else:
+                # Corrupt/missing status with a live worker: find it by exact
+                # cmdline and kill it with the normal identity checks.
+                found = _find_run_worker_pid(run_id)
+                if found is not None:
+                    base = dict(status) if isinstance(status, dict) else {}
+                    base["pid"] = found
+                    base["pid_start_time"] = st.process_start_time(found)
+                    _cancel_locked(
+                        base,
+                        detail="cancelled by manager (recovered corrupt status)",
+                        pid_hint=found,
+                    )
+                    cancelled = True
+                else:
+                    # No live worker and no trustworthy status: never report a
+                    # silent success.  Persist a crash terminal card plus event
+                    # and return a failing exit code.
+                    t = now()
+                    brief = read_json(run_dir / "brief.json") or {}
+                    status = dict(status) if isinstance(status, dict) else {}
+                    for stale in (
+                        "pid",
+                        "pid_start_time",
+                        "pid_start_ticks",
+                        "process_start_time",
+                    ):
+                        status.pop(stale, None)
+                    status.update(
+                        run_id=run_id,
+                        state="failed",
+                        reason="crash",
+                        finished_at=t,
+                        elapsed_s=0,
+                        wall_limit_s=_brief_wall_limit_s(brief),
+                        detail=(
+                            "cancel requested but status.json was unreadable "
+                            "and no live worker was found"
+                        ),
+                    )
+                    _kill_active_command(run_dir)
+                    _remove_recorded_container(run_dir)
+                    atomic_write_json(status_path, st.redact_value(status))
+                    try:
+                        duty.append_terminal_event(
+                            store, run_id, status=st.redact_value(status), locked=True
+                        )
+                    except Exception:
+                        pass
+                    append_event_raw(run_dir, "failed", "crash")
+                    st.scrub_run_files(run_dir)
+                    loud_rc = 1
+
+    if cancelled:
+        # Hook after releasing the per-run lock (issue #59).
+        _invoke_supervisor(store)
+
+    final_status = read_json(status_path)
+    if not isinstance(final_status, dict):
+        final_status = status if isinstance(status, dict) else current
+    view = status_view(store, run_id, final_status)
+    return view, loud_rc
 
 # ---------------------------------------------------------------------------
 # entry point used by cli.py
