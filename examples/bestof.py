@@ -161,6 +161,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=list(DEFAULT_PROTECTED),
         help="protected path glob for acceptance (repeatable; defaults to built-in protected paths)",
     )
+    p.add_argument(
+        "--acceptance-in-worktree",
+        dest="acceptance_in_worktree",
+        action="store_true",
+        default=False,
+        help=(
+            "run acceptance checks directly in the worktree instead of the "
+            "default ephemeral copy (opt-in; untracked worktree files become visible)"
+        ),
+    )
     p.add_argument("--base", default=None, help="base commit-ish (default: repo HEAD)")
     p.add_argument("--wall-minutes", type=float, default=None, help="per-run wall limit")
     p.add_argument("--runs-dir", default=None, help="agentkit runs directory")
@@ -596,6 +606,7 @@ def _judge_attempts(
     allow_xfails: bool = True,
     result_format: str | None = None,
     collection_timeout_s: float | None = None,
+    acceptance_in_worktree: bool = False,
 ) -> dict | None:
     effective_skips = allow_skips if allow_skipped is None else bool(allow_skipped)
     winner: dict | None = None
@@ -621,6 +632,7 @@ def _judge_attempts(
                 allow_xfails=allow_xfails,
                 result_format=result_format,
                 collection_timeout_s=collection_timeout_s,
+                acceptance_in_worktree=bool(acceptance_in_worktree),
             )
             verdict = result.get("verdict") if isinstance(result, dict) else None
         except Exception:  # noqa: BLE001 - manager must still emit one JSON line
@@ -705,6 +717,7 @@ def _run(ns) -> int:
         allow_xfails=allow_xfails,
         result_format=ns.result_format,
         collection_timeout_s=ns.collection_timeout,
+        acceptance_in_worktree=bool(ns.acceptance_in_worktree),
     )
 
     out_attempts = [

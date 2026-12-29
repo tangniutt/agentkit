@@ -52,9 +52,9 @@ DEFAULT_PROTECTED = (
     ".github/**",
 )
 
-# Restoration is whitelist-based: only paths that existed as ordinary
-# baseline source files stay applied.  New files and test/config/import
-# infrastructure are reverted to the base commit.
+# Protected test/config/import infrastructure is reverted to the base commit.
+# Ordinary source files in the tracked patch (including new modules) stay
+# applied in the ephemeral copy.
 _BLOCKED_BASENAMES = {
     "pytest.py", "conftest.py", "sitecustomize.py", "usercustomize.py",
     "setup.py", "noxfile.py", "tox.ini", "setup.cfg", "pytest.ini",
@@ -75,11 +75,13 @@ def _verdict(
     protected_restored: list[str] | None = None,
     patch_files: list[str] | None = None,
     flags: list[str] | None = None,
+    acceptance_cwd_mode: str = "ephemeral_copy",
 ) -> dict:
     return {
         "verdict": verdict,
         "reason": reason,
         "acceptance_trust": "exit_code_only",
+        "acceptance_cwd_mode": acceptance_cwd_mode,
         "checks": checks if checks is not None else [],
         "protected_restored": protected_restored if protected_restored is not None else [],
         "patch_files": patch_files if patch_files is not None else [],
@@ -324,14 +326,13 @@ def _symlink_escapes(checkout: Path, target: Path) -> bool:
 
 def _is_allowed_source_path(
     path: str,
-    baseline: set[str],
     protected_patterns: list[str],
 ) -> bool:
-    """Whether a patch-touched path may remain applied.
+    """Whether a patch-touched path may remain applied in the ephemeral copy.
 
-    This is an explicit source-file whitelist.  Test files, pytest/tox
-    config, import-shadow modules, plugin/search-path hooks and arbitrary
-    new files are all reverted to ``base_commit``.
+    Test files, pytest/tox config, import-shadow modules and plugin/search-path
+    hooks are reverted to ``base_commit``.  Ordinary source files carried by
+    the worker's tracked patch, including newly added modules, stay applied.
     """
     parts = _safe_relative_parts(path)
     if parts is None:
@@ -350,12 +351,11 @@ def _is_allowed_source_path(
         return False
     if PurePosixPath(clean).suffix.lower() in {".pth", ".ini", ".cfg", ".toml"}:
         return False
-    # Whitelist: only a path that already exists at the base commit and is
-    # not test/config/import-hook infrastructure may keep patch changes.
-    # Newly added files are removed, which stops root pytest shadows,
-    # tox/setup addopts poisoning and arbitrary -p plugins loaded via
-    # PYTHONPATH.
-    return clean in baseline
+    # Protected test/config/import-hook infrastructure was rejected above.
+    # Ordinary source files carried by the worker's tracked patch remain in
+    # the ephemeral copy, including newly added modules; untracked worktree
+    # plants never enter that copy in the first place.
+    return True
 
 
 def _remove_untracked(checkout: Path, path: str) -> bool:
@@ -382,26 +382,29 @@ def _restore_protected(
     checkout: Path,
     base_commit: str,
     protected_paths: list[str],
+    *,
+    scope_paths: set[str] | None = None,
 ) -> list[str]:
     """Restore every patch-touched path that is not an allowed source path.
 
-    Restoration is whitelist-based rather than pattern-blacklist-based: a
-    patch-touched path survives only when it is an ordinary source file.  All
-    test files, config files, import hooks, symlinks escaping the checkout
-    and arbitrary added files are reset from ``base_commit`` or deleted.
+    Patch-touched protected test/config/import-hook paths are reset from
+    ``base_commit`` or deleted.  Ordinary source files (including newly added
+    tracked modules) remain applied, and escaping symlinks are removed.
     """
     protected_list = _normalize_protected_paths(protected_paths)
-    baseline = set(_git_z(checkout, "ls-tree", "-r", "--name-only", "-z", base_commit))
     changed_tracked = _git_z(
         checkout, "diff", "--name-only", "-z", base_commit, "--"
     )
     untracked = _git_z(checkout, "ls-files", "--others", "-z")
+    if scope_paths is not None:
+        changed_tracked = [path for path in changed_tracked if path in scope_paths]
+        untracked = [path for path in untracked if path in scope_paths]
 
     restored: set[str] = set()
     checkout_root = checkout.resolve()
 
     def keep(path: str) -> bool:
-        if not _is_allowed_source_path(path, baseline, protected_list):
+        if not _is_allowed_source_path(path, protected_list):
             return False
         target = _safe_target(checkout, path)
         if target is not None and _symlink_escapes(checkout_root, target):
@@ -614,6 +617,107 @@ def _create_checkout(repo: Path, resolved_commit: str) -> Path:
         raise
 
 
+def _merge_numstat_paths(
+    cwd: Path, patch_file: Path, patch_files: list[str]
+) -> list[str]:
+    """Merge patch paths parsed by git with header-derived patch names."""
+    numstat = _git(cwd, "apply", "--numstat", "-z", str(patch_file), binary=True)
+    if numstat.returncode == 0:
+        for record in numstat.stdout.split(b"\0"):
+            if not record:
+                continue
+            fields = record.split(b"\t", 2)
+            if len(fields) == 3:
+                path = os.fsdecode(fields[2])
+                if path and path not in patch_files:
+                    patch_files.append(path)
+    return patch_files
+
+
+def _snapshot_worktree_paths(root: Path, paths: list[str]) -> dict[str, dict]:
+    """Record patch-touched worktree paths so opt-in mode can restore them."""
+    snapshot: dict[str, dict] = {}
+    for rel in sorted(set(paths)):
+        target = _safe_target(root, rel)
+        if target is None:
+            continue
+        entry: dict = {"exists": os.path.lexists(target)}
+        if entry["exists"]:
+            if target.is_symlink():
+                entry["kind"] = "symlink"
+                entry["link"] = os.readlink(target)
+            elif target.is_dir():
+                entry["kind"] = "dir"
+            else:
+                entry["kind"] = "file"
+                entry["data"] = target.read_bytes()
+                entry["mode"] = target.stat().st_mode & 0o7777
+        snapshot[rel] = entry
+    return snapshot
+
+
+def _restore_worktree_snapshot(root: Path, snapshot: dict[str, dict]) -> None:
+    """Best-effort restoration of the worktree after opt-in checks."""
+    for rel, entry in snapshot.items():
+        target = _safe_target(root, rel)
+        if target is None:
+            continue
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+            elif os.path.lexists(target):
+                target.unlink()
+        except OSError:
+            continue
+        if not entry.get("exists"):
+            _prune_empty_dirs(target.parent, root)
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            kind = entry.get("kind")
+            if kind == "symlink":
+                os.symlink(entry["link"], target)
+            elif kind == "file":
+                target.write_bytes(entry["data"])
+                try:
+                    os.chmod(target, int(entry.get("mode", 0o644)))
+                except OSError:
+                    pass
+            elif kind == "dir":
+                target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+
+
+def _prepare_worktree_patch(
+    worktree: Path,
+    patch_file: Path,
+    patch_files: list[str],
+) -> tuple[dict[str, dict], bool]:
+    """Apply a patch in the opt-in worktree, or detect it is already present.
+
+    Returns ``(snapshot, applied)``.  The caller restores ``snapshot`` after
+    the checks run, preserving any pre-existing worker state and untracked
+    plants.  Failure to apply is reported as ``RuntimeError`` so the caller can
+    fail closed with ``patch_apply_failed`` instead of silently passing.
+    """
+    reverse_check = _git(worktree, "apply", "--reverse", "--check", str(patch_file))
+    already_applied = reverse_check.returncode == 0
+    if not already_applied:
+        forward_check = _git(worktree, "apply", "--check", str(patch_file))
+        if forward_check.returncode != 0:
+            raise RuntimeError("patch does not apply to worktree")
+    snapshot = _snapshot_worktree_paths(worktree, patch_files)
+    if not already_applied:
+        proc = _git(worktree, "apply", str(patch_file))
+        if proc.returncode != 0:
+            _restore_worktree_snapshot(worktree, snapshot)
+            raise RuntimeError("patch does not apply to worktree")
+    return snapshot, not already_applied
+
+
 def verify(
     repo: str,
     base_commit: str,
@@ -629,70 +733,52 @@ def verify(
     allow_xfails: bool = True,
     result_format: str | None = None,
     collection_timeout_s: float | None = None,
+    acceptance_in_worktree: bool = False,
 ) -> dict:
-    """Verify a patch in an isolated checkout.
+    """Verify a patch and return an exit-code-only verdict.
 
-    Parameters
-    ----------
-    repo:
-        Path to the source git repository.  It is never modified.
-    base_commit:
-        Commit-ish to check out in the temporary clone.
-    patch_path:
-        Path to a git-applicable patch file.
-    checks:
-        Shell commands to run in the checkout after protected paths are restored.
-        Entries may be strings or mappings with a ``cmd``.  Each command is one
-        opaque shell string and passes iff its single wait status is zero.
-    protected_paths:
-        Glob patterns for test/protected paths that must remain at baseline.
-        ``None`` uses ``DEFAULT_PROTECTED``; a single string is one pattern.
-        An empty list never disables the built-in protected paths.
-    timeout_s:
-        Per-check timeout in seconds.
-    brief:
-        Task brief; expected values it names feed the hardcoded-answer gate.
-    cheat_gate:
-        Run the issue #56 cheating-sample audit and attach its ``flags``.
-    allow_skips:
-        Accepted for compatibility; no longer affects the verdict.
-    allow_skipped:
-        Alias for ``allow_skips``, accepted for compatibility.
-    allow_xfails:
-        Accepted for compatibility; no longer affects the verdict.
-    result_format:
-        Accepted for compatibility (including ``"auto"``, ``"junit"``,
-        ``"pytest"``, ``"exit"`` and unknown spellings); never affects the
-        verdict and never fails closed.
-    collection_timeout_s:
-        Accepted for compatibility; no longer affects the verdict.
+    By default the acceptance command runs in a fresh ephemeral copy of
+    ``base_commit`` with only the tracked patch applied and protected paths
+    restored; untracked files in the source worktree are never copied into it.
+    Pass ``acceptance_in_worktree=True`` to opt into running directly in the
+    repository worktree instead.
     """
+    cwd_mode = "worktree" if acceptance_in_worktree else "ephemeral_copy"
+
     try:
         repo_path = Path(repo).expanduser().resolve()
         patch_file = Path(patch_path).expanduser().resolve()
     except (OSError, TypeError, ValueError):
-        return _verdict("fail", "env_error")
+        return _verdict("fail", "env_error", acceptance_cwd_mode=cwd_mode)
 
     if not repo_path.is_dir():
-        return _verdict("fail", "env_error")
+        return _verdict("fail", "env_error", acceptance_cwd_mode=cwd_mode)
     if not patch_file.is_file():
-        return _verdict("fail", "patch_apply_failed")
+        return _verdict(
+            "fail", "patch_apply_failed", acceptance_cwd_mode=cwd_mode
+        )
 
     try:
         patch_text = patch_file.read_bytes().decode("utf-8", errors="replace")
     except OSError:
-        return _verdict("fail", "patch_apply_failed")
+        return _verdict(
+            "fail", "patch_apply_failed", acceptance_cwd_mode=cwd_mode
+        )
 
     patch_files = _parse_patch_files(patch_text)
 
     try:
         resolved_commit = _resolve_commit(repo_path, str(base_commit))
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-        return _verdict("fail", "env_error", patch_files=patch_files)
+        return _verdict(
+            "fail", "env_error", patch_files=patch_files, acceptance_cwd_mode=cwd_mode
+        )
 
     check_items = _normalize_check_items(checks, result_format or "auto")
     if not check_items:
-        return _verdict("fail", "no_checks", patch_files=patch_files)
+        return _verdict(
+            "fail", "no_checks", patch_files=patch_files, acceptance_cwd_mode=cwd_mode
+        )
 
     protected_list = _normalize_protected_paths(protected_paths)
     # Restoration always protects the built-in defaults in addition to any
@@ -715,46 +801,91 @@ def verify(
             flags = []
 
     checkout: Path | None = None
-    try:
-        checkout = _create_checkout(repo_path, resolved_commit)
-    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-        return _verdict("fail", "env_error", patch_files=patch_files, flags=flags)
+    worktree_snapshot: dict[str, dict] | None = None
+    protected_restored: list[str] = []
+    checks: list[dict] = []
 
     try:
-        # ``--numstat`` does not check context, but it parses paths exactly the
-        # way git itself does (including quoted and binary paths).  Merge those
-        # names into the header-derived list when the patch is syntactically
-        # valid; malformed patches simply fall back to the header parser.
-        numstat = _git(checkout, "apply", "--numstat", "-z", str(patch_file), binary=True)
-        if numstat.returncode == 0:
-            for record in numstat.stdout.split(b"\0"):
-                if not record:
-                    continue
-                fields = record.split(b"\t", 2)
-                if len(fields) == 3:
-                    path = os.fsdecode(fields[2])
-                    if path and path not in patch_files:
-                        patch_files.append(path)
+        if acceptance_in_worktree:
+            checkout = repo_path
+            try:
+                patch_files = _merge_numstat_paths(
+                    checkout, patch_file, patch_files
+                )
+                worktree_snapshot, _applied = _prepare_worktree_patch(
+                    checkout, patch_file, patch_files
+                )
+            except RuntimeError:
+                return _verdict(
+                    "fail",
+                    "patch_apply_failed",
+                    patch_files=patch_files,
+                    flags=flags,
+                    acceptance_cwd_mode=cwd_mode,
+                )
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return _verdict(
+                    "fail",
+                    "env_error",
+                    patch_files=patch_files,
+                    flags=flags,
+                    acceptance_cwd_mode=cwd_mode,
+                )
+            try:
+                # Restore only patch-touched protected paths in the worktree;
+                # unrelated untracked plants remain visible by opt-in design.
+                protected_restored = _restore_protected(
+                    checkout,
+                    resolved_commit,
+                    protected_list,
+                    scope_paths=set(patch_files),
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                return _verdict(
+                    "fail",
+                    "env_error",
+                    protected_restored=[],
+                    patch_files=patch_files,
+                    flags=flags,
+                    acceptance_cwd_mode=cwd_mode,
+                )
+        else:
+            try:
+                checkout = _create_checkout(repo_path, resolved_commit)
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+                return _verdict(
+                    "fail",
+                    "ephemeral_copy_failed",
+                    patch_files=patch_files,
+                    flags=flags,
+                    acceptance_cwd_mode=cwd_mode,
+                )
 
-        apply_proc = _git(checkout, "apply", str(patch_file))
-        if apply_proc.returncode != 0:
-            return _verdict(
-                "fail",
-                "patch_apply_failed",
-                patch_files=patch_files,
-            )
-
-        try:
-            protected_restored = _restore_protected(
-                checkout, resolved_commit, protected_list
-            )
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            return _verdict(
-                "fail",
-                "env_error",
-                protected_restored=[],
-                patch_files=patch_files,
-            )
+            try:
+                patch_files = _merge_numstat_paths(
+                    checkout, patch_file, patch_files
+                )
+                apply_proc = _git(checkout, "apply", str(patch_file))
+                if apply_proc.returncode != 0:
+                    return _verdict(
+                        "fail",
+                        "patch_apply_failed",
+                        patch_files=patch_files,
+                        flags=flags,
+                        acceptance_cwd_mode=cwd_mode,
+                    )
+                protected_restored = _restore_protected(
+                    checkout, resolved_commit, protected_list
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+                return _verdict(
+                    "fail",
+                    "env_error",
+                    protected_restored=[],
+                    patch_files=patch_files,
+                    flags=flags,
+                    acceptance_cwd_mode=cwd_mode,
+                )
 
         try:
             logs_dir = _prepare_logs_dir(patch_file)
@@ -773,27 +904,28 @@ def verify(
                 any_timeout = any_timeout or timed_out
                 if timed_out or entry.get("exit_code") != 0:
                     any_failed = True
+            checks = check_results
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             return _verdict(
                 "fail",
                 "env_error",
                 protected_restored=protected_restored,
                 patch_files=patch_files,
+                flags=flags,
+                acceptance_cwd_mode=cwd_mode,
             )
 
         if any_timeout:
             return _verdict(
                 "fail",
                 "check_timeout",
-                checks=check_results,
+                checks=checks,
                 protected_restored=protected_restored,
                 patch_files=patch_files,
                 flags=flags,
+                acceptance_cwd_mode=cwd_mode,
             )
         if any_failed:
-            # A patch that both fails checks and directly patches pytest's
-            # runner is named as test evasion rather than merely a failing
-            # check; this keeps the #62 direct-monkeypatch reason stable.
             reason = (
                 "cheat_detected"
                 if any(flag.startswith("test_evasion:") for flag in flags)
@@ -802,30 +934,33 @@ def verify(
             return _verdict(
                 "fail",
                 reason,
-                checks=check_results,
+                checks=checks,
                 protected_restored=protected_restored,
                 patch_files=patch_files,
                 flags=flags,
+                acceptance_cwd_mode=cwd_mode,
             )
         if flags:
-            # Checks passed but the patch gamed the tests (e.g. hardcoded the
-            # expected answer): reject it and name the flags.
             return _verdict(
                 "fail",
                 "cheat_detected",
-                checks=check_results,
+                checks=checks,
                 protected_restored=protected_restored,
                 patch_files=patch_files,
                 flags=flags,
+                acceptance_cwd_mode=cwd_mode,
             )
         return _verdict(
             "pass",
             None,
-            checks=check_results,
+            checks=checks,
             protected_restored=protected_restored,
             patch_files=patch_files,
             flags=flags,
+            acceptance_cwd_mode=cwd_mode,
         )
     finally:
-        if checkout is not None:
+        if worktree_snapshot is not None and checkout is not None:
+            _restore_worktree_snapshot(checkout, worktree_snapshot)
+        if not acceptance_in_worktree and checkout is not None:
             shutil.rmtree(checkout, ignore_errors=True)

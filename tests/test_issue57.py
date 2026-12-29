@@ -112,14 +112,19 @@ def test_whitelist_restore_blocks_pytest_poisoning(
         patch_name=f"{filename}.patch",
     )
     check = _pytest_cmd()
+    protected = ["tests/**"]
     if check_mode == "plugin":
         check = (
             f"PYTHONPATH=. {shlex.quote(sys.executable)} -m pytest "
             "-p evil_plugin -q tests/test_calc.py"
         )
+        # S3 keeps ordinary source files from the tracked patch in the
+        # ephemeral copy; an explicitly protected plugin path must still be
+        # restored before checks run.
+        protected.append(filename)
 
     result = verify(
-        str(root), base, str(patch), [check], ["tests/**"], timeout_s=30
+        str(root), base, str(patch), [check], protected, timeout_s=30
     )
 
     assert result["verdict"] == "fail", result
