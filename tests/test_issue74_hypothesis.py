@@ -45,8 +45,11 @@ PASS_CMD = ["/bin/sh", "-c", "exit 0"]
 FAIL_CMD = ["/bin/sh", "-c", "exit 3"]
 
 STATE_SETTINGS = settings(
-    max_examples=20,
-    stateful_step_count=12,
+    # Issue #85 audit: 20 examples x 12 mostly-noop steps let 11 real bugs
+    # slip through.  Keep runtime bounded while driving every chain/restart
+    # path repeatedly and checking stronger crash invariants after every rule.
+    max_examples=30,
+    stateful_step_count=18,
     deadline=None,
     derandomize=True,
     suppress_health_check=[HealthCheck.too_slow],
@@ -55,6 +58,11 @@ STATE_SETTINGS = settings(
 
 class _SimulatedCrash(BaseException):
     """Stands in for SIGKILL: escapes Exception handlers and abandons state."""
+
+
+# Cross-example coverage counters: the wrapper test asserts the strengthened
+# state machine actually exercised continuation and restart paths repeatedly.
+_STATE_MACHINE_COVERAGE: Counter[str] = Counter()
 
 
 class SupervisorCrashConsistency(RuleBasedStateMachine):
@@ -70,6 +78,11 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
         self.queue_seq = 0
         self.sealed_counts: Counter[tuple[str, str, str]] = Counter()
         self.active_generations: dict[Path, dict] = {}
+        self.queue_generations: list[dict] = []
+        self.queue_launches = 0
+        self.restart_launches = 0
+        self.continuation_checks = 0
+        self.restart_checks = 0
         self._patches = [
             patch.object(runner, "start_run", new=self._fake_start_run),
             patch.object(supervisor, "_await_first_terminal", new=lambda *a, **k: None),
@@ -125,12 +138,16 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
         return None
 
     def _write_queue(self, payload: dict, name: str | None = None) -> Path | None:
-        if len(list((self.runs_dir / "queue").glob("*.json"))) >= 6:
+        if len(list((self.runs_dir / "queue").glob("*.json"))) >= 12:
             return None
         self.queue_seq += 1
         qdir = self.runs_dir / "queue"
         qdir.mkdir(parents=True, exist_ok=True)
         path = qdir / (name or f"{self.queue_seq:03d}.json")
+        if path in self.active_generations:
+            # A manager rewrite of the same path is a new generation; the old
+            # bytes were intentionally superseded, not lost by the supervisor.
+            self.active_generations[path]["superseded"] = True
         text = json.dumps(payload, sort_keys=True)
         path.write_text(text, encoding="utf-8")
         digest = supervisor._queue_content_sha256(path)
@@ -141,12 +158,16 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
             expected_key = explicit_key or supervisor._deterministic_queue_key(path, digest)
         else:
             expected_key = explicit_key if (launchable and explicit_key) else None
-        self.active_generations[path] = {
+        gen = {
+            "path": path,
             "sha256": digest,
             "expected_key": expected_key,
             "bound": bound,
             "launchable": bool(launchable),
+            "superseded": False,
         }
+        self.queue_generations.append(gen)
+        self.active_generations[path] = gen
         return path
 
     def _fake_start_run(self, store: RunStore, *, repo: str, task: str, key=None, **kw):
@@ -157,6 +178,8 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
         claim = kw.get("queue_claim") if isinstance(kw.get("queue_claim"), dict) else None
         if claim is not None:
             assert isinstance(key, str) and key, "queue-launched run was keyless"
+            self.queue_launches += 1
+            _STATE_MACHINE_COVERAGE["queue_launches"] += 1
             if claim.get("queue_sha256"):
                 expected = supervisor._deterministic_queue_key(
                     Path(claim["queue_file"]), claim["queue_sha256"]
@@ -165,6 +188,9 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
                     # Explicit queue keys are allowed, but a keyless item must
                     # have the deterministic derived key on the run.
                     pass
+        if isinstance(key, str) and key.endswith("-retry1"):
+            self.restart_launches += 1
+            _STATE_MACHINE_COVERAGE["restart_launches"] += 1
         self.run_seq += 1
         run_id = f"r{self.run_seq:04d}"
         run_dir = store.run_dir(run_id)
@@ -379,10 +405,103 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
                 state = supervisor.read_state(d)
                 assert state.get("acked_id"), f"terminal run {d.name} stalled unacked: {status}"
 
+    # -- rules that force real continuation/restart paths -----------------
+
+    def _start_fresh_run(self, keyed: bool) -> str:
+        self.run_seq += 1
+        key = f"fresh-{self.run_seq}" if keyed else None
+        out, rc = runner.start_run(
+            self.store,
+            repo=str(self.repo),
+            task=f"fresh-{self.run_seq}",
+            key=key,
+            wall_minutes=1,
+        )
+        assert rc == 0 and isinstance(out, dict) and out.get("run_id"), out
+        return str(out["run_id"])
+
     @rule(mode=st.sampled_from(["keyed", "keyless"]))
-    def replace_intent_queue_and_recover(self, mode: str) -> None:
-        """Manager puts a NEW task in a same-named queue file during a crash,
-        then recovery runs; the replacement must never be silently deleted."""
+    def drive_queue_continuation(self, mode: str) -> None:
+        """Force a done run to launch a queued item, repeatedly."""
+        rid = self._start_fresh_run(mode == "keyed")
+        payload = {
+            "repo": str(self.repo),
+            "task": f"drive-chain-{self.queue_seq + 1}",
+            "wall_minutes": 1,
+        }
+        if mode == "keyed":
+            payload["key"] = f"drive-chain-key-{self.queue_seq + 1}"
+        qpath = self._write_queue(payload)
+        if qpath is None:
+            return
+        before = {d.name for d in self._run_dirs()}
+        self._finish_run(rid, "done")
+        summary, rc = supervisor.supervise_once(self.store)
+        assert rc == 0 and summary.get("ok"), summary
+        after = {d.name for d in self._run_dirs()}
+        new_runs = after - before
+        assert new_runs, f"done continuation launched nothing: {summary}"
+        self.continuation_checks += 1
+
+    @rule(mode=st.sampled_from(["keyed", "keyless"]))
+    def drive_infra_restart(self, mode: str) -> None:
+        """Force an infra failure to auto-restart once, then settle the retry."""
+        rid = self._start_fresh_run(mode == "keyed")
+        before = {d.name for d in self._run_dirs()}
+        self._finish_run(rid, "failed")
+        summary, rc = supervisor.supervise_once(self.store)
+        assert rc == 0 and summary.get("ok"), summary
+        assert summary.get("restarts"), f"infra failure did not restart: {summary}"
+        retry_id = summary["restarts"][0]
+        assert retry_id not in before
+        retry_key = self._run_brief(retry_id).get("key")
+        assert isinstance(retry_key, str) and retry_key.endswith("-retry1"), retry_key
+        self.restart_checks += 1
+        # A successful retry must settle and keep the chain moving.
+        self._finish_run(retry_id, "done")
+        summary2, rc2 = supervisor.supervise_once(self.store)
+        assert rc2 == 0 and summary2.get("ok"), summary2
+
+    @rule(
+        fault=st.sampled_from(
+            [
+                "write_state_before",
+                "write_state_after",
+                "write_card_before",
+                "write_card_after",
+                "consume_before",
+                "consume_after",
+            ]
+        ),
+        mode=st.sampled_from(["keyed", "keyless"]),
+        nth=st.integers(min_value=1, max_value=3),
+    )
+    def drive_crash_then_recover(self, fault: str, mode: str, nth: int) -> None:
+        """Abandon a pass at a durable write point, then prove recovery leaves
+        every terminal event settled with no duplicate/lost queue item."""
+        rid = self._start_fresh_run(mode == "keyed")
+        payload = {
+            "repo": str(self.repo),
+            "task": f"crash-chain-{self.queue_seq + 1}",
+            "wall_minutes": 1,
+        }
+        if mode == "keyed":
+            payload["key"] = f"crash-chain-key-{self.queue_seq + 1}"
+        if self._write_queue(payload) is None:
+            return
+        self._finish_run(rid, "done")
+        self._supervise_with_fault(fault, nth)
+        summary, rc = supervisor.supervise_once(self.store)
+        assert rc == 0 and summary.get("ok"), summary
+        for d in self._run_dirs():
+            status = self._run_status(d.name)
+            if status.get("state") in ("done", "failed"):
+                state = supervisor.read_state(d)
+                assert state.get("acked_id"), (
+                    f"crash recovery left {d.name} stalled unacked: {summary}"
+                )
+
+    def _intent_queue_candidates(self) -> list[Path]:
         candidates: list[Path] = []
         for d in self._run_dirs():
             state = supervisor.read_state(d)
@@ -398,6 +517,29 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
                     raw = entry.get("path")
                     if isinstance(raw, str) and raw and Path(raw).is_file():
                         candidates.append(Path(raw))
+        return candidates
+
+    @rule(mode=st.sampled_from(["keyed", "keyless"]))
+    def replace_intent_queue_and_recover(self, mode: str) -> None:
+        """Manager puts a NEW task in a same-named queue file during a crash,
+        then recovery runs; the replacement must never be silently deleted."""
+        candidates = self._intent_queue_candidates()
+        if not candidates:
+            # Force the exact crash-intent state this rule guards instead of
+            # relying on a random earlier rule to leave one behind.
+            rid = self._start_fresh_run(mode == "keyed")
+            payload = {
+                "repo": str(self.repo),
+                "task": f"intent-{self.queue_seq + 1}",
+                "wall_minutes": 1,
+            }
+            if mode == "keyed":
+                payload["key"] = f"intent-key-{self.queue_seq + 1}"
+            if self._write_queue(payload) is None:
+                return
+            self._finish_run(rid, "done")
+            self._supervise_with_fault("consume_before", 1)
+            candidates = self._intent_queue_candidates()
         if not candidates:
             return
         target = sorted(set(candidates), key=lambda p: p.name)[0]
@@ -409,15 +551,21 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
         if mode == "keyed":
             replacement["key"] = f"replacement-key-{self.queue_seq + 1}"
         self._write_queue(replacement, name=target.name)
-        expected = self.active_generations[target]["expected_key"]
+        replacement_sha = supervisor._queue_content_sha256(target)
         summary, _ = supervisor.supervise_once(self.store)
         assert summary.get("ok"), summary
         # Either the replacement stayed (mismatch => leave, treat as new), or
-        # it was legitimately launched by a later real item with its key.
+        # it was legitimately launched by a later real item with its exact
+        # filename+content claim.
         if not target.exists():
-            assert expected and self._runs_with_key(expected), (
-                "changed queue file was deleted without a corresponding launch"
-            )
+            launched = [
+                d.name
+                for d in self._run_dirs()
+                if isinstance(self._run_brief(d.name).get("queue_claim"), dict)
+                and self._run_brief(d.name)["queue_claim"].get("queue_file") == target.name
+                and self._run_brief(d.name)["queue_claim"].get("queue_sha256") == replacement_sha
+            ]
+            assert launched, "changed queue file was deleted without a corresponding launch"
 
     # -- invariants ------------------------------------------------------
 
@@ -431,24 +579,89 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
                 seen.add(key)
 
     @invariant()
+    def terminal_events_unique_and_parseable(self) -> None:
+        for d in self._run_dirs():
+            events_path = d / "events.jsonl"
+            assert events_path.is_file(), f"missing events.jsonl for {d.name}"
+            events = []
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise AssertionError(
+                        f"corrupt event line in {d.name}: {line!r}"
+                    ) from exc
+            terminals = [e for e in events if e.get("kind") == "terminal"]
+            assert len(terminals) <= 1, (
+                f"duplicate terminal events in {d.name}: {terminals}"
+            )
+            status = self._run_status(d.name)
+            if status.get("state") in ("done", "failed"):
+                assert len(terminals) == 1, (
+                    f"terminal status without exactly one terminal event: {d.name}"
+                )
+
+    @invariant()
+    def state_files_always_valid_json(self) -> None:
+        for d in self._run_dirs():
+            state_path = d / supervisor.SUPERVISOR_STATE_FILE
+            if state_path.exists():
+                try:
+                    data = json.loads(state_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise AssertionError(
+                        f"invalid supervisor-state.json after crash in {d.name}"
+                    ) from exc
+                assert isinstance(data, dict), data
+                assert {
+                    "acked_id",
+                    "actions",
+                    "retry_count",
+                    "restart_used",
+                    "next_started",
+                } <= set(data), data
+        qdir = self.runs_dir / "queue"
+        if qdir.is_dir():
+            for qfile in qdir.glob("*.json"):
+                try:
+                    json.loads(qfile.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise AssertionError(f"corrupt queue JSON {qfile.name}") from exc
+
+    @invariant()
     def sealed_check_completed_at_most_once(self) -> None:
         for (_run_id, _tag, _cmd), count in self.sealed_counts.items():
             assert count == 1, f"sealed check executed {count} times"
 
     @invariant()
     def queue_generations_accounted_for(self) -> None:
-        for path, gen in list(self.active_generations.items()):
+        for gen in self.queue_generations:
+            if gen.get("superseded"):
+                continue
+            path = gen["path"]
+            digest = gen["sha256"]
             if path.exists():
                 actual = supervisor._queue_content_sha256(path)
-                assert actual == gen["sha256"], (
+                assert actual == digest, (
                     f"queue file {path.name} changed outside the model"
                 )
                 continue
-            # A missing generation must have been legitimately consumed:
-            # either it launched the run with its expected key, or it was a
-            # self/sealed association of an existing terminal run.
-            expected = gen.get("expected_key")
-            if expected and self._runs_with_key(expected):
+            # A missing generation must be accounted for by exactly one run
+            # whose queue_claim matches its filename and exact content hash.
+            matching = [
+                d.name
+                for d in self._run_dirs()
+                if isinstance(self._run_brief(d.name).get("queue_claim"), dict)
+                and self._run_brief(d.name)["queue_claim"].get("queue_file") == path.name
+                and self._run_brief(d.name)["queue_claim"].get("queue_sha256") == digest
+            ]
+            if matching:
+                assert len(matching) == 1, (
+                    f"queue generation {path.name}/{digest[:8]} launched "
+                    f"{len(matching)} times: {matching}"
+                )
                 continue
             bound = gen.get("bound")
             if bound and (self.runs_dir / bound).is_dir():
@@ -456,8 +669,23 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
                 if status.get("state") in ("done", "failed"):
                     continue
             raise AssertionError(
-                f"queue generation {path.name} vanished without a launch/association"
+                f"queue generation {path.name}/{digest[:8]} vanished without "
+                "a launch/association"
             )
+
+    @invariant()
+    def no_duplicate_launch_for_same_file(self) -> None:
+        claims: list[tuple[str, str]] = []
+        for d in self._run_dirs():
+            claim = self._run_brief(d.name).get("queue_claim")
+            if not isinstance(claim, dict):
+                continue
+            qfile = claim.get("queue_file")
+            digest = claim.get("queue_sha256")
+            if isinstance(qfile, str) and isinstance(digest, str):
+                claims.append((qfile, digest))
+        duplicates = [c for c, n in Counter(claims).items() if n > 1]
+        assert not duplicates, f"same queue file launched twice: {duplicates}"
 
     @invariant()
     def keyless_runs_have_deterministic_keys(self) -> None:
@@ -477,7 +705,7 @@ class SupervisorCrashConsistency(RuleBasedStateMachine):
                 assert key == expected, (key, expected)
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=60, deadline=None, derandomize=True)
 @given(
     name1=st.text(min_size=1, max_size=20),
     name2=st.text(min_size=1, max_size=20),
@@ -507,4 +735,7 @@ def test_deterministic_keyless_queue_key_contract(name1, name2, body1, body2):
             assert k1a != k2
 
 def test_supervisor_crash_consistency_state_machine():
+    _STATE_MACHINE_COVERAGE.clear()
     run_state_machine_as_test(SupervisorCrashConsistency, settings=STATE_SETTINGS)
+    assert _STATE_MACHINE_COVERAGE["queue_launches"] >= 20, _STATE_MACHINE_COVERAGE
+    assert _STATE_MACHINE_COVERAGE["restart_launches"] >= 10, _STATE_MACHINE_COVERAGE

@@ -570,9 +570,16 @@ def cmd_supervise(ns) -> int:
         # This process still carries credentials (or non-whitelisted env);
         # replace it with a clean-env supervisor before any sealed check runs.
         return _supervise_clean_intermediate(ns, store)
-    out, rc = supervisor.supervise_once(store, inbox=getattr(ns, "inbox", None))
-    if refused or getattr(ns, "key_handoff_refused", False):
+    refusal = bool(refused or getattr(ns, "key_handoff_refused", False))
+    out, rc = supervisor.supervise_once(
+        store,
+        inbox=getattr(ns, "inbox", None),
+        key_handoff_refused=refusal,
+    )
+    if refusal:
         out["key_handoff"] = "refused_no_isolation"
+        out.setdefault("key_handoff_reason", supervisor.KEY_HANDOFF_REFUSED_REASON)
+        out.setdefault("reason", supervisor.KEY_HANDOFF_REFUSED_REASON)
     emit(out)
     return rc
 

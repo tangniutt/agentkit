@@ -64,6 +64,15 @@ ACTION_LAUNCH_NEXT = "launch_next"
 ACTION_ESCALATE = "escalate"
 ACTION_SEALED_CHECK = "sealed_check"
 
+# Issue #85: a credential handoff refused under the issue #73 default must not
+# launch a doomed keyless continuation.  Card/summary reasons name both the
+# refusal and the explicit opt-in an operator can use to allow it.
+KEY_HANDOFF_REFUSED_REASON = (
+    "key_handoff_refused_no_isolation: credential handoff refused without UID "
+    "isolation; set AGENTKIT_ALLOW_UNISOLATED_KEY=1 or pass "
+    "--allow-unisolated-key to continue"
+)
+
 # A model_error caused by rate-limit/quota exhaustion must not be retried
 # into a daily cap.  Classification prefers structured HTTP status / error
 # type fields; free text is only checked for known quota signatures, never
@@ -359,6 +368,7 @@ def invoke_supervisor(
     api_key: str | None = None,
     api_key_fd: int | None = None,
     wait_s: float | None = None,
+    key_handoff_refused: bool = False,
 ) -> None:
     """Best-effort terminal hook: never fail (or block forever on) its caller.
 
@@ -379,6 +389,9 @@ def invoke_supervisor(
         # opted in.  The supervisor still runs to drain events and execute
         # sealed checks; it simply cannot launch credentialed follow-up runs.
         allowed = st.key_handoff_allowed()
+        refused = (not allowed) and bool(
+            key_handoff_refused or api_key is not None or api_key_fd is not None
+        )
         if not allowed:
             if api_key_fd is not None:
                 try:
@@ -401,6 +414,10 @@ def invoke_supervisor(
         )
         if read_fd is not None:
             cmd += ["--api-key-fd", str(read_fd)]
+        if refused:
+            # Issue #85: the supervisor must know the handoff was refused (not
+            # merely absent) so it does not launch a doomed keyless retry.
+            cmd += ["--key-handoff-refused"]
         proc: subprocess.Popen | None = None
         try:
             proc = subprocess.Popen(
@@ -1457,6 +1474,68 @@ def _existing_key_run(store: RunStore, key: object) -> str | None:
     return None
 
 
+def _queue_claim_run(
+    store: RunStore,
+    qfile: Path,
+    digest: str | None,
+    current_run_id: str | None,
+) -> str | None:
+    """Find a run that already claimed this exact queue item from this parent.
+
+    This is the crash-retry discriminator for keyless items: an interrupted
+    pass that launched from *current_run_id* can resume idempotently, while an
+    older run with the same deterministic filename+content key was a previous
+    submission and must not swallow a new one.
+    """
+    if not isinstance(current_run_id, str) or not current_run_id:
+        return None
+    if not store.runs_dir.is_dir():
+        return None
+    ignored = {"worktrees", QUEUE_DIRNAME, INBOX_DIRNAME, GROUPS_DIRNAME}
+    for entry in sorted(store.runs_dir.iterdir(), key=lambda p: p.name):
+        if (
+            not entry.is_dir()
+            or entry.is_symlink()
+            or entry.name in ignored
+            or entry.name.startswith(".")
+        ):
+            continue
+        brief = read_json(entry / "brief.json")
+        if not isinstance(brief, dict):
+            continue
+        claim = brief.get("queue_claim")
+        if not isinstance(claim, dict):
+            continue
+        if claim.get("parent_run_id") != current_run_id:
+            continue
+        if claim.get("queue_file") != qfile.name:
+            continue
+        expected = claim.get("queue_sha256")
+        if isinstance(expected, str) and expected and digest is not None:
+            if expected != digest:
+                continue
+        return entry.name
+    return None
+
+
+def _next_available_queue_key(store: RunStore, base_key: str) -> str:
+    """Return *base_key* or the first free suffixed variant.
+
+    A keyless queue item's deterministic key is reused only for crash recovery
+    of the same submission.  Once that key belongs to an older consumed run, a
+    genuinely new submission gets a fresh key instead of being silently
+    deduplicated by idempotency.
+    """
+    if _existing_key_run(store, base_key) is None:
+        return base_key
+    n = 2
+    while True:
+        candidate = f"{base_key}-{n}"
+        if _existing_key_run(store, candidate) is None:
+            return candidate
+        n += 1
+
+
 def _stamp_launched_run(
     store: RunStore,
     run_id: str,
@@ -1498,6 +1577,7 @@ def _launch_next_brief(
     errors: list[str] | None = None,
     consume: bool = True,
     meta: dict | None = None,
+    launch_blocked_reason: str | None = None,
 ) -> tuple[str | None, Path | None]:
     """Launch the first launchable queue brief and (optionally) consume it once.
 
@@ -1559,6 +1639,21 @@ def _launch_next_brief(
             bound_id = explicit_rid
         if bound_id is None and key is not None:
             bound_id = _existing_key_run(store, key)
+
+        effective_key = key
+        if bound_id is None and key is None:
+            derived_key = _deterministic_queue_key(qfile, digest)
+            claimed = _queue_claim_run(store, qfile, digest, current_run_id)
+            if claimed is not None:
+                # Crash-retry of this exact item from this parent: let the
+                # existing claim branch below resume/consume idempotently.
+                bound_id = claimed
+                effective_key = derived_key
+            else:
+                # Same filename+bytes after the prior run already exists is a
+                # NEW submission, not a retry: use a fresh key so start_run
+                # cannot silently return the old run.
+                effective_key = _next_available_queue_key(store, derived_key)
 
         if bound_id is not None:
             run_brief = read_json(store.run_dir(bound_id) / "brief.json")
@@ -1631,10 +1726,20 @@ def _launch_next_brief(
             # and keep looking rather than launching it or stalling the queue.
             continue
 
+        if launch_blocked_reason is not None:
+            # Credential handoff was refused; do not launch a keyless worker
+            # that would only burn a retry/model call.  Leave the item in
+            # place so an opted-in supervisor can continue it later.
+            launch_meta["launch_refused"] = launch_blocked_reason
+            launch_meta["refused_queue"] = {
+                "path": str(qfile.resolve()),
+                "sha256": digest,
+            }
+            return None, None
+
         wall_minutes = brief["wall_minutes"]
         if wall_minutes is None:
             wall_minutes = runner.DEFAULT_WALL_MINUTES
-        effective_key = key if key is not None else _deterministic_queue_key(qfile, digest)
         claim = {
             "parent_run_id": current_run_id,
             "queue_file": qfile.name,
@@ -2589,7 +2694,13 @@ def _resume_next_intent(
     return result
 
 
-def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
+def _drain_run(
+    store: RunStore,
+    run_dir: Path,
+    inbox_dir: Path,
+    *,
+    key_handoff_refused: bool = False,
+) -> dict | None:
     run_id = run_dir.name
 
     # status.json is truth; the journal event is the wake/audit record.
@@ -2702,6 +2813,11 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                         errors=launch_errors,
                         consume=False,
                         meta=launch_meta,
+                        launch_blocked_reason=(
+                            KEY_HANDOFF_REFUSED_REASON
+                            if key_handoff_refused
+                            else None
+                        ),
                     )
                 except Exception as e:  # noqa: BLE001 - verdict must survive
                     launch_errors.append(f"chain: {type(e).__name__}")
@@ -2714,6 +2830,10 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             else:
                 verdict_kind = SEALED_FAIL_KIND
                 verdict_reason = card_reason
+            launch_refused = launch_meta.get("launch_refused")
+            if launch_refused:
+                actions.append(ACTION_ESCALATE)
+                verdict_reason = launch_refused
             verdict = "pass" if passed else "fail"
             result_action = (
                 ACTION_LAUNCH_NEXT if next_run_id else ACTION_SEALED_CHECK
@@ -2763,6 +2883,30 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                     kind=verdict_kind,
                 )
             )
+            if launch_refused:
+                # Keep the terminal event unacked and the queued item intact:
+                # an operator who opts in can then continue the chain, while
+                # the sealed verdict itself is already durable and cached.
+                write_state(
+                    run_dir,
+                    {
+                        "acked_id": None,
+                        "actions": actions,
+                        "retry_count": retry_count,
+                        "restart_used": restart_used,
+                        "next_started": False,
+                    },
+                )
+                return {
+                    "run_id": run_id,
+                    "event_id": event_id,
+                    "action": ACTION_ESCALATE,
+                    "actions": actions,
+                    "card": card_path,
+                    "verdict": verdict,
+                    "reason": verdict_reason,
+                    "exit_code": check_rc,
+                }
             _consume_intent_queues(intent)
             write_state(
                 run_dir,
@@ -2802,6 +2946,9 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
                 errors=launch_errors,
                 consume=False,
                 meta=launch_meta,
+                launch_blocked_reason=(
+                    KEY_HANDOFF_REFUSED_REASON if key_handoff_refused else None
+                ),
             )
         except Exception as e:  # noqa: BLE001 - never wedge the done run
             launch_errors.append(f"chain: {type(e).__name__}")
@@ -2809,6 +2956,40 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
             next_qfile = None
         if next_run_id:
             actions.append(ACTION_LAUNCH_NEXT)
+        launch_refused = launch_meta.get("launch_refused")
+        if launch_refused:
+            actions.append(ACTION_ESCALATE)
+            card_path = str(
+                _write_card(
+                    inbox_dir,
+                    run_id,
+                    event,
+                    launch_refused,
+                    actions,
+                    retry_count,
+                    diffstat,
+                    paths,
+                    recommended_next,
+                )
+            )
+            write_state(
+                run_dir,
+                {
+                    "acked_id": None,
+                    "actions": actions,
+                    "retry_count": retry_count,
+                    "restart_used": restart_used,
+                    "next_started": False,
+                },
+            )
+            return {
+                "run_id": run_id,
+                "event_id": event_id,
+                "action": ACTION_ESCALATE,
+                "actions": actions,
+                "card": card_path,
+                "reason": launch_refused,
+            }
         card_needed = bool(restart_used)
         consume_entries = _unique_queue_entries(
             assoc_entries
@@ -2904,6 +3085,42 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
         return result
 
     quota_no_restart = reason == "model_error" and _is_quota_error(status, event)
+    if key_handoff_refused and reason in INFRA_REASONS and not is_retry and not quota_no_restart:
+        actions.append(ACTION_ESCALATE)
+        card_path = str(
+            _write_card(
+                inbox_dir,
+                run_id,
+                event,
+                KEY_HANDOFF_REFUSED_REASON,
+                actions,
+                retry_count,
+                diffstat,
+                paths,
+                recommended_next,
+            )
+        )
+        # Do not increment retry_count/restart_used and do not ack: if the
+        # operator opts in, a later supervise call can still perform the one
+        # allowed retry; meanwhile the card names exactly what was refused.
+        write_state(
+            run_dir,
+            {
+                "acked_id": None,
+                "actions": actions,
+                "retry_count": retry_count,
+                "restart_used": restart_used,
+                "next_started": False,
+            },
+        )
+        return {
+            "run_id": run_id,
+            "event_id": event_id,
+            "action": ACTION_ESCALATE,
+            "actions": actions,
+            "card": card_path,
+            "reason": KEY_HANDOFF_REFUSED_REASON,
+        }
     if reason in INFRA_REASONS and not is_retry and not quota_no_restart:
         # Retry inherits any original sealed acceptance association (issue #64)
         # so a successful retry is gated on the same check and consumes the
@@ -3011,7 +3228,13 @@ def _drain_run(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
     }
 
 
-def _drain_run_flagged(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict | None:
+def _drain_run_flagged(
+    store: RunStore,
+    run_dir: Path,
+    inbox_dir: Path,
+    *,
+    key_handoff_refused: bool = False,
+) -> dict | None:
     """_drain_run + a ``reconciled`` flag when a synthesized event was drained."""
     status = read_json(run_dir / "status.json")
     run_state = status.get("state") if isinstance(status, dict) else None
@@ -3020,14 +3243,19 @@ def _drain_run_flagged(store: RunStore, run_dir: Path, inbox_dir: Path) -> dict 
         run_state in ("done", "failed")
         and not _has_terminal_event(terminals, run_dir.name, status)
     )
-    res = _drain_run(store, run_dir, inbox_dir)
+    res = _drain_run(
+        store, run_dir, inbox_dir, key_handoff_refused=key_handoff_refused
+    )
     if res is not None:
         res["reconciled"] = bool(needs_reconcile)
     return res
 
 
 def supervise_once(
-    store: RunStore, inbox: str | Path | None = None
+    store: RunStore,
+    inbox: str | Path | None = None,
+    *,
+    key_handoff_refused: bool = False,
 ) -> tuple[dict, int]:
     """Drain unacked terminal events under an exclusive flock.
 
@@ -3044,16 +3272,17 @@ def supervise_once(
         os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
     )
     key_handoff = None
-    if key_present:
-        if st.key_handoff_allowed():
-            if not st.get_process_api_key():
-                st.set_process_api_key(
-                    os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
-                )
-            key_handoff = "accepted"
-        else:
-            st.clear_process_api_key()
-            key_handoff = "refused_no_isolation"
+    refused_handoff = bool(key_handoff_refused)
+    if key_present and st.key_handoff_allowed():
+        if not st.get_process_api_key():
+            st.set_process_api_key(
+                os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+            )
+        key_handoff = "accepted"
+    elif key_present or refused_handoff:
+        st.clear_process_api_key()
+        refused_handoff = True
+        key_handoff = "refused_no_isolation"
     st.harden_if_credentials()
     if inbox:
         inbox_dir = Path(inbox).expanduser().resolve()
@@ -3088,7 +3317,12 @@ def supervise_once(
         run_dirs = _iter_run_dirs(store)
         for run_dir in run_dirs:
             try:
-                res = _drain_run_flagged(store, run_dir, inbox_dir)
+                res = _drain_run_flagged(
+                    store,
+                    run_dir,
+                    inbox_dir,
+                    key_handoff_refused=refused_handoff,
+                )
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{run_dir.name}: {type(e).__name__}")
                 continue
@@ -3146,4 +3380,9 @@ def supervise_once(
     }
     if key_handoff is not None:
         summary["key_handoff"] = key_handoff
+    if key_handoff == "refused_no_isolation":
+        # Name the refusal and the explicit opt-in in the summary itself, not
+        # only in the CLI post-processing wrapper.
+        summary["key_handoff_reason"] = KEY_HANDOFF_REFUSED_REASON
+        summary["reason"] = KEY_HANDOFF_REFUSED_REASON
     return summary, (1 if errors else 0)
