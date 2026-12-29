@@ -541,6 +541,10 @@ def cmd_supervise(ns) -> int:
     if getattr(ns, "allow_unisolated_key", False):
         os.environ[st.UNISOLATED_KEY_OPT_IN_ENV] = "1"
     fd = getattr(ns, "api_key_fd", None)
+    if fd is not None:
+        # Harden before validation/read even when main() is invoked in-process
+        # rather than through the isolated package-import bootstrap.
+        st.disable_dumpable()
     if fd is not None and not st.secret_fd_ready(fd):
         raise UsageError("--api-key-fd must be an open inherited pipe fd >= 3")
     env_key_present = bool(

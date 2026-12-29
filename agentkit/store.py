@@ -903,11 +903,16 @@ def next_dir_of_package() -> Path:
 
 
 def ensure_vendor_on_path() -> None:
-    """Make vendored minisweagent importable regardless of cwd/PYTHONPATH."""
+    """Make vendored packages importable without shadowing the stdlib.
+
+    ``sys.path`` is already initialized with the interpreter's stdlib entries
+    first.  Appending vendor keeps stdlib modules authoritative even when a
+    worker has planted a stdlib-named file under ``vendor/`` (issue #84).
+    """
     vendor = next_dir_of_package() / "vendor"
     vs = str(vendor)
     if vendor.is_dir() and vs not in sys.path:
-        sys.path.insert(0, vs)
+        sys.path.append(vs)
 
 
 # ---------------------------------------------------------------------------
@@ -1208,6 +1213,56 @@ def _proxy_env_has_credentials(name: str, value: object) -> bool:
     return False
 
 
+def proxy_credentials(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return proxy env vars whose URLs embed userinfo credentials."""
+    src = os.environ if base is None else base
+    out: dict[str, str] = {}
+    for name in PROXY_ENV_NAMES:
+        value = src.get(name)
+        if isinstance(value, str) and _url_has_userinfo(value):
+            out[name] = value
+    return out
+
+
+def serialized_proxy_credentials(base: dict[str, str] | None = None) -> str | None:
+    """Serialize authenticated proxy env for a private inherited pipe fd."""
+    creds = proxy_credentials(base)
+    return json.dumps(creds, separators=(",", ":")) if creds else None
+
+
+def read_proxy_credentials_fd(fd: int | None) -> dict[str, str]:
+    """Read and close an authenticated-proxy JSON secret pipe (issue #84)."""
+    raw = read_secret_fd(fd)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        name: value
+        for name, value in data.items()
+        if isinstance(name, str)
+        and name in PROXY_ENV_NAMES
+        and isinstance(value, str)
+        and value
+    }
+
+
+def model_client_env(
+    worker_env: dict[str, str],
+    proxy_credentials: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Model-client-only env: sanitized worker env plus authenticated proxies."""
+    env = dict(worker_env)
+    for name, value in (proxy_credentials or {}).items():
+        if name in PROXY_ENV_NAMES and isinstance(value, str):
+            env[name] = value
+    return env
+
+
 def env_needs_scrub(base: dict[str, str] | None = None) -> bool:
     """True when *base* carries credentials or vars outside the worker whitelist."""
     src = os.environ if base is None else base
@@ -1439,6 +1494,27 @@ def worker_extra_env_allowlist(
     return out
 
 
+def sanitize_child_env(env: dict[str, str]) -> dict[str, str]:
+    """Scrub credentials from an arbitrary worker/command environment.
+
+    Unlike :func:`worker_env` this preserves the caller's allowlist (for
+    example LocalEnvironment's per-run config env) while still removing
+    secret-looking names and userinfo/query credentials from API-base and
+    proxy URLs.
+    """
+    out: dict[str, str] = {}
+    for name, value in env.items():
+        if is_secret_env_name(name):
+            continue
+        if name == "AGENTKIT_API_BASE" and isinstance(value, str):
+            out[name] = sanitize_api_base(value)
+        elif name in PROXY_ENV_NAMES and isinstance(value, str):
+            out[name] = sanitize_proxy_url(value)
+        else:
+            out[name] = value
+    return out
+
+
 def worker_env(
     base: dict[str, str] | None = None,
     *,
@@ -1549,8 +1625,17 @@ def isolated_python_command(
         if path and path not in paths:
             paths.append(str(path))
     boot = (
-        "import importlib, sys\n"
-        f"sys.path[:0] = {paths!r}\n"
+        "import sys\n"
+        "if any(a in ('--api-key-fd', '--model-proxy-fd') or a.startswith("
+        "('--api-key-fd=', '--model-proxy-fd=')) for a in sys.argv):\n"
+        "    try:\n"
+        "        import ctypes\n"
+        "        ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "import importlib\n"
+        f"_new_paths = [p for p in {paths!r} if p not in sys.path]\n"
+        "sys.path.extend(_new_paths)\n"
         f"m = importlib.import_module({module!r})\n"
         f"raise SystemExit(getattr(m, {attr!r})(sys.argv[1:]))\n"
     )
