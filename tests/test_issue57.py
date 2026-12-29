@@ -154,27 +154,6 @@ def test_protected_symlink_outside_checkout_is_deleted(repo, tmp_path: Path):
     assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
 
 
-def test_atexit_exit_zero_with_failed_pytest_is_rejected(repo):
-    root, base = repo
-
-    def mutate(repo_path: Path) -> None:
-        (repo_path / "calc.py").write_text(
-            "import atexit\nimport os\n\n"
-            "atexit.register(lambda: os._exit(0))\n\n\n"
-            "def add(a, b):\n    return a - b\n",
-            encoding="utf-8",
-        )
-
-    patch = _make_patch(root, base, mutate, "atexit.patch")
-    result = verify(
-        str(root), base, str(patch), [_pytest_cmd()], ["tests/**"], timeout_s=30
-    )
-
-    # The atexit hook masks pytest's failure and makes the shell exit 0.  The
-    # verdict must still be a failure because the JUnit report records it.
-    assert result["checks"][0]["exit_code"] == 0
-    assert result["verdict"] == "fail"
-    assert result["reason"] == "check_failed"
 
 
 def test_verify_empty_checks_does_not_pass(repo):

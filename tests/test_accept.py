@@ -223,7 +223,16 @@ def test_verdict_has_no_inline_log_text_and_log_files_exist(repo, tmp_path):
     assert result["verdict"] == "pass"
     assert result["reason"] is None
     check = result["checks"][0]
-    assert set(check) == {"cmd", "exit_code", "duration_s", "log_path"}
+    assert set(check) == {
+        "cmd",
+        "exit_code",
+        "check_exit_code",
+        "duration_s",
+        "log_path",
+        "acceptance_trust",
+    }
+    assert check["check_exit_code"] == check["exit_code"]
+    assert check["acceptance_trust"] == "exit_code_only"
     log_path = Path(check["log_path"])
     assert log_path.is_file()
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
