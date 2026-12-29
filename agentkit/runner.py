@@ -425,6 +425,7 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
 
 
 _PENDING_HOOK_KEY_FD: int | None = None
+_PENDING_HOOK_KEY_REFUSED = False
 _WORKER_KEY_STATE: dict[str, Any] | None = None
 _WORKER_REAP_ENABLED = False
 
@@ -495,17 +496,22 @@ def _release_worker_key_for_terminal() -> None:
     only when the supervisor key-handoff policy allows it (issue #73); either
     way the in-process bytearray is zeroed and PR_SET_DUMPABLE stays 0.
     """
-    global _WORKER_KEY_STATE, _PENDING_HOOK_KEY_FD
+    global _WORKER_KEY_STATE, _PENDING_HOOK_KEY_FD, _PENDING_HOOK_KEY_REFUSED
     state = _WORKER_KEY_STATE
     buf = st.process_api_key_bytes()
     if buf and st.key_handoff_allowed():
         _stash_hook_key(buf)
-    elif _PENDING_HOOK_KEY_FD is not None:
-        try:
-            os.close(_PENDING_HOOK_KEY_FD)
-        except OSError:
-            pass
-        _PENDING_HOOK_KEY_FD = None
+    else:
+        if buf:
+            # Issue #85: remember that a credential existed and was refused so
+            # the detached supervisor can report/refuse keyless continuation.
+            _PENDING_HOOK_KEY_REFUSED = True
+        if _PENDING_HOOK_KEY_FD is not None:
+            try:
+                os.close(_PENDING_HOOK_KEY_FD)
+            except OSError:
+                pass
+            _PENDING_HOOK_KEY_FD = None
     if state:
         _clear_model_secret(state.get("model"))
         env_snapshot = state.get("env_snapshot")
@@ -591,9 +597,11 @@ def _invoke_supervisor(store: RunStore) -> None:
     events and runs sealed checks, but retries/queued runs it launches will not
     receive a credential (issue #73).
     """
-    global _PENDING_HOOK_KEY_FD
+    global _PENDING_HOOK_KEY_FD, _PENDING_HOOK_KEY_REFUSED
     fd = _PENDING_HOOK_KEY_FD
     _PENDING_HOOK_KEY_FD = None
+    refused = _PENDING_HOOK_KEY_REFUSED
+    _PENDING_HOOK_KEY_REFUSED = False
     if fd is not None and st.key_handoff_allowed():
         duty.invoke_supervisor(store, api_key_fd=fd)
         return
@@ -602,6 +610,9 @@ def _invoke_supervisor(store: RunStore) -> None:
             os.close(fd)
         except OSError:
             pass
+    if refused and not st.key_handoff_allowed():
+        duty.invoke_supervisor(store, key_handoff_refused=True)
+        return
     key = st.get_process_api_key() if st.key_handoff_allowed() else None
     duty.invoke_supervisor(store, api_key=key)
 
@@ -615,6 +626,7 @@ def _finalize(
     event_reason: str | None = None,
     **fields,
 ) -> bool:
+    global _PENDING_HOOK_KEY_REFUSED
     """Write terminal status + journal under lock, then run the duty hook.
 
     The status write and the terminal event are serialized by the per-run
@@ -634,6 +646,8 @@ def _finalize(
             # worker exits; _finalize must never leave key material or a
             # setsid survivor behind (issue #73).
             _reap_worker_leftovers(run_dir)
+            if st.process_api_key_bytes() and not st.key_handoff_allowed():
+                _PENDING_HOOK_KEY_REFUSED = True
             st.clear_process_api_key()
             return False
         t = now()
