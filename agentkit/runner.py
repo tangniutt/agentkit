@@ -2607,7 +2607,12 @@ def _spawn_worker(
     """Spawn a worker with a clean whitelisted env; the API key travels over a private fd."""
     brief = read_json(store.run_dir(run_id) / "brief.json")
     extra_allow = st.worker_extra_env_allowlist(brief, os.environ)
-    env = st.worker_env(os.environ, extra_allow=extra_allow)
+    env = st.worker_env(
+        os.environ,
+        extra_allow=extra_allow,
+        home_parent=store.run_dir(run_id),
+        home_prefix=".worker-home-",
+    )
     # Non-secret identity marker inherited by same-pgid worker children.  It
     # lets kill_process_group prove a recycled numeric pgid is not ours before
     # sending SIGKILL (issue #75); it is never a credential.
@@ -2767,7 +2772,12 @@ def _spawn_guardian(store: RunStore, run_id: str, brief: dict) -> subprocess.Pop
     return _spawn_detached(
         guardian_cmd,
         "/",
-        st.worker_env(os.environ, extra_allow=guardian_extra),
+        st.worker_env(
+            os.environ,
+            extra_allow=guardian_extra,
+            home_parent=store.run_dir(run_id),
+            home_prefix=".guardian-home-",
+        ),
         store.run_dir(run_id) / "worker.log",
     )
 

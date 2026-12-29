@@ -540,7 +540,10 @@ def _supervise_clean_intermediate(ns, store: RunStore) -> int:
         except OSError:
             pass
         cmd += ["--api-key-fd", str(read_fd)]
-    env = st.worker_env()
+    env = st.worker_env(
+        home_parent=store.runs_dir,
+        home_prefix=".supervisor-home-",
+    )
     try:
         sys.stdout.flush()
         sys.stderr.flush()

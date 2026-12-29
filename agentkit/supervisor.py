@@ -335,7 +335,11 @@ def _best_effort_run_lock(run_dir: Path):
         yield held
 
 
-def _supervisor_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
+def _supervisor_subprocess_env(
+    env: dict[str, str] | None = None,
+    *,
+    home_parent: Path | str | None = None,
+) -> dict[str, str]:
     """Build the supervisor subprocess env: clean, never carrying credentials.
 
     The worker/guardian environments already hold non-secret config, so the
@@ -358,7 +362,12 @@ def _supervisor_subprocess_env(env: dict[str, str] | None = None) -> dict[str, s
             for k in base
             if k.startswith("FAKE_DOCKER_") and not st.is_secret_env_name(k)
         )
-    return st.worker_env(base, extra_allow=extra_allow)
+    return st.worker_env(
+        base,
+        extra_allow=extra_allow,
+        home_parent=home_parent,
+        home_prefix=".supervisor-home-",
+    )
 
 
 def invoke_supervisor(
@@ -423,7 +432,7 @@ def invoke_supervisor(
             proc = subprocess.Popen(
                 cmd,
                 cwd="/",
-                env=_supervisor_subprocess_env(env),
+                env=_supervisor_subprocess_env(env, home_parent=store.runs_dir),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
