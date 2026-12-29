@@ -5,21 +5,35 @@
 AgentKit's model client runs inside the worker process, so the worker
 process necessarily holds the API key in memory while the agent loop is
 running. The guarantee is narrower than "the worker never sees the key":
-**worker bash commands and managed artifacts do not receive the key, and the
-key is not readable through same-UID `/proc` after finalization.**
+**worker bash commands and managed artifacts do not receive the key, and
+key-holding processes set `PR_SET_DUMPABLE=0` (best effort, Linux) at the
+earliest Python-controlled moment and never restore it.**
 
 - The key is captured before launch, delivered only over an inherited pipe
-  fd (never argv or child environment), held in a mutable `bytearray`, and
-  overwritten with zeroes when the run finishes. The pipe fd is closed once
-  used; the worker never restores `PR_SET_DUMPABLE=1`.
+  fd (`--api-key-fd`; never argv or child environment), held in a mutable
+  `bytearray`, and overwritten with zeroes when the run finishes. The pipe
+  fd is closed once used; the worker never restores `PR_SET_DUMPABLE=1`.
+- Any agentkit-spawned process whose argv carries a secret-fd option hardens
+  in the `-I -S` bootstrap before importing `agentkit`, and again at package
+  import and worker entry, before the fd is read. With no environment copy,
+  an already-running same-UID reader cannot obtain the key from
+  `/proc/<pid>/environ`, and `PR_SET_DUMPABLE=0` denies same-UID
+  `/proc/<pid>/fd` and `/proc/<pid>/mem` access from that point onward.
 - Worker bash children get a strict whitelist environment. Secret-looking
   names (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, cloud/DB credentials) are
   dropped; `AGENTKIT_API_BASE` and proxy URLs are stripped of userinfo and
-  credential query parameters before entering the worker.
+  credential query parameters before entering the worker process.
 - Proxy and CA variables (`HTTP(S)_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`,
   `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and lowercase
-  proxy spellings) are allowlisted so proxied model endpoints work; embedded
-  proxy credentials are stripped.
+  proxy spellings) are allowlisted so proxied model endpoints work. Worker
+  shell and Docker command environments see only sanitized proxy URLs
+  without credentials. Authenticated proxy credentials are delivered to the
+  key-holding model client over a separate private inherited pipe fd and are
+  used only for model requests (the minimal client uses an explicit proxy
+  handler; the litellm client scopes any temporary environment use to the
+  model query and restores it). They are not serialized into worker shell
+  environments or persisted artifacts; unauthenticated proxy URLs are
+  unchanged.
 - Redaction is a backstop only: it covers plain, URL-encoded, base64/base64url,
   hex, reversed, rot13, and gzip representations of credentials plus URL
   credentials in persisted run files. Free-text substring and encoded-variant
@@ -36,8 +50,9 @@ key is not readable through same-UID `/proc` after finalization.**
   known descendants/session leftovers are SIGKILLed before terminal status is
   published; a process that deliberately clears its environment or detaches
   in the race between the descendant snapshot and delivery is outside that
-  cleanup guarantee. The worker's `/proc/<pid>/mem` and `/proc/<pid>/environ`
-  remain non-dumpable for its entire lifetime.
+  cleanup guarantee. Subject to the startup-window caveat below, a key-holding
+  worker's `/proc/<pid>/mem`, `/proc/<pid>/fd` and `/proc/<pid>/environ` remain
+  non-dumpable for the rest of its lifetime once bootstrap hardening runs.
 - Where the unprivileged probe finds working bubblewrap, untrusted worker
   bash commands and manager-sealed checks run inside it: `/` is read-only,
   source/package/site-packages (and repo `.git` hooks/config) are read-only
@@ -64,21 +79,26 @@ follow-up worktrees. Consequences:
   malicious worker with a pre-existing write capability is not fully
   contained by AgentKit alone; use a dedicated UID, container, or host-level
   sandbox for hostile repositories.
-- The manager/CLI process has a brief interpreter-startup window after
-  `exec` before Python code can set `PR_SET_DUMPABLE=0`. An already-running
-  same-UID attacker can read the inherited environment during that window.
-  Likewise, an externally invoked key-bearing `agentkit` CLI started with a
-  poisoned `PYTHONPATH`/cwd can execute `sitecustomize` before the package
-  is imported; agentkit cannot retroactively control the parent user's
-  interpreter flags. Do not export `AGENTKIT_API_KEY` in a long-lived shell
+- There is an unavoidable OS `exec`-to-first-Python-code window before the
+  bootstrap can set `PR_SET_DUMPABLE=0`, and an externally invoked
+  key-bearing `agentkit` CLI started with a poisoned `PYTHONPATH`/cwd can
+  execute `sitecustomize` before the package is imported; agentkit cannot
+  retroactively control the parent user's interpreter flags. For
+  agentkit-spawned processes the key is not placed in the environment or
+  argv (it is only an inherited fd), but a same-UID attacker racing the
+  startup window, or a process with `CAP_SYS_PTRACE`, remains outside the
+  dumpable guarantee. Do not export `AGENTKIT_API_KEY` in a long-lived shell
   shared with untrusted processes and do not launch the CLI with an
-  attacker-writable `PYTHONPATH`; prefer a dedicated environment or secret
-  fd. Agentkit-spawned key-holding processes use `python -I -S` with an
-  explicit sys.path and clear cwd/PYTHONPATH.
+  attacker-writable `PYTHONPATH`; use a dedicated UID/container or secret
+  fd.
 - Supervisor and key-holding Python subprocesses are started with `-I -S`,
-  an explicit trusted `sys.path`, no `PYTHONPATH` and a cwd outside the
-  worktree, so `sitecustomize.py`, `usercustomize.py`, `.pth` files and cwd
-  import poisoning from worker-writable paths are not imported.
+  no `PYTHONPATH`, and a cwd outside the worktree, so `sitecustomize.py`,
+  `usercustomize.py`, `.pth` files and cwd import poisoning from
+  worker-writable paths are not imported. Their explicit bootstrap keeps the
+  stdlib ahead of package root, `vendor/` and site-packages: vendor is
+  searched only for packages absent from stdlib, so a planted
+  `vendor/gzip.py` or `vendor/json.py` cannot shadow stdlib or execute in
+  the next key-holding worker.
 - Handing the API key to a supervisor (automatic retry/queue chaining) is
   **refused by default** when no true UID isolation is available. The
   supervisor still drains events and runs sealed checks, but it cannot pass a

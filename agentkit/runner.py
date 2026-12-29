@@ -444,7 +444,15 @@ def _clear_model_secret(model: Any) -> None:
     """Drop and overwrite the API key held by a model object."""
     if model is None:
         return
-    for attr in ("api_key", "_ak_api_key", "api_key_value", "_api_key_buf", "_ak_api_key_buf"):
+    for attr in (
+        "api_key",
+        "_ak_api_key",
+        "api_key_value",
+        "_api_key_buf",
+        "_ak_api_key_buf",
+        "_proxy_env",
+        "_ak_proxy_env",
+    ):
         try:
             if hasattr(model, attr):
                 value = getattr(model, attr, None)
@@ -809,6 +817,7 @@ class _MinimalOpenAIModel:
         api_base: str | None,
         api_key: str | None,
         context_window: int,
+        proxy_env: dict[str, str] | None = None,
         observation_template: str | None = None,
         format_error_template: str | None = None,
         multimodal_regex: str | None = None,
@@ -829,6 +838,7 @@ class _MinimalOpenAIModel:
             "Reply with exactly one bash tool call with arguments {\"command\": \"your_command_here\"}."
         )
         self._multimodal_regex = multimodal_regex or ""
+        self._proxy_env = st.proxy_credentials(proxy_env) if proxy_env else {}
         self.config = type("Cfg", (), {"model_name": model_name, "context_window": context_window})()
 
     @property
@@ -847,8 +857,17 @@ class _MinimalOpenAIModel:
             key = bytes(self._api_key_buf).decode("utf-8", errors="replace")
             headers["Authorization"] = f"Bearer {key}"
         req = urllib.request.Request(self.api_base + "/chat/completions", data=data, headers=headers, method="POST")
+        opener = urllib.request.urlopen
+        if self._proxy_env:
+            proxies = urllib.request.getproxies()
+            for proxy_name, proxy_value in self._proxy_env.items():
+                scheme = proxy_name.lower()
+                if scheme.endswith("_proxy"):
+                    scheme = scheme[:-6]
+                proxies[scheme] = proxy_value
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies)).open
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
+            with opener(req, timeout=300) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             detail = ""
@@ -1017,8 +1036,27 @@ class _SecretSafeLitellmModelMixin:
             kwargs.setdefault("api_key", key)
         return kwargs
 
+    def _ak_store_proxy_env(self, proxy_env: dict[str, str] | None) -> None:
+        clean = st.proxy_credentials(proxy_env) if proxy_env else {}
+        try:
+            object.__setattr__(self, "_ak_proxy_env", clean)
+        except Exception:  # noqa: BLE001 - pydantic variants differ
+            self._ak_proxy_env = clean
+
     def _query(self, messages, **kwargs):  # type: ignore[override]
-        return super()._query(messages, **self._ak_inject_key(kwargs))
+        proxy_env = getattr(self, "_ak_proxy_env", None) or {}
+        previous: dict[str, str | None] = {}
+        try:
+            for name, value in proxy_env.items():
+                previous[name] = os.environ.get(name)
+                os.environ[name] = value
+            return super()._query(messages, **self._ak_inject_key(kwargs))
+        finally:
+            for name, old_value in previous.items():
+                if old_value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = old_value
 
     def get_template_vars(self, **kwargs):  # type: ignore[override]
         return redact_secrets(super().get_template_vars(**kwargs), self._ak_materialize_key())
@@ -1031,7 +1069,13 @@ def _make_secret_safe_litellm_model(cls):
     """Build an agentkit-owned subclass of the vendored LitellmModel (vendor untouched)."""
 
     class SecretSafeLitellmModel(_SecretSafeLitellmModelMixin, cls):
-        def __init__(self, *, ak_api_key: str | None = None, **kwargs):
+        def __init__(
+            self,
+            *,
+            ak_api_key: str | None = None,
+            ak_proxy_env: dict[str, str] | None = None,
+            **kwargs,
+        ):
             model_kwargs = dict(kwargs.get("model_kwargs") or {})
             # The key must not live in the serializable pydantic config.
             model_kwargs.pop("api_key", None)
@@ -1039,6 +1083,7 @@ def _make_secret_safe_litellm_model(cls):
             kwargs["model_kwargs"] = model_kwargs
             super().__init__(**kwargs)
             self._ak_store_key(ak_api_key)
+            self._ak_store_proxy_env(ak_proxy_env)
 
     return SecretSafeLitellmModel
 
@@ -1079,6 +1124,7 @@ def _build_litellm_model(
         cost_tracking="ignore_errors",
         context_window=context_window,
         ak_api_key=api_key,
+        ak_proxy_env=st.proxy_credentials(env) or None,
         **extra,
     )
 
@@ -1137,6 +1183,7 @@ def build_model(
         "api_base": env.get("AGENTKIT_API_BASE"),
         "api_key": _api_key_from(env),
         "context_window": context_window,
+        "proxy_env": st.proxy_credentials(env) or None,
     }
     if apply_model_config and model_cfg:
         for key in ("observation_template", "format_error_template", "multimodal_regex"):
@@ -1251,7 +1298,7 @@ def _docker_environment_kwargs(
             for key, value in src.items():
                 if not _is_secret_env_name(str(key)):
                     env_map[str(key)] = str(value)
-    kwargs["env"] = env_map
+    kwargs["env"] = st.sanitize_child_env(env_map)
     for key in ("timeout", "run_args", "container_timeout", "pull_timeout", "interpreter"):
         if key in spec:
             kwargs[key] = spec[key]
@@ -1547,7 +1594,7 @@ def _make_local_environment(worktree: str, env_cfg: dict, run_dir: Path):
                 result = _run_command_reaping(
                     command,
                     effective_cwd,
-                    os.environ | self.config.env,
+                    st.sanitize_child_env(os.environ | self.config.env),
                     timeout or self.config.timeout,
                     run_dir,
                 )
@@ -1629,8 +1676,17 @@ def _register_worker_pid(store: RunStore, run_id: str) -> None:
         pass
 
 
-def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> int:
+def worker_main(
+    runs_dir: Path,
+    run_id: str,
+    api_key_fd: int | None = None,
+    model_proxy_fd: int | None = None,
+) -> int:
     global _WORKER_REAP_ENABLED
+    # Defense in depth: argv-based package-import hardening and the -I -S
+    # bootstrap already ran, but never allow secret-fd handling before dumpable=0.
+    if api_key_fd is not None or model_proxy_fd is not None:
+        st.disable_dumpable()
     # Adopt orphaned double-fork/setsid survivors so _finalize can kill them
     # before publishing terminal status (issue #73).
     st.set_child_subreaper(True)
@@ -1654,13 +1710,21 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
     # The API key arrives over a private pipe fd (never via env), is held only
     # in process memory, and is closed before any bash child can run.
     api_key = _read_api_key_fd(api_key_fd) or _api_key_from(os.environ)
+    proxy_credentials = st.read_proxy_credentials_fd(model_proxy_fd)
+    # Direct-spawn fallback: capture authenticated proxy env for the model
+    # client, but never forward it into shell/Docker command environments.
+    for _name, _value in st.proxy_credentials(os.environ).items():
+        proxy_credentials.setdefault(_name, _value)
     st.set_process_api_key(api_key)
     st.harden_if_credentials()
     # env vars for mini's LitellmModel / minimal client are read before scrubbing.
-    # The in-memory copy only exists in this dict (never in os.environ or on disk).
-    env_snapshot = dict(os.environ)
+    # The sanitized snapshot never carries raw proxy credentials; model_env is
+    # a separate in-memory model-client-only copy (never on disk).
+    env_snapshot = st.sanitize_child_env(os.environ)
     if api_key and not _api_key_from(env_snapshot):
         env_snapshot["AGENTKIT_API_KEY"] = api_key
+    model_env = st.model_client_env(env_snapshot, proxy_credentials)
+    proxy_credentials = None
     # Drop the immutable string local; the canonical copy is now a zeroable
     # bytearray in store and model clients copy it into their own buffers.
     api_key = None
@@ -1683,15 +1747,16 @@ def worker_main(runs_dir: Path, run_id: str, api_key_fd: int | None = None) -> i
     try:
         model = build_model(
             brief,
-            env_snapshot,
+            model_env,
             model_cfg=model_cfg if docker_mode else None,
             apply_model_config=docker_mode,
         )
-        # The model client now owns its own zeroable key buffer.  Remove the
-        # credential string from the snapshot so no persistent str copy stays
-        # reachable in this frame/state until finalize.
+        # The model client now owns its own zeroable key buffer and proxy
+        # config.  Remove credential strings from both env dicts.
         for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
             env_snapshot.pop(name, None)
+            model_env.pop(name, None)
+        model_env = None
         if _WORKER_KEY_STATE is not None:
             _WORKER_KEY_STATE["model"] = model
     except ModelError as e:
@@ -2381,6 +2446,9 @@ def _spawn_worker(
     read_fd = st.make_secret_pipe(api_key)
     if read_fd is not None:
         worker_cmd += ["--api-key-fd", str(read_fd)]
+    proxy_fd = st.make_secret_pipe(st.serialized_proxy_credentials(os.environ))
+    if proxy_fd is not None:
+        worker_cmd += ["--model-proxy-fd", str(proxy_fd)]
     # The worker runtime stays outside bubblewrap so its supervisor hook can
     # create follow-up worktrees; untrusted agent commands executed by
     # _run_command_reaping are bwrap-confined instead (issue #73).
@@ -2390,14 +2458,15 @@ def _spawn_worker(
             "/",
             env,
             store.run_dir(run_id) / "worker.log",
-            pass_fds=(read_fd,) if read_fd is not None else (),
+            pass_fds=tuple(fd for fd in (read_fd, proxy_fd) if fd is not None),
         )
     finally:
-        if read_fd is not None:
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
+        for _fd in (read_fd, proxy_fd):
+            if _fd is not None:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
 
 
 def _check_disk(runs_dir: Path) -> None:
@@ -3063,11 +3132,17 @@ def runner_cli(argv: list[str] | None = None) -> int:
     p.add_argument("--guardian", action="store_true")
     p.add_argument("--runs-dir", required=True)
     p.add_argument("--run-id", required=True)
-    # Private inherited pipe fd carrying the API key (never an env var/argv value).
+    # Private inherited pipe fds carrying secrets (never env vars/argv values).
     p.add_argument("--api-key-fd", type=int, default=None)
+    p.add_argument("--model-proxy-fd", type=int, default=None)
     args = p.parse_args(argv)
     if args.worker:
-        return worker_main(Path(args.runs_dir), args.run_id, api_key_fd=args.api_key_fd)
+        return worker_main(
+            Path(args.runs_dir),
+            args.run_id,
+            api_key_fd=args.api_key_fd,
+            model_proxy_fd=args.model_proxy_fd,
+        )
     if args.guardian:
         return guardian_main(Path(args.runs_dir), args.run_id)
     return 2

@@ -1,15 +1,37 @@
 """AgentKit rebuild slice 1: thin manager wrapper over vendored mini-SWE-agent."""
 
-# Issue #73: harden at the earliest Python-controlled moment.  Any process
-# started with a credential in its environment (including short-lived CLI
-# commands such as `run status`) must not leave /proc/<pid>/environ or
-# /proc/<pid>/mem readable to same-UID workers while the full CLI imports.
+# Issues #73/#84: harden at the earliest Python-controlled moment.  Any
+# process started with a credential in its environment (including short-lived
+# CLI commands such as `run status`) or with a secret-fd option in argv
+# (`--api-key-fd`, `--model-proxy-fd`) must not leave /proc/<pid>/environ,
+# /proc/<pid>/fd or /proc/<pid>/mem readable to same-UID workers while the
+# full CLI imports and before an inherited secret fd is read.
+_SECRET_FD_FLAGS = ("--api-key-fd", "--model-proxy-fd")
+
+
+def _argv_requests_secret_fd(argv=None) -> bool:
+    """True when this process was started to receive a secret over an fd."""
+    try:
+        import sys as _sys
+
+        args = _sys.argv if argv is None else argv
+        prefixes = tuple(_flag + "=" for _flag in _SECRET_FD_FLAGS)
+        for _arg in args:
+            if isinstance(_arg, str) and (_arg in _SECRET_FD_FLAGS or _arg.startswith(prefixes)):
+                return True
+    except Exception:  # noqa: BLE001 - hardening must never break import
+        return False
+    return False
+
+
 def _early_harden() -> None:
     try:
         import os as _os
 
-        secret = False
+        secret = _argv_requests_secret_fd()
         for _name, _value in _os.environ.items():
+            if secret:
+                break
             if not _value:
                 continue
             _upper = _name.upper()
