@@ -84,6 +84,27 @@ def env_fail(msg: str, reason: str = "env_error", next_cmd: str = "agentkit run 
 
 
 STATUS_LINE_LIMIT = 800
+# Documented failure reason codes (README contract).  Short identifier-like
+# values are also treated as enum-like so future codes are never shortened.
+KNOWN_REASON_ENUMS = frozenset(
+    {
+        "step_limit",
+        "wall_limit",
+        "model_error",
+        "crash",
+        "empty_submission",
+        "needs_input",
+        "cancelled",
+        "env_error",
+    }
+)
+REASON_ENUM_MAX_LEN = 64
+
+
+def _is_contract_reason(value: str) -> bool:
+    return value in KNOWN_REASON_ENUMS or (
+        len(value) <= REASON_ENUM_MAX_LEN and value.isidentifier()
+    )
 
 
 def _bounded_status_view(
@@ -95,15 +116,15 @@ def _bounded_status_view(
     """Keep the one-line status bounded without dropping contract fields.
 
     ``reason`` and ``next`` are contract fields and must never be removed:
-    an executable ``next`` is left complete, and a non-empty failure reason is
-    kept (possibly shortened) even when the complete next command alone makes
-    the line longer than *limit*.  Only the non-contract free-text fields
-    (``detail`` and, when it fits, a shortened ``reason``) are truncated.
+    contract reason enums are machine-matchable values that must stay
+    byte-identical and an executable ``next`` is left complete, even when that
+    makes the line longer than *limit*.  Only non-contract free-text fields
+    (``detail`` etc.) may be truncated or dropped.
 
-    The previous implementation set ``reason`` to ``None`` whenever the
-    non-reason portion of the line did not fit under 800 chars (long task-brief
-    paths / runs dirs), violating the README contract that every failure
-    carries a reason (issue #75).
+    The previous implementation shortened or nulled ``reason`` when long task
+    paths made the line overflow, producing values outside the documented
+    reason enum (issues #75 and #86).  Pathologically long non-enum free-text
+    values keep the legacy bounded-line fallback for backwards compatibility.
     """
     def _line(obj: dict) -> str:
         return runner.one_line(obj)
@@ -189,18 +210,24 @@ def _bounded_status_view(
         if len(_line(view)) <= limit:
             return view, _line(view)
 
-    # The failure reason is a contract field; shorten it only as a last resort
-    # and never replace it with None.
+    # ``reason`` is a contract enum, never free text: do not shorten it or
+    # replace it with a prefix/ellipsis.  If free-text fields could not bring
+    # the line under the soft limit, preserve the exact enum (and complete
+    # ``next``) and let the line exceed the soft limit.
     reason_value = view.get("reason")
     if isinstance(reason_value, str) and reason_value:
-        _shrink_free_text("reason", keep_nonempty=True)
+        if not _is_contract_reason(reason_value):
+            # Legacy path: a pathological non-enum free-text value may still be
+            # shortened to retain the historical <=800 output bound.
+            _shrink_free_text("reason", keep_nonempty=True)
     elif reason_value is not None and not isinstance(reason_value, str):
         # Preserve a non-null foreign value as text only when it is meaningful;
         # normal callers pass strings and failed statuses default to "crash".
         text = str(reason_value)
         if text:
             view["reason"] = text
-            _shrink_free_text("reason", keep_nonempty=True)
+            if not _is_contract_reason(text):
+                _shrink_free_text("reason", keep_nonempty=True)
 
     return view, _line(view)
 
