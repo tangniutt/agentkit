@@ -1016,6 +1016,19 @@ CERT_ENV_NAMES = (
     "CURL_CA_BUNDLE",
 )
 
+# Issue #96: HOME and every config/cache location a child process might use to
+# load a dotenv file.  worker_env() always pins these inside a fresh isolated
+# HOME after filtering; they are recognized here so a clean supervisor env does
+# not look "unscrubbed" and re-exec itself forever.
+ISOLATED_HOME_ENV_NAMES = (
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "MSWEA_GLOBAL_CONFIG_DIR",
+)
+
 # Worker/supervisor/guardian environment: the sealed-check whitelist plus the
 # small, non-secret runtime configuration those agentkit processes need.
 # Everything else (including arbitrary cloud/DB credentials that do not match
@@ -1028,6 +1041,7 @@ WORKER_ENV_ALLOWLIST = tuple(
             *SEALED_ENV_ALLOWLIST,
             *PROXY_ENV_NAMES,
             *CERT_ENV_NAMES,
+            *ISOLATED_HOME_ENV_NAMES,
             "MSWEA_SILENT_STARTUP",
             "MSWEA_COST_TRACKING",
             "MSWEA_DOCKER_EXECUTABLE",
@@ -1515,16 +1529,104 @@ def sanitize_child_env(env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+# Issue #96: a child must never see the manager's HOME or any writable
+# dotenv/config location.  These names are pinned inside the fresh isolated
+# HOME *after* allowlist/extra_allow filtering, so manager env and extra_allow
+# can never redirect them.
+_ISOLATED_HOME_SUBDIRS = (
+    ("XDG_CONFIG_HOME", (".config",)),
+    ("XDG_DATA_HOME", (".local", "share")),
+    ("XDG_CACHE_HOME", (".cache",)),
+    ("XDG_STATE_HOME", (".local", "state")),
+    ("MSWEA_GLOBAL_CONFIG_DIR", (".config", "mini-swe-agent")),
+)
+
+
+def new_isolated_home(
+    parent: Path | str | None = None,
+    *,
+    prefix: str = ".home-",
+) -> Path:
+    """Create and return a fresh, private (0700) HOME directory.
+
+    ``parent`` is the run/runs directory for real spawns.  ``tempfile.mkdtemp``
+    gives the directory an unpredictable suffix and creates it atomically with
+    mode 0700, so a previous worker cannot pre-plant a symlink or dotenv file
+    for the next spawn.  A private temp directory is used when no parent is
+    supplied (unit-level calls to :func:`worker_env`).
+    """
+    parent_raw = tempfile.gettempdir() if parent is None else parent
+    parent_path = Path(os.path.abspath(os.fspath(parent_raw)))
+    try:
+        parent_path.mkdir(parents=True, exist_ok=True)
+        home = Path(
+            os.path.abspath(tempfile.mkdtemp(prefix=prefix, dir=str(parent_path)))
+        )
+        os.chmod(home, 0o700)
+        info = os.lstat(home)
+    except OSError as e:
+        raise EnvError(f"cannot create isolated HOME under {parent_path}: {e}") from e
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise EnvError(f"isolated HOME is not a real directory: {home}")
+    return home
+
+
+def _ensure_isolated_home(home: Path | str) -> Path:
+    """Validate a caller-provided isolated HOME, creating it privately if absent."""
+    path = Path(os.path.abspath(os.fspath(home)))
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            path.mkdir(mode=0o700, parents=True)
+            os.chmod(path, 0o700)
+            info = os.lstat(path)
+        except OSError as e:
+            raise EnvError(f"cannot create isolated HOME {path}: {e}") from e
+    except OSError as e:
+        raise EnvError(f"cannot inspect isolated HOME {path}: {e}") from e
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise EnvError(f"isolated HOME must be a real directory, not a symlink: {path}")
+    return path
+
+
+def isolated_home_env(home: Path | str) -> dict[str, str]:
+    """Return the HOME/XDG/MSWEA variables pinned inside *home*."""
+    home_path = Path(home)
+    env = {"HOME": str(home_path)}
+    for name, parts in _ISOLATED_HOME_SUBDIRS:
+        env[name] = str(home_path.joinpath(*parts))
+    return env
+
+
+def pin_isolated_home(env: dict[str, str], home: Path | str) -> dict[str, str]:
+    """Overwrite HOME/XDG/MSWEA variables in *env* to point inside *home*."""
+    home_path = _ensure_isolated_home(home)
+    env.update(isolated_home_env(home_path))
+    return env
+
+
 def worker_env(
     base: dict[str, str] | None = None,
     *,
     extra_allow: set[str] | list[str] | tuple[str, ...] | None = None,
+    isolated_home: Path | str | None = None,
+    home_parent: Path | str | None = None,
+    home_prefix: str = ".home-",
 ) -> dict[str, str]:
     """Environment for supervisor/worker/guardian subprocesses: strict whitelist.
 
     Only names in ``WORKER_ENV_ALLOWLIST`` (plus an explicit per-run
     ``extra_allow`` set for opted-in Docker forward_env names) are copied.
     Secret-looking names are always dropped even if explicitly listed.
+
+    Every call also pins ``HOME``, all four XDG base directories, and
+    ``MSWEA_GLOBAL_CONFIG_DIR`` inside a fresh isolated HOME (issue #96).
+    Spawn sites pass a ``home_parent`` under the run/runs directory; unit
+    callers may pass ``isolated_home`` directly.  Pinning happens after
+    ``extra_allow`` filtering, so extra_allow cannot reintroduce any of them.
+    This makes the vendored mini-SWE-agent's import-time dotenv load read from
+    an empty, per-spawn location instead of the manager's real HOME.
 
     PYTHONPATH is deliberately never copied or synthesized here: key-holding
     outliers are started with ``python -I -S`` and an explicit, trusted
@@ -1539,7 +1641,9 @@ def worker_env(
     env = {
         k: v
         for k, v in src.items()
-        if k in allowed and not is_secret_env_name(k)
+        if k in allowed
+        and k not in ISOLATED_HOME_ENV_NAMES
+        and not is_secret_env_name(k)
     }
     if "AGENTKIT_API_BASE" in env:
         env["AGENTKIT_API_BASE"] = sanitize_api_base(env["AGENTKIT_API_BASE"])
@@ -1548,6 +1652,11 @@ def worker_env(
             env[name] = sanitize_proxy_url(env[name])
     env["MSWEA_SILENT_STARTUP"] = "1"
     env.setdefault("MSWEA_COST_TRACKING", "ignore_errors")
+    if isolated_home is None:
+        home = new_isolated_home(home_parent, prefix=home_prefix)
+    else:
+        home = _ensure_isolated_home(isolated_home)
+    pin_isolated_home(env, home)
     return env
 
 

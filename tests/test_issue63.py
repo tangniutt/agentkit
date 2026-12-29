@@ -387,6 +387,8 @@ def test_doctor_warns_no_sandbox_or_uid_separation(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_store_worker_env_is_whitelist_and_blocks_non_blacklisted_names():
+    from pathlib import Path
+
     from agentkit import store as st
 
     base = {
@@ -405,7 +407,10 @@ def test_store_worker_env_is_whitelist_and_blocks_non_blacklisted_names():
     }
     env = st.worker_env(base)
     assert env.get("PATH") == "/usr/bin:/bin"
-    assert env.get("HOME") == "/home/tester"
+    # Issue #96: HOME is no longer passed through from the manager; worker_env
+    # pins a fresh private isolated HOME instead.
+    assert Path(env["HOME"]) != Path("/home/tester")
+    assert Path(env["HOME"]).is_dir()
     assert env.get("LANG") == "C.UTF-8"
     assert env.get("TERM") == "xterm-256color"
     assert "UNLISTED_SAFE_LOOKING_VAR" not in env
