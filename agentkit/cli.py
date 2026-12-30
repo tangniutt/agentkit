@@ -102,34 +102,37 @@ REASON_ENUM_MAX_LEN = 64
 
 
 def _is_contract_reason(value: str) -> bool:
-    return value in KNOWN_REASON_ENUMS or (
-        len(value) <= REASON_ENUM_MAX_LEN and value.isidentifier()
-    )
+    # Future enum-like codes may contain punctuation (- . :) that Python's
+    # str.isidentifier() rejects; delegate to the shared bounded alphabet.
+    return runner.is_contract_reason(value)
 
 
 def _bounded_status_view(
     view: dict,
     *,
-    free_fields: tuple[str, ...] = ("reason",),
+    free_fields: tuple[str, ...] = ("detail", "reason"),
     limit: int = STATUS_LINE_LIMIT,
 ) -> tuple[dict, str]:
-    """Keep the one-line status bounded without dropping contract fields.
+    """Normalize ``reason`` and keep the one-line view bounded.
 
-    ``reason`` and ``next`` are contract fields and must never be removed:
-    contract reason enums are machine-matchable values that must stay
-    byte-identical and an executable ``next`` is left complete, even when that
-    makes the line longer than *limit*.  Only non-contract free-text fields
-    (``detail`` etc.) may be truncated or dropped.
-
-    The previous implementation shortened or nulled ``reason`` when long task
-    paths made the line overflow, producing values outside the documented
-    reason enum (issues #75 and #86).  Pathologically long non-enum free-text
-    values keep the legacy bounded-line fallback for backwards compatibility.
+    ``reason`` is a contract enum (or identifier-like future code): unknown
+    free-text values are normalized to ``crash`` with the original retained in
+    ``detail`` (issue #99).  Contract values and the executable ``next`` are
+    never truncated; only non-contract free-text fields (``detail`` etc.) may
+    be shortened or dropped to meet the soft *limit*.  If the contract fields
+    themselves exceed *limit* the line is allowed to be longer.
     """
     def _line(obj: dict) -> str:
         return runner.one_line(obj)
 
-    if view.get("state") == "failed" and not (
+    state = view.get("state")
+    raw_reason = view.get("reason")
+    normalized, original = runner.normalize_reason(raw_reason, failed=(state == "failed"))
+    if raw_reason is not None or state == "failed":
+        view["reason"] = normalized
+    if original is not None:
+        runner._merge_reason_detail(view, original)
+    elif state == "failed" and not (
         isinstance(view.get("reason"), str) and view.get("reason")
     ):
         # Every failure output is contractual: reason and next must be
@@ -172,37 +175,10 @@ def _bounded_status_view(
                     hi = mid - 1
             view[field] = best if best else None
             return True
+        return False
 
-        # Contract reason: never None/empty.  First check whether the full
-        # reason already fits (e.g. after dropping detail); otherwise find the
-        # longest non-empty prefix that fits with an ellipsis.
-        probe = dict(view)
-        probe[field] = value
-        if len(_line(probe)) <= limit:
-            return False
-        one_char = value[:1]
-        probe[field] = one_char
-        if len(_line(probe)) > limit:
-            # Even a one-character reason does not fit alongside the complete
-            # next command.  Preserve the real reason and let the line exceed
-            # the soft limit rather than violating the contract.
-            view[field] = value
-            return True
-        lo, hi = 1, len(value) - 1
-        best = one_char
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            candidate = value[:mid] + "..."
-            probe[field] = candidate
-            if len(_line(probe)) <= limit:
-                best = candidate
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        view[field] = best
-        return True
-
-    # Non-contract free-text fields first (e.g. detail).
+    # Non-contract free-text fields first (e.g. detail).  The reason is now
+    # always a contract value and is never shortened.
     for field in free_fields:
         if field == "reason":
             continue
@@ -210,27 +186,7 @@ def _bounded_status_view(
         if len(_line(view)) <= limit:
             return view, _line(view)
 
-    # ``reason`` is a contract enum, never free text: do not shorten it or
-    # replace it with a prefix/ellipsis.  If free-text fields could not bring
-    # the line under the soft limit, preserve the exact enum (and complete
-    # ``next``) and let the line exceed the soft limit.
-    reason_value = view.get("reason")
-    if isinstance(reason_value, str) and reason_value:
-        if not _is_contract_reason(reason_value):
-            # Legacy path: a pathological non-enum free-text value may still be
-            # shortened to retain the historical <=800 output bound.
-            _shrink_free_text("reason", keep_nonempty=True)
-    elif reason_value is not None and not isinstance(reason_value, str):
-        # Preserve a non-null foreign value as text only when it is meaningful;
-        # normal callers pass strings and failed statuses default to "crash".
-        text = str(reason_value)
-        if text:
-            view["reason"] = text
-            if not _is_contract_reason(text):
-                _shrink_free_text("reason", keep_nonempty=True)
-
     return view, _line(view)
-
 
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(prog="agentkit", description="Thin manager wrapper over mini-SWE-agent")
@@ -430,14 +386,10 @@ def cmd_run_status(ns) -> int:
     if status.get("state") in ("done", "failed"):
         st.scrub_run_files(run_dir)
     view = runner.status_view(store, ns.run_id, status)
-    if status.get("state") == "failed" and not (
-        isinstance(view.get("reason"), str) and view.get("reason")
-    ):
-        view["reason"] = "crash"
     view, _line = _bounded_status_view(view)
     emit(view)
     if status.get("state") == "failed":
-        return ENV if status.get("reason") == "env_error" else FAILED
+        return ENV if view.get("reason") == "env_error" else FAILED
     return OK
 
 
@@ -476,21 +428,20 @@ def cmd_run_result(ns) -> int:
         return OK
     # failed
     brief = read_json(run_dir / "brief.json") or {}
-    raw_reason = status.get("reason")
-    reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "crash"
     if brief.get("repo"):
         nxt = runner.retry_command(str(brief["repo"]), run_dir)
     else:
         nxt = _run_list_next(store)
     out = runner.status_view(store, ns.run_id, status)
     out["state"] = "failed"
-    out["reason"] = reason
     out["next"] = nxt
-    if status.get("detail"):
+    # A normalized unknown reason already carries its original value in
+    # detail; otherwise preserve the capped free-text detail as before.
+    if not out.get("detail") and status.get("detail"):
         out["detail"] = str(status["detail"])[:300]
     out, _line = _bounded_status_view(out, free_fields=("detail", "reason"))
     emit(out)
-    return ENV if reason == "env_error" else FAILED
+    return ENV if out.get("reason") == "env_error" else FAILED
 
 
 def cmd_run_cancel(ns) -> int:
@@ -508,16 +459,25 @@ def cmd_run_list(ns) -> int:
         # Share ONE duty-settle budget across the list.  A per-run wait made a
         # list of N unacked terminal runs take N * 1.5 s (issue #64).
         duty_deadline = time.monotonic() + runner.DUTY_SETTLE_WAIT_S
+        ignored = {"worktrees", "queue", "inbox", "groups"}
         for entry in sorted(store.runs_dir.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
-                continue
-            if not (entry / "status.json").is_file():
+            if (
+                not entry.is_dir()
+                or entry.is_symlink()
+                or entry.name in ignored
+                or entry.name.startswith(".")
+            ):
                 continue
             try:
+                # Do not pre-filter on status.json being a regular file: a
+                # directory/symlink/missing path is exactly the corrupt case
+                # recovery (and the guardian) must heal and surface (issue #99).
                 status = runner.recover_status(
                     store, entry.name, duty_deadline=duty_deadline
                 )
-                if not status:
+                if not isinstance(status, dict):
+                    continue
+                if status.get("state") not in ("running", "done", "failed"):
                     continue
                 try:
                     elapsed = int(status.get("elapsed_s", 0) or 0)

@@ -539,6 +539,9 @@ def test_status_line_over_800_keeps_full_next_command(tmp_path):
     assert out["next"] == expected_next
     assert "--runs-dir" in out["next"]
     assert out["next"].endswith(str(runs_dir))
+    # Issue #99: unknown non-enum reasons normalize to crash and retain the
+    # original value in detail (which remains a bounded free-text field).
+    assert out["reason"] == "crash"
     assert out["reason"] != long_reason and len(out["reason"]) < len(long_reason)
     assert set(out) == {
         "run_id",
@@ -548,7 +551,9 @@ def test_status_line_over_800_keeps_full_next_command(tmp_path):
         "wall_limit_s",
         "reason",
         "next",
+        "detail",
     }
+    assert out["detail"].startswith(long_reason[:100])
 
 
 # ---------------------------------------------------------------------------

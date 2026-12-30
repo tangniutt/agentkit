@@ -83,11 +83,23 @@ def _make_run_dir(
     return run_dir
 
 
-def _spawn_dummy_worker(run_id: str, *, sleep_s: float = 120.0) -> subprocess.Popen:
+def _spawn_dummy_worker(
+    run_id: str, runs_dir: Path, *, sleep_s: float = 120.0
+) -> subprocess.Popen:
     """Spawn a process whose cmdline satisfies ``_find_run_worker_pid``."""
     code = f"import time; time.sleep({sleep_s!r})"
     return subprocess.Popen(
-        [sys.executable, "-c", code, "agentkit.runner", "--worker", "--run-id", run_id],
+        [
+            sys.executable,
+            "-c",
+            code,
+            "agentkit.runner",
+            "--worker",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            run_id,
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -233,7 +245,7 @@ def test_guardian_corrupt_status_kills_wall_exceeded_live_worker(tmp_path):
     old = time.time() - 120
     os.utime(run_dir / "events.jsonl", (old, old))
     os.utime(run_dir / "status.json", (old, old))
-    proc = _spawn_dummy_worker(run_id)
+    proc = _spawn_dummy_worker(run_id, runs_dir)
     try:
         rc = runner.guardian_main(runs_dir, run_id)
         assert rc == 0
@@ -259,7 +271,7 @@ def test_guardian_corrupt_status_adopts_worker_and_reports_crash_when_gone(tmp_p
             "wall_limit_s": 3600,
         },
     )
-    proc = _spawn_dummy_worker(run_id, sleep_s=0.5)
+    proc = _spawn_dummy_worker(run_id, runs_dir, sleep_s=0.5)
     try:
         rc = runner.guardian_main(runs_dir, run_id)
         assert rc == 0
@@ -313,7 +325,7 @@ def test_cancel_corrupt_status_live_worker_gets_killed(tmp_path):
     runs_dir = tmp_path / "runs"
     run_id = "r-cancel-corrupt-live"
     run_dir = _make_run_dir(runs_dir, run_id, corrupt=b'{"state":"running",')
-    proc = _spawn_dummy_worker(run_id)
+    proc = _spawn_dummy_worker(run_id, runs_dir)
     try:
         rc, out, raw, err = run_cli(
             ["run", "cancel", run_id, "--runs-dir", str(runs_dir)], env=base_env()
@@ -349,7 +361,7 @@ def test_cancel_corrupt_status_no_worker_is_loud(tmp_path):
 def test_cancel_healthy_running_run_still_works_honest_control(tmp_path):
     runs_dir = tmp_path / "runs"
     run_id = "r-cancel-healthy-running"
-    proc = _spawn_dummy_worker(run_id)
+    proc = _spawn_dummy_worker(run_id, runs_dir)
     try:
         t = time.time()
         run_dir = _make_run_dir(
