@@ -266,6 +266,26 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--docker-image", "--image", dest="docker_image", default=None)
     s.add_argument("--docker-cwd", "--cwd", dest="docker_cwd", default=None)
     s.add_argument("--group", default=None, help="best-of-N group id; runs share it")
+    s.add_argument(
+        "--insecure-key-in-worker",
+        dest="insecure_key_in_worker",
+        action="store_true",
+        default=False,
+        help=(
+            "explicitly opt into the legacy in-worker API key path; noisy, "
+            "tainted status key_mode=insecure_in_worker (never holder)"
+        ),
+    )
+    s.add_argument(
+        "--strict-isolation",
+        dest="strict_isolation",
+        action="store_true",
+        default=False,
+        help=(
+            "refuse to start when kernel.yama.ptrace_scope is 0 or cannot be "
+            "read (otherwise ptrace_scope=0 only warns)"
+        ),
+    )
     s.add_argument("--runs-dir", default=None)
 
     for name in ("status", "result", "cancel"):
@@ -284,6 +304,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "explicitly allow holding the API key without UID/sandbox isolation "
             "(same-UID residual risk; also AGENTKIT_ALLOW_UNISOLATED_KEY=1)"
+        ),
+    )
+    sv.add_argument(
+        "--insecure-key-in-worker",
+        dest="insecure_key_in_worker",
+        action="store_true",
+        default=False,
+        help=(
+            "explicitly allow legacy in-worker key mode for retries/queue "
+            "continuations launched by this supervisor pass (tainted)"
         ),
     )
     sv.add_argument(
@@ -382,6 +412,8 @@ def cmd_run_start(ns) -> int:
         docker_cwd=ns.docker_cwd,
         environment_class=ns.environment_class,
         group=getattr(ns, "group", None),
+        insecure_key_in_worker=bool(getattr(ns, "insecure_key_in_worker", False)),
+        strict_isolation=bool(getattr(ns, "strict_isolation", False)),
     )
     emit(out)
     return rc
@@ -532,6 +564,8 @@ def _supervise_clean_intermediate(ns, store: RunStore) -> int:
         args += ["--inbox", str(inbox)]
     if getattr(ns, "allow_unisolated_key", False):
         args.append("--allow-unisolated-key")
+    if getattr(ns, "insecure_key_in_worker", False):
+        args.append("--insecure-key-in-worker")
     cmd = st.isolated_python_command("agentkit.cli:main", args)
     read_fd = st.make_secret_pipe(key) if key else None
     if read_fd is not None:
@@ -605,6 +639,7 @@ def cmd_supervise(ns) -> int:
         store,
         inbox=getattr(ns, "inbox", None),
         key_handoff_refused=refusal,
+        insecure_key_in_worker=bool(getattr(ns, "insecure_key_in_worker", False)),
     )
     if refusal:
         out["key_handoff"] = "refused_no_isolation"

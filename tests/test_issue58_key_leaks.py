@@ -334,7 +334,7 @@ def test_worker_and_daemon_environ_never_contains_api_key(tmp_path, repo):
         }
     )
     rc, out, raw, err = run_cli(
-        ["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir2)],
+        ["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir2), "--insecure-key-in-worker"],
         env=env2,
     )
     assert rc == 0, (out, raw, err)
@@ -384,6 +384,7 @@ def test_guardian_process_environ_never_contains_api_key(tmp_path, repo, monkeyp
     def spy(cmd, cwd, env, log_path, **kw):
         if "--guardian" in cmd:
             seen["guardian_env"] = dict(env)
+            seen["guardian_cmd"] = list(cmd)
         if "--worker" in cmd:
             seen["worker_env"] = dict(env)
             seen["worker_cmd"] = list(cmd)
@@ -394,7 +395,7 @@ def test_guardian_process_environ_never_contains_api_key(tmp_path, repo, monkeyp
     from agentkit import store as st
     try:
         with contextlib.redirect_stdout(buf):
-            rc = cli.main(["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir)])
+            rc = cli.main(["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir), "--insecure-key-in-worker"])
     finally:
         st.set_process_api_key(None)
     assert rc == 0, buf.getvalue()
@@ -408,10 +409,17 @@ def test_guardian_process_environ_never_contains_api_key(tmp_path, repo, monkeyp
         assert "OPENAI_API_KEY" not in child_env, label
         assert SECRET not in json.dumps(child_env), label
         assert OPENAI_SECRET not in json.dumps(child_env), label
-    # No secret value ever appears in the spawned argv (only a fd number does).
-    assert SECRET not in " ".join(seen["worker_cmd"])
-    assert OPENAI_SECRET not in " ".join(seen["worker_cmd"])
-    assert "--api-key-fd" in seen["worker_cmd"]
+    status = json.loads((runs_dir / out["run_id"] / "status.json").read_text())
+    assert status.get("key_mode") == "none", status
+    assert status.get("key_mode_tainted") is not True, status
+    # Stub-transcript runs make no model call: neither sibling may receive a
+    # key fd, and no secret value may appear in either argv.
+    for label in ("guardian_cmd", "worker_cmd"):
+        cmd = seen.get(label)
+        assert cmd is not None, label
+        assert SECRET not in " ".join(cmd), label
+        assert OPENAI_SECRET not in " ".join(cmd), label
+        assert "--api-key-fd" not in cmd, label
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +549,7 @@ def test_sealed_check_from_worker_hook_is_keyless(tmp_path, repo):
             "t",
             "--key",
             "job-sealed-58",
+            "--insecure-key-in-worker",
             "--runs-dir",
             str(runs_dir),
         ],

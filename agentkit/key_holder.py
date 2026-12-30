@@ -37,6 +37,23 @@ from typing import Any
 
 HOLDER_DUMMY_KEY = "agentkit-holder-dummy"
 DUMMY_KEY = HOLDER_DUMMY_KEY
+PR_SET_DUMPABLE = 4
+
+
+def _seal_process() -> bool:
+    """Set Linux PR_SET_DUMPABLE=0 (best effort; stdlib ctypes only).
+
+    The holder process calls this before reading the secret pipe so the real
+    credential is never resident in a dumpable process.  Unsupported platforms
+    or restricted seccomp environments return False and never raise.
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        return int(libc.prctl(int(PR_SET_DUMPABLE), 0, 0, 0, 0)) == 0
+    except Exception:  # noqa: BLE001 - hardening must never crash the holder
+        return False
 DEFAULT_MAX_REQUESTS = 4096
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_WALL_SECONDS = 4 * 60 * 60.0
@@ -651,6 +668,11 @@ def _maybe_invoke_supervisor(runs_dir: str | None, run_id: str | None, api_key: 
 
 def main(argv: list[str] | None = None) -> int:
     """Internal process entry point used by the manager spawner."""
+    # Seal before parsing argv or reading the secret fd.  The secret pipe is
+    # the only copy of the real credential outside the manager; reading it
+    # while dumpable would expose /proc/<pid>/mem and /proc/<pid>/fd to
+    # same-UID processes.
+    _seal_process()
     parser = argparse.ArgumentParser(prog="agentkit.key_holder")
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--secret-fd", type=int, required=True)
