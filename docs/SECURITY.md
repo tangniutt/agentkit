@@ -1,39 +1,68 @@
 # Security principles
 
-## Credential handling (what is and is not guaranteed)
+## Credential handling and holder mode (what is and is not guaranteed)
 
-AgentKit's model client runs inside the worker process, so the worker
-process necessarily holds the API key in memory while the agent loop is
-running. The guarantee is narrower than "the worker never sees the key":
-**worker bash commands and managed artifacts do not receive the key, and
-key-holding processes set `PR_SET_DUMPABLE=0` (best effort, Linux) at the
-earliest Python-controlled moment and never restore it.**
+AgentKit's default model path is a sibling key-holder proxy process. The real
+API key never enters the worker: the manager starts the holder before the
+worker, and the worker receives only a public dummy key plus the holder's
+loopback URL.
 
-- The key is captured before launch, delivered only over an inherited pipe
-  fd (`--api-key-fd`; never argv or child environment), held in a mutable
-  `bytearray`, and overwritten with zeroes when the run finishes. The pipe
-  fd is closed once used; the worker never restores `PR_SET_DUMPABLE=1`.
-- Any agentkit-spawned process whose argv carries a secret-fd option hardens
-  in the `-I -S` bootstrap before importing `agentkit`, and again at package
-  import and worker entry, before the fd is read. With no environment copy,
-  an already-running same-UID reader cannot obtain the key from
-  `/proc/<pid>/environ`, and `PR_SET_DUMPABLE=0` denies same-UID
-  `/proc/<pid>/fd` and `/proc/<pid>/mem` access from that point onward.
+- **Holder mode guarantee:** the worker cannot read a reusable credential; the
+  holder is a session oracle only. The worker cannot read the real key from its
+  own environment, argv, memory, or files. On the upstream leg the holder
+  strips worker-supplied `Authorization`/proxy headers, injects the real key
+  only for the pinned OpenAI-compatible chat-completions path, refuses
+  redirects, and enforces request, byte, and wall-clock budgets.
+- **Holder process seal:** the holder is started with `python -I -S` from a
+  parent-constructed clean environment (no inherited worker proxy/CA values,
+  no `PYTHON*` variables, no manager `HOME` inheritance, and no
+  worker-writable `sys.path` entries). The holder itself uses only the Python
+  standard library (`stdlib` ctypes for the seal; package-root and `vendor/`
+  sys.path entries are trusted parent-selected locations, never worker-writable
+  paths). It calls `PR_SET_DUMPABLE=0` (best
+  effort, Linux `prctl` via stdlib `ctypes`) *before* reading the real key from
+  its private pipe fd. Unsupported platforms no-op without crashing. A holder
+  is never restarted after its worker has started.
+- **Default policy:** a run whose provider/config cannot be retargeted through
+  the holder refuses to start by default, with an error naming the reason,
+  before a run directory or worktree is created. That includes a missing or
+  invalid `AGENTKIT_API_BASE`, a non-OpenAI provider prefix in
+  `--model`/`AGENTKIT_MODEL` that the OpenAI-compatible holder cannot retarget,
+  and deterministic stub-transcript runs that still carry a credential.
+- **Insecure opt-in taint:** only the explicit
+  `--insecure-key-in-worker` flag allows the legacy in-worker key path. That
+  mode is noisy (stderr warning) and tainted: `status.json` records
+  `key_mode="insecure_in_worker"`, never `"holder"`. No environment variable,
+  task brief, or config file value can enable it; the explicit CLI flag is
+  the only switch. On that legacy path (and for keyless/fd plumbing), the
+  real credential is delivered over a private inherited pipe fd
+  (`--api-key-fd`; never argv or child environment) and read only after the
+  process sets `PR_SET_DUMPABLE=0`. The in-worker model client keeps its own
+  zeroable buffer; authenticated proxy credentials are delivered over a
+  separate private `--model-proxy-fd` pipe and remain scoped to model
+  requests.
+- **ptrace_scope:** AgentKit reads
+  `/proc/sys/kernel/yama/ptrace_scope` when present. A value of `0` produces a
+  warning on stderr and in `status.json` by default. `--strict-isolation`
+  refuses to start when the value is `0`, and also when the sysctl cannot be
+  read (because strict isolation cannot verify the holder's ptrace boundary).
+- **What is not guaranteed:** there is an OS `exec`-to-first-Python-code
+  window before `PR_SET_DUMPABLE=0`, and same-UID ptrace of the holder is not
+  guaranteed to be blocked when `kernel.yama.ptrace_scope=0` or when a process
+  has `CAP_SYS_PTRACE`. A same-UID worker can also act as a session oracle:
+  it can send requests through the holder while the run is live. Oracle abuse
+  is not prevented; it is bounded only by the holder's request, byte, and
+  wall-clock budgets, and the holder is stopped when the worker exits.
+- The worker's `AGENTKIT_API_BASE` and proxy URLs are stripped of embedded
+  credentials. Proxy and CA variables are allowlisted for the model client,
+  but the holder receives proxy configuration only over its private secret
+  pipe, never through inherited environment. Worker shell and Docker command
+  environments see only sanitized proxy URLs without credentials.
 - Worker bash children get a strict whitelist environment. Secret-looking
-  names (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, cloud/DB credentials) are
-  dropped; `AGENTKIT_API_BASE` and proxy URLs are stripped of userinfo and
-  credential query parameters before entering the worker process.
-- Proxy and CA variables (`HTTP(S)_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`,
-  `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and lowercase
-  proxy spellings) are allowlisted so proxied model endpoints work. Worker
-  shell and Docker command environments see only sanitized proxy URLs
-  without credentials. Authenticated proxy credentials are delivered to the
-  key-holding model client over a separate private inherited pipe fd and are
-  used only for model requests (the minimal client uses an explicit proxy
-  handler; the litellm client scopes any temporary environment use to the
-  model query and restores it). They are not serialized into worker shell
-  environments or persisted artifacts; unauthenticated proxy URLs are
-  unchanged.
+  names (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, cloud/DB credentials) are dropped.
+  The in-worker model client (holder mode or explicit insecure opt-in) keeps
+  its copy in a zeroable buffer and temporary environment values are scoped to
+  the model query; unauthenticated proxy URLs are unchanged.
 - Redaction is a backstop only: it covers plain, URL-encoded, base64/base64url,
   hex, reversed, rot13, and gzip representations of credentials plus URL
   credentials in persisted run files. Free-text substring and encoded-variant
@@ -50,9 +79,7 @@ earliest Python-controlled moment and never restore it.**
   known descendants/session leftovers are SIGKILLed before terminal status is
   published; a process that deliberately clears its environment or detaches
   in the race between the descendant snapshot and delivery is outside that
-  cleanup guarantee. Subject to the startup-window caveat below, a key-holding
-  worker's `/proc/<pid>/mem`, `/proc/<pid>/fd` and `/proc/<pid>/environ` remain
-  non-dumpable for the rest of its lifetime once bootstrap hardening runs.
+  cleanup guarantee.
 - Where the unprivileged probe finds working bubblewrap, untrusted worker
   bash commands and manager-sealed checks run inside it: `/` is read-only,
   source/package/site-packages (and repo `.git` hooks/config) are read-only
@@ -72,25 +99,20 @@ and cannot mount a fresh `/proc` here. Bubblewrap is still used for worker
 command and sealed-check filesystem confinement, but **true cross-UID
 isolation is not available by default.** The worker runtime process itself
 must stay outside the bwrap mount namespace so its supervisor hook can create
-follow-up worktrees. Consequences:
+follow-up worktrees.
+
+Consequences:
 
 - Any same-UID process can still read files the user can read, and code
   running as the same UID can modify user-writable installation paths. A
   malicious worker with a pre-existing write capability is not fully
   contained by AgentKit alone; use a dedicated UID, container, or host-level
   sandbox for hostile repositories.
-- There is an unavoidable OS `exec`-to-first-Python-code window before the
-  bootstrap can set `PR_SET_DUMPABLE=0`, and an externally invoked
-  key-bearing `agentkit` CLI started with a poisoned `PYTHONPATH`/cwd can
-  execute `sitecustomize` before the package is imported; agentkit cannot
-  retroactively control the parent user's interpreter flags. For
-  agentkit-spawned processes the key is not placed in the environment or
-  argv (it is only an inherited fd), but a same-UID attacker racing the
-  startup window, or a process with `CAP_SYS_PTRACE`, remains outside the
-  dumpable guarantee. Do not export `AGENTKIT_API_KEY` in a long-lived shell
-  shared with untrusted processes and do not launch the CLI with an
-  attacker-writable `PYTHONPATH`; use a dedicated UID/container or secret
-  fd.
+- Same-UID ptrace of the holder is limited by `PR_SET_DUMPABLE=0` only after
+  the seal executes. The pre-seal `exec` window and a host with
+  `kernel.yama.ptrace_scope=0` remain residual risks; use
+  `--strict-isolation` to refuse when the host sysctl is `0` or unreadable,
+  or use a dedicated UID/container.
 - Supervisor and key-holding Python subprocesses are started with `-I -S`,
   no `PYTHONPATH`, and a cwd outside the worktree, so `sitecustomize.py`,
   `usercustomize.py`, `.pth` files and cwd import poisoning from
@@ -105,7 +127,7 @@ follow-up worktrees. Consequences:
   credential to follow-up runs. Operators who accept the same-UID residual
   risk can explicitly opt in with `AGENTKIT_ALLOW_UNISOLATED_KEY=1` (or
   `agentkit supervise --once --allow-unisolated-key`). This opt-in is never
-  enabled implicitly.
+  enabled implicitly and does not enable `--insecure-key-in-worker`.
 - `agentkit doctor` reports the measured probe result and the residual-risk
   warning. It does not print credential values.
 
@@ -122,27 +144,20 @@ follow-up worktrees. Consequences:
   cleanup kills adopted descendants before terminal status is published;
   process-group cleanup always verifies member identity before signalling.
 
-## Acceptance cannot be gamed by editing tests
+## Acceptance trust is exit-code-only
 
-Outer acceptance applies the patch to a clean checkout, then restores
-protected paths to baseline before running checks. A worker that edits
-tests to pass gains nothing — the edits are reverted, not detected and
-argued about. The audit cheating samples (issue #56) are the gate for
-this behavior.
-
-In addition, `agentkit_accept.cheat` audits the diff against the baseline
-and flags test-file edits, assertion deletions/weakenings, brief values
-hardcoded as answers, and protected-path touches. `verify` attaches those
-`flags` and rejects a gamed patch with reason `cheat_detected` even when
-the check itself passes. Managers can run the gate alone:
-`python -m agentkit_accept.cheat --baseline DIR --patch FILE` (or
-`agentkit accept-gate ...`) prints one line of JSON
-`{"ok":bool,"flags":[...]}` and exits 0 clean / 1 flagged.
+Outer acceptance applies the patch to a clean checkout, restores protected
+paths to baseline, and audits the diff for test cheating. It then runs the
+acceptance check and trusts the check process's **exit code only**: exit `0`
+means accepted, non-zero means rejected. Acceptance does not parse check
+output or independently prove semantic correctness beyond that exit code;
+exit-code-only trust is the contract, and the cheat audit plus protected-path
+restore are the compensating controls.
 
 ## Supply chain
 
 - Only MIT / Apache-2.0 / BSD code is copied, with attribution in
-  NOTICE. No-license code is never copied; GPL is not taken by default.
+  NOTICE. No-license code is never taken by default.
 - Vendored mini-SWE-agent is byte-identical to upstream, so its
   provenance is auditable by diff.
 - Prior-art checks before building are read-only: strangers' code is

@@ -241,79 +241,156 @@ def _find_process_with_arg(arg: str) -> list[int]:
     return out
 
 
+class _SleepyModelServer:
+    """Local OpenAI-compatible endpoint returning a blocking bash tool call."""
+
+    def __init__(self, command: str = "sleep 20"):
+        self.command = command
+        self.calls: list[dict] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                outer.calls.append(
+                    {
+                        "path": self.path,
+                        "authorization": self.headers.get("Authorization"),
+                    }
+                )
+                payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_issue63_sleep",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": json.dumps(
+                                                    {"command": outer.command}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def base(self) -> str:
+        port = int(self.server.server_address[1])
+        return f"http://127.0.0.1:{port}/v1"
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 def test_key_holding_worker_is_dumpable_zero_and_sibling_guardian_env_clean(tmp_path, repo):
     runs_dir = tmp_path / "runs"
-    stub = write_stub(
-        tmp_path,
-        ["sleep 20", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"],
-        name="stub_sleep63.json",
-    )
-    env = base_env(
-        {
-            "AGENTKIT_STUB_TRANSCRIPT": str(stub),
-            "AGENTKIT_API_KEY": SECRET,
-            "OPENAI_API_KEY": OPENAI_SECRET,
-            **NON_BLACKLIST_VARS,
-        }
-    )
-    rc, out, raw, err = run_cli(
-        ["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir)],
-        env=env,
-    )
-    assert rc == 0, (out, raw, err)
-    run_id = out["run_id"]
-    status_path = runs_dir / run_id / "status.json"
-    status = _wait_for(
-        lambda: (s := json.loads(status_path.read_text())) if status_path.is_file() and json.loads(status_path.read_text()).get("pid") else None,
-        timeout=15,
-    )
-    worker_pid = int(status["pid"])
-    try:
-        # The worker is actively holding the key in memory.  On Linux,
-        # PR_SET_DUMPABLE=0 makes /proc/<pid>/environ root-owned/unreadable.
-        proc_env = Path(f"/proc/{worker_pid}/environ")
-        if os.getuid() != 0:
-            _wait_for(
-                lambda: os.stat(proc_env).st_uid != os.getuid(),
-                timeout=10,
-            )
+    with _SleepyModelServer("sleep 20") as model:
+        env = base_env(
+            {
+                "AGENTKIT_MODEL": "issue63-fake-model",
+                "AGENTKIT_API_BASE": model.base,
+                "AGENTKIT_API_KEY": SECRET,
+                "AGENTKIT_MODEL_CLIENT": "minimal",
+                **NON_BLACKLIST_VARS,
+            }
+        )
+        rc, out, raw, err = run_cli(
+            ["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir), "--insecure-key-in-worker"],
+            env=env,
+        )
+        assert rc == 0, (out, raw, err)
+        run_id = out["run_id"]
+        status_path = runs_dir / run_id / "status.json"
+        status = _wait_for(
+            lambda: (s := json.loads(status_path.read_text())) if status_path.is_file() and json.loads(status_path.read_text()).get("pid") else None,
+            timeout=15,
+        )
+        worker_pid = int(status["pid"])
+        assert status.get("key_mode") == "insecure_in_worker", status
+        # The endpoint sees the real key only after the worker reads it from
+        # the private --api-key-fd pipe on the legacy insecure path.
+        assert _wait_for(lambda: bool(model.calls), timeout=15)
+        assert model.calls[0]["authorization"] == f"Bearer {SECRET}", model.calls
         try:
-            raw_env = proc_env.read_bytes()
-        except PermissionError:
-            raw_env = b""
-        assert SECRET.encode() not in raw_env
-        for value in NON_BLACKLIST_VARS.values():
-            assert value.encode() not in raw_env
+            worker_cmdline = Path(f"/proc/{worker_pid}/cmdline").read_bytes()
+            assert b"--api-key-fd" in worker_cmdline
+            assert SECRET.encode() not in worker_cmdline
 
-        # Find the guardian (sibling of the worker) and verify its env is
-        # readable, clean, and does not carry the non-blacklisted credentials.
-        guardians = [
-            pid for pid in _find_process_with_arg("--guardian") if run_id in _proc_cmdline(pid)
-        ]
-        assert guardians, "guardian sibling not found"
-        guardian = guardians[0]
-        genv = Path(f"/proc/{guardian}/environ").read_bytes()
-        blob = genv.decode("utf-8", "replace")
-        assert SECRET not in blob
-        for name in NON_BLACKLIST_VARS:
-            assert name not in blob, f"{name} leaked to guardian env"
+            # The worker is actively holding the key in memory.  On Linux,
+            # PR_SET_DUMPABLE=0 makes /proc/<pid>/environ root-owned/unreadable.
+            proc_env = Path(f"/proc/{worker_pid}/environ")
+            if os.getuid() != 0:
+                _wait_for(
+                    lambda: os.stat(proc_env).st_uid != os.getuid(),
+                    timeout=10,
+                )
+            try:
+                raw_env = proc_env.read_bytes()
+            except PermissionError:
+                raw_env = b""
+            assert SECRET.encode() not in raw_env
+            for value in NON_BLACKLIST_VARS.values():
+                assert value.encode() not in raw_env
 
-        # /proc/<pid>/mem: when Yama allows access to a non-key-holding
-        # sibling, the key holder must still be blocked by dumpable=0.
-        try:
-            fd = os.open(f"/proc/{guardian}/mem", os.O_RDONLY)
-            os.close(fd)
-            yama_allows = True
-        except PermissionError:
-            yama_allows = False
-        if yama_allows:
-            with pytest.raises(PermissionError):
-                fd = os.open(f"/proc/{worker_pid}/mem", os.O_RDONLY)
+            # Find the guardian (sibling of the worker) and verify its env is
+            # readable, clean, and does not carry the non-blacklisted credentials.
+            guardians = [
+                pid for pid in _find_process_with_arg("--guardian") if run_id in _proc_cmdline(pid)
+            ]
+            assert guardians, "guardian sibling not found"
+            guardian = guardians[0]
+            genv = Path(f"/proc/{guardian}/environ").read_bytes()
+            blob = genv.decode("utf-8", "replace")
+            assert SECRET not in blob
+            for name in NON_BLACKLIST_VARS:
+                assert name not in blob, f"{name} leaked to guardian env"
+
+            # /proc/<pid>/mem: when Yama allows access to a non-key-holding
+            # sibling, the key holder must still be blocked by dumpable=0.
+            try:
+                fd = os.open(f"/proc/{guardian}/mem", os.O_RDONLY)
                 os.close(fd)
-        elif os.getuid() != 0:
-            assert os.stat(proc_env).st_uid != os.getuid()
-    finally:
-        run_cli(["run", "cancel", run_id, "--runs-dir", str(runs_dir)], env=env)
+                yama_allows = True
+            except PermissionError:
+                yama_allows = False
+            if yama_allows:
+                with pytest.raises(PermissionError):
+                    fd = os.open(f"/proc/{worker_pid}/mem", os.O_RDONLY)
+                    os.close(fd)
+            elif os.getuid() != 0:
+                assert os.stat(proc_env).st_uid != os.getuid()
+        finally:
+            run_cli(["run", "cancel", run_id, "--runs-dir", str(runs_dir)], env=env)
 
 
 def test_user_supervise_supervisor_is_dumpable_zero_and_only_one_supervise_process(tmp_path, repo):
@@ -436,7 +513,7 @@ def test_worker_env_integration_blocks_non_blacklisted_vars(tmp_path, repo):
         }
     )
     rc, out, raw, err = run_cli(
-        ["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir)],
+        ["run", "start", "--repo", str(repo), "--task", "t", "--runs-dir", str(runs_dir), "--insecure-key-in-worker"],
         env=env,
     )
     assert rc == 0, (out, raw, err)
@@ -595,6 +672,7 @@ def test_encoded_key_and_url_credentials_redacted_from_run_artifacts(tmp_path, r
             "t",
             "--key",
             "job-issue63-redact",
+            "--insecure-key-in-worker",
             "--runs-dir",
             str(runs_dir),
         ],

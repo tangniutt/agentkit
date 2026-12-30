@@ -1664,6 +1664,240 @@ def _resolve_api_key() -> str | None:
 
 HOLDER_META_FILE = "holder.json"
 
+KEY_MODE_NONE = "none"
+KEY_MODE_HOLDER = "holder"
+KEY_MODE_INSECURE = "insecure_in_worker"
+_INSECURE_KEY_WARNING = (
+    "WARNING: --insecure-key-in-worker is enabled: the real API credential is "
+    "placed in the worker process on the legacy path and is readable by the "
+    "same UID; status key_mode=insecure_in_worker (tainted)."
+)
+_PTRACE_ZERO_WARNING = (
+    "WARNING: kernel.yama.ptrace_scope=0: same-UID processes may ptrace the "
+    "key holder; use --strict-isolation to refuse this configuration."
+)
+PTRACE_SCOPE_PATH = Path("/proc/sys/kernel/yama/ptrace_scope")
+HOLDER_RETARGETABLE_PROVIDERS = frozenset({"openai"})
+_HOLDER_ENV_KEEP = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "TZ",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "MSWEA_GLOBAL_CONFIG_DIR",
+        "MSWEA_DOCKER_EXECUTABLE",
+    }
+)
+# Public, non-credential manager config the holder may need only so its
+# terminal supervisor hook can relaunch a retry with the same provider
+# settings.  Secret-looking names are never in this set, and worker_env()
+# strips embedded credentials from AGENTKIT_API_BASE before this filter.
+_HOLDER_PUBLIC_CONFIG_KEEP = frozenset(
+    {
+        "AGENTKIT_MODEL",
+        "AGENTKIT_MODEL_CLIENT",
+        "AGENTKIT_API_BASE",
+        "AGENTKIT_CONTEXT_WINDOW",
+        "AGENTKIT_ALLOW_UNISOLATED_KEY",
+        "AGENTKIT_DOCKER_EXECUTABLE",
+        "AGENTKIT_DOCKER_IMAGE",
+        "AGENTKIT_DOCKER_CWD",
+        "AGENTKIT_ENVIRONMENT",
+        "AGENTKIT_ENVIRONMENT_CLASS",
+    }
+)
+
+
+def read_ptrace_scope(path: Path | str | None = None) -> int | None:
+    """Read yama ptrace_scope, returning None when absent/unreadable/malformed."""
+    target = PTRACE_SCOPE_PATH if path is None else Path(path)
+    try:
+        raw = target.read_text(encoding="ascii").strip()
+        value = int(raw)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return value if value >= 0 else None
+
+
+def _apply_ptrace_scope_policy(strict_isolation: bool = False) -> dict[str, Any]:
+    """Warn on ptrace_scope=0 by default; refuse under --strict-isolation.
+
+    Strict mode also refuses when the sysctl cannot be read because it then
+    cannot verify that the holder is protected from same-UID ptrace.
+    """
+    scope = read_ptrace_scope()
+    if scope == 0:
+        if strict_isolation:
+            raise EnvError(
+                "refusing to start: --strict-isolation forbids "
+                "kernel.yama.ptrace_scope=0 because same-UID processes can "
+                "ptrace the key holder"
+            )
+        print(_PTRACE_ZERO_WARNING, file=sys.stderr, flush=True)
+        return {"ptrace_scope": 0, "ptrace_scope_warning": _PTRACE_ZERO_WARNING}
+    if strict_isolation and scope is None:
+        raise EnvError(
+            "refusing to start: --strict-isolation requires a readable "
+            "kernel.yama.ptrace_scope (1 or greater)"
+        )
+    if scope is None:
+        return {}
+    return {"ptrace_scope": scope}
+
+
+def _holder_retarget_refusal_reason(
+    *,
+    model: str | None,
+    stub_transcript: str | None,
+    upstream: str | None,
+) -> str | None:
+    """Return why this config cannot be retargeted through the key holder."""
+    if stub_transcript:
+        return (
+            "deterministic stub-transcript runs do not call a model endpoint "
+            "that the key holder can proxy"
+        )
+    if not isinstance(upstream, str) or not upstream.strip():
+        return "AGENTKIT_API_BASE is missing"
+    try:
+        from .key_holder import parse_upstream
+
+        parse_upstream(upstream)
+    except Exception as e:  # noqa: BLE001 - classify any invalid base
+        return f"AGENTKIT_API_BASE is invalid for the key holder: {e}"
+    name = model if isinstance(model, str) else ""
+    if "/" in name:
+        provider = name.split("/", 1)[0].strip().lower()
+        if provider and provider not in HOLDER_RETARGETABLE_PROVIDERS:
+            return (
+                f"model provider '{provider}' from --model/AGENTKIT_MODEL "
+                "cannot be retargeted through the OpenAI-compatible key holder"
+            )
+    return None
+
+
+def _resolve_key_mode(
+    api_key: str | None,
+    *,
+    model: str | None,
+    stub_transcript: str | None,
+    upstream: str | None,
+    insecure_key_in_worker: bool = False,
+) -> str:
+    """Resolve the credential mode; refuse non-retargetable configs by default."""
+    if stub_transcript or os.environ.get("AGENTKIT_STUB_TRANSCRIPT"):
+        # Stub-transcript runs make no model endpoint call, so no credential
+        # is needed and the worker must never receive the real key.
+        return KEY_MODE_NONE
+    if not api_key:
+        return KEY_MODE_NONE
+    if insecure_key_in_worker:
+        return KEY_MODE_INSECURE
+    reason = _holder_retarget_refusal_reason(
+        model=model,
+        stub_transcript=stub_transcript,
+        upstream=upstream,
+    )
+    if reason:
+        raise EnvError(
+            "refusing to start: model provider/config cannot be retargeted "
+            f"through the key holder: {reason}; use --insecure-key-in-worker "
+            "to explicitly opt into the legacy in-worker key path (tainted)"
+        )
+    return KEY_MODE_HOLDER
+
+
+def _holder_env(run_dir: Path) -> dict[str, str]:
+    """Construct the holder's minimal env with no inherited worker surface.
+
+    No manager proxy/CA values, PYTHON* variables, AGENTKIT_* settings, or
+    manager HOME are inherited.  HOME/XDG are fresh private directories under
+    the run dir, constructed by the parent, so dotenv/config discovery cannot
+    reach the manager's real home.
+    """
+    base = st.worker_env(
+        os.environ,
+        home_parent=run_dir,
+        home_prefix=".holder-home-",
+    )
+    env = {
+        k: v
+        for k, v in base.items()
+        if k in _HOLDER_ENV_KEEP or k in _HOLDER_PUBLIC_CONFIG_KEEP
+    }
+    forbidden_upper = {name.upper() for name in (*st.PROXY_ENV_NAMES, *st.CERT_ENV_NAMES)}
+    for name in list(env):
+        upper = name.upper()
+        if (
+            upper.startswith("PYTHON")
+            or upper in forbidden_upper
+            or st.is_secret_env_name(name)
+        ):
+            env.pop(name, None)
+    if "AGENTKIT_API_BASE" in env:
+        env["AGENTKIT_API_BASE"] = st.sanitize_api_base(env["AGENTKIT_API_BASE"])
+    return env
+
+
+def _holder_command(
+    *,
+    upstream: str,
+    secret_fd: int,
+    ready_fd: int,
+    control_fd: int,
+    max_requests: int,
+    max_bytes: int,
+    wall_seconds: float,
+    runs_dir: Path,
+    run_id: str,
+) -> list[str]:
+    """Build the python -I -S holder command with only trusted sys.path entries."""
+    return st.isolated_python_command(
+        "agentkit.key_holder:main",
+        [
+            "--upstream",
+            str(upstream),
+            "--secret-fd",
+            str(secret_fd),
+            "--ready-fd",
+            str(ready_fd),
+            "--control-fd",
+            str(control_fd),
+            "--max-requests",
+            str(max_requests),
+            "--max-bytes",
+            str(max_bytes),
+            "--wall-seconds",
+            str(wall_seconds),
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            run_id,
+        ],
+        include_site_packages=False,
+    )
+
+
+def _holder_restart_refused(run_dir: Path) -> bool:
+    """True once a worker has started for this run: holders never restart."""
+    try:
+        status = read_json(Path(run_dir) / "status.json")
+    except OSError:
+        return False
+    if not isinstance(status, dict):
+        return False
+    return bool(status.get("worker_started")) or status.get("launch_state") == "started"
+
 
 def _holder_meta_path(run_dir: Path) -> Path:
     return Path(run_dir) / HOLDER_META_FILE
@@ -1687,10 +1921,32 @@ def _record_holder_meta(run_dir: Path, info: dict) -> None:
 def _record_holder_status(store: RunStore, run_id: str, info: dict) -> None:
     run_dir = store.run_dir(run_id)
     fields = {
-        "key_mode": "holder",
+        "key_mode": KEY_MODE_HOLDER,
         "holder_pid": info.get("pid"),
         "holder_port": info.get("port"),
         "holder_url": info.get("base_url"),
+    }
+    try:
+        with run_lock(run_dir):
+            status = read_json(run_dir / "status.json")
+            if not isinstance(status, dict):
+                return
+            # Insecure opt-in is tainted monotic: never relabel it as holder.
+            if status.get("key_mode") == KEY_MODE_INSECURE:
+                return
+            status.update(fields)
+            atomic_write_json(run_dir / "status.json", st.redact_value(status))
+    except OSError:
+        pass
+
+
+def _record_insecure_key_status(store: RunStore, run_id: str) -> None:
+    run_dir = store.run_dir(run_id)
+    fields = {
+        "key_mode": KEY_MODE_INSECURE,
+        "key_mode_tainted": True,
+        "key_mode_warning": _INSECURE_KEY_WARNING,
+        "warning": _INSECURE_KEY_WARNING,
     }
     try:
         with run_lock(run_dir):
@@ -1751,24 +2007,29 @@ def _terminate_holder(run_dir: Path) -> bool:
     return True
 
 
-def _holder_mode_enabled(api_key: str | None, brief: dict) -> bool:
-    """Holder mode protects every real model-call run.
-
-    Deterministic stub-transcript runs make no HTTP model call; they remain on
-    the legacy in-memory path so existing redaction/dumpability invariants for
-    scripted runs are preserved.  Any run that can reach a model endpoint uses
-    the key holder whenever a credential is configured.
-    """
-    if not api_key:
+def _holder_mode_enabled(
+    api_key: str | None,
+    brief: dict,
+    *,
+    insecure_key_in_worker: bool = False,
+) -> bool:
+    """Compatibility predicate: True only when holder policy is properly usable."""
+    if not api_key or insecure_key_in_worker:
         return False
-    if isinstance(brief, dict) and brief.get("stub_transcript"):
+    if not isinstance(brief, dict):
         return False
+    if brief.get("stub_transcript") or os.environ.get("AGENTKIT_STUB_TRANSCRIPT"):
+        return False
+    model = brief.get("model") or os.environ.get("AGENTKIT_MODEL") or ""
     upstream = os.environ.get("AGENTKIT_API_BASE") or ""
-    try:
-        parts = urllib.parse.urlsplit(str(upstream))
-        return parts.scheme in ("http", "https") and bool(parts.hostname)
-    except Exception:  # noqa: BLE001
-        return False
+    return (
+        _holder_retarget_refusal_reason(
+            model=model,
+            stub_transcript=brief.get("stub_transcript"),
+            upstream=upstream,
+        )
+        is None
+    )
 
 
 def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
@@ -1825,6 +2086,10 @@ def _spawn_holder(
     from . import key_holder
 
     run_dir = store.run_dir(run_id)
+    if _holder_restart_refused(run_dir):
+        raise EnvError(
+            "refusing to restart the key holder after this run's worker has started"
+        )
     raw_proxies: dict[str, str] = {}
     for name in st.PROXY_ENV_NAMES:
         if name in ("NO_PROXY", "no_proxy"):
@@ -1842,18 +2107,10 @@ def _spawn_holder(
     ready_r, ready_w = os.pipe()
     ctrl_r, ctrl_w = os.pipe()
     try:
-        holder_env = st.worker_env(
-            os.environ,
-            extra_allow=st.worker_extra_env_allowlist(brief, os.environ),
-            home_parent=run_dir,
-            home_prefix=".holder-home-",
-        )
-        # The holder receives the manager's upstream proxy configuration over
-        # its private secret pipe, not through inherited env.  NO_PROXY is
-        # retained so loopback upstreams still bypass a manager proxy.
-        for name in st.PROXY_ENV_NAMES:
-            if name not in ("NO_PROXY", "no_proxy"):
-                holder_env.pop(name, None)
+        # Parent-constructed minimal env: no manager HOME/XDG inheritance, no
+        # worker proxy/CA variables, no PYTHON* variables and no AGENTKIT_*.
+        # Upstream proxy credentials travel only over the private secret pipe.
+        holder_env = _holder_env(run_dir)
         step_limit = brief.get("step_limit") if isinstance(brief, dict) else None
         try:
             step_limit_i = int(step_limit or DEFAULT_STEP_LIMIT)
@@ -1865,30 +2122,16 @@ def _spawn_holder(
             wall_seconds = max(5.0, float(wall_s or DEFAULT_WALL_MINUTES * 60.0) + 30.0)
         except (TypeError, ValueError, OverflowError):
             wall_seconds = max(5.0, DEFAULT_WALL_MINUTES * 60.0 + 30.0)
-        holder_cmd = st.isolated_python_command(
-            "agentkit.key_holder:main",
-            [
-                "--upstream",
-                str(upstream),
-                "--secret-fd",
-                str(secret_fd),
-                "--ready-fd",
-                str(ready_w),
-                "--control-fd",
-                str(ctrl_r),
-                "--max-requests",
-                str(max_requests),
-                "--max-bytes",
-                str(key_holder.DEFAULT_MAX_BYTES),
-                "--wall-seconds",
-                str(wall_seconds),
-                "--runs-dir",
-                str(store.runs_dir),
-                "--run-id",
-                run_id,
-            ],
-            include_site_packages=False,
-            extra_paths=st.inherited_python_paths(),
+        holder_cmd = _holder_command(
+            upstream=str(upstream),
+            secret_fd=secret_fd,
+            ready_fd=ready_w,
+            control_fd=ctrl_r,
+            max_requests=max_requests,
+            max_bytes=key_holder.DEFAULT_MAX_BYTES,
+            wall_seconds=wall_seconds,
+            runs_dir=store.runs_dir,
+            run_id=run_id,
         )
         try:
             proc = _spawn_detached(
@@ -2001,10 +2244,9 @@ def worker_main(
         return 0
     started_at = float(status_snapshot.get("started_at") or now())
 
-    holder_mode = (
-        status_snapshot.get("key_mode") == "holder"
-        or os.environ.get("AGENTKIT_KEY_MODE") == "holder"
-    )
+    # Authoritative mode comes from the manager-written status file, never
+    # from an environment spelling that a caller might smuggle in.
+    holder_mode = status_snapshot.get("key_mode") == "holder"
     _WORKER_HOLDER_MODE = holder_mode
     # In holder mode the worker has no real credential: the dummy key is a
     # placeholder replaced by the holder on the upstream leg.  Preserve the
@@ -2903,17 +3145,27 @@ def _spawn_worker(
     run_id: str,
     *,
     api_key: str | None,
+    insecure_key_in_worker: bool = False,
 ) -> subprocess.Popen:
     """Spawn a worker with a clean whitelisted env.
 
-    In holder mode the real key never enters the worker: a sibling holder is
-    started first, the worker gets a clearly fake dummy key plus the holder's
-    retargeted local base URL, and no real-key fd is passed.  Non-holder
-    (deterministic stub / keyless) runs keep the legacy fd plumbing intact for
-    the supervisor paths S5 will re-policy.
+    Default policy: a real credential is handed only to a sibling key holder
+    that retargets the provider endpoint; the worker gets a dummy key.  A
+    config that cannot be retargeted refuses to start unless the caller
+    explicitly passed ``--insecure-key-in-worker``, in which case the legacy
+    in-worker path is used and the run is marked tainted.
     """
     brief = read_json(store.run_dir(run_id) / "brief.json")
     brief = brief if isinstance(brief, dict) else {}
+    model_name = brief.get("model") or os.environ.get("AGENTKIT_MODEL") or ""
+    upstream = os.environ.get("AGENTKIT_API_BASE") or ""
+    key_mode = _resolve_key_mode(
+        api_key,
+        model=model_name,
+        stub_transcript=brief.get("stub_transcript"),
+        upstream=upstream,
+        insecure_key_in_worker=insecure_key_in_worker,
+    )
     extra_allow = st.worker_extra_env_allowlist(brief, os.environ)
     env = st.worker_env(
         os.environ,
@@ -2944,15 +3196,24 @@ def _spawn_worker(
     holder_proc: subprocess.Popen | None = None
     holder_info: dict | None = None
     ctrl_w: int | None = None
-    holder_mode = _holder_mode_enabled(api_key, brief)
+    holder_mode = key_mode == KEY_MODE_HOLDER
     read_fd: int | None = None
     proxy_fd: int | None = None
+    if key_mode == KEY_MODE_INSECURE:
+        print(_INSECURE_KEY_WARNING, file=sys.stderr, flush=True)
+        _record_insecure_key_status(store, run_id)
+        env.pop("AGENTKIT_KEY_MODE", None)
     if holder_mode and api_key:
         from .key_holder import HOLDER_DUMMY_KEY
 
-        # 1:1 with the run: never reuse a previous holder incarnation.
+        if _holder_restart_refused(store.run_dir(run_id)):
+            raise EnvError(
+                "refusing to restart the key holder after this run's worker has started"
+            )
+        # Clean up any stale pre-worker holder from a failed launch attempt;
+        # the restart guard above prevents replacing a live started holder.
         _terminate_holder(store.run_dir(run_id))
-        upstream = st.sanitize_api_base(os.environ.get("AGENTKIT_API_BASE") or "")
+        upstream = st.sanitize_api_base(upstream)
         holder_proc, holder_info, ctrl_w = _spawn_holder(
             store,
             run_id,
@@ -2962,12 +3223,16 @@ def _spawn_worker(
         )
         env["AGENTKIT_API_BASE"] = str(holder_info["base_url"])
         env["AGENTKIT_API_KEY"] = HOLDER_DUMMY_KEY
-        env["AGENTKIT_KEY_MODE"] = "holder"
+        env["AGENTKIT_KEY_MODE"] = KEY_MODE_HOLDER
         _ensure_loopback_no_proxy(env)
     else:
-        read_fd = st.make_secret_pipe(api_key)
-        if read_fd is not None:
-            worker_cmd += ["--api-key-fd", str(read_fd)]
+        # Only the explicit legacy insecure path delivers a real key to the
+        # worker.  Stub-transcript runs resolve to key_mode=none and must not
+        # receive a key fd even if one is configured in the manager.
+        if key_mode == KEY_MODE_INSECURE and api_key:
+            read_fd = st.make_secret_pipe(api_key)
+            if read_fd is not None:
+                worker_cmd += ["--api-key-fd", str(read_fd)]
         proxy_fd = st.make_secret_pipe(st.serialized_proxy_credentials(os.environ))
         if proxy_fd is not None:
             worker_cmd += ["--model-proxy-fd", str(proxy_fd)]
@@ -3016,7 +3281,12 @@ def _spawn_worker(
             proc.ak_holder_pid = holder_info.get("pid")  # type: ignore[attr-defined]
             proc.ak_holder_port = holder_info.get("port")  # type: ignore[attr-defined]
             proc.ak_holder_url = holder_info.get("base_url")  # type: ignore[attr-defined]
-            proc.ak_key_mode = "holder"  # type: ignore[attr-defined]
+            proc.ak_key_mode = KEY_MODE_HOLDER  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - fake Popen objects in tests
+            pass
+    elif key_mode == KEY_MODE_INSECURE:
+        try:
+            proc.ak_key_mode = KEY_MODE_INSECURE  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 - fake Popen objects in tests
             pass
     return proc
@@ -3160,6 +3430,7 @@ def _ensure_worker_started(
     *,
     api_key: str | None,
     status: dict | None = None,
+    insecure_key_in_worker: bool = False,
 ) -> dict:
     """Ensure a complete registered run has exactly one live worker.
 
@@ -3213,6 +3484,15 @@ def _ensure_worker_started(
         brief = read_json(run_dir / "brief.json")
         if not isinstance(brief, dict):
             return current
+        # Enforce the key policy before spawning a guardian/worker.  This is
+        # defense in depth for recovery paths as well as direct start_run.
+        _resolve_key_mode(
+            api_key,
+            model=brief.get("model") or os.environ.get("AGENTKIT_MODEL") or "",
+            stub_transcript=brief.get("stub_transcript"),
+            upstream=os.environ.get("AGENTKIT_API_BASE") or "",
+            insecure_key_in_worker=insecure_key_in_worker,
+        )
         # Repair a key mapping interrupted between the atomic run-dir rename
         # and keys.json write, so a concurrent same-key start adopts this run.
         brief_key = brief.get("key")
@@ -3229,7 +3509,12 @@ def _ensure_worker_started(
 
         _spawn_guardian(store, run_id, brief)
         try:
-            proc = _spawn_worker(store, run_id, api_key=api_key)
+            proc = _spawn_worker(
+                store,
+                run_id,
+                api_key=api_key,
+                insecure_key_in_worker=insecure_key_in_worker,
+            )
         except BaseException:
             # Leave the run registered for a later recovery attempt, but clear
             # this (still-live) owner so it is not mistaken for in-flight work.
@@ -3299,7 +3584,12 @@ def _find_existing_run_for_key(
     return None
 
 
-def resume_registered_runs(store: RunStore, *, api_key: str | None = None) -> list[str]:
+def resume_registered_runs(
+    store: RunStore,
+    *,
+    api_key: str | None = None,
+    insecure_key_in_worker: bool = False,
+) -> list[str]:
     """Resume every complete registered-but-never-started run whose creator died.
 
     Called by the supervisor at the start of a pass (and by status recovery),
@@ -3324,7 +3614,13 @@ def resume_registered_runs(store: RunStore, *, api_key: str | None = None) -> li
         if _run_launch_owner_alive(status):
             continue
         try:
-            after = _ensure_worker_started(store, entry.name, api_key=api_key, status=status)
+            after = _ensure_worker_started(
+                store,
+                entry.name,
+                api_key=api_key,
+                status=status,
+                insecure_key_in_worker=insecure_key_in_worker,
+            )
         except Exception:  # noqa: BLE001 - one bad run must not wedge others
             continue
         if after and after.get("launch_state") == LAUNCH_STATE_STARTED:
@@ -3332,7 +3628,13 @@ def resume_registered_runs(store: RunStore, *, api_key: str | None = None) -> li
     return resumed
 
 
-def _start_result(store: RunStore, existing: str, *, api_key: str | None) -> tuple[dict, int]:
+def _start_result(
+    store: RunStore,
+    existing: str,
+    *,
+    api_key: str | None,
+    insecure_key_in_worker: bool = False,
+) -> tuple[dict, int]:
     """Idempotent same-key start path, including registered-run recovery."""
     existing_dir = store.run_dir(existing)
     status = read_json(existing_dir / "status.json")
@@ -3366,7 +3668,13 @@ def _start_result(store: RunStore, existing: str, *, api_key: str | None) -> tup
             while time.monotonic() < deadline and st.pid_alive(pid):
                 time.sleep(0.01)
     elif _is_registered_not_started(status) and not _run_launch_owner_alive(status):
-        status = _ensure_worker_started(store, existing, api_key=api_key, status=status) or status
+        status = _ensure_worker_started(
+            store,
+            existing,
+            api_key=api_key,
+            status=status,
+            insecure_key_in_worker=insecure_key_in_worker,
+        ) or status
     state = status.get("state", "running")
     nxt = next_for(store, existing, {"state": state})
     return {"run_id": existing, "state": state, "next": nxt}, 0
@@ -3391,6 +3699,8 @@ def start_run(
     sealed_checks: dict | None = None,
     queue_claim: dict | None = None,
     sealed_source_queue: str | None = None,
+    insecure_key_in_worker: bool = False,
+    strict_isolation: bool = False,
 ) -> tuple[dict, int]:
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code).
 
@@ -3420,6 +3730,10 @@ def start_run(
         if not isinstance(group, str) or not group.strip():
             raise UsageError("--group must be non-empty")
         group = group.strip()
+    # Isolation policy is evaluated before any run/worktree is created.  A
+    # strict failure cannot leave a ghost run behind; a ptrace_scope=0 warning
+    # is visible on stderr and in status.json.
+    ptrace_status = _apply_ptrace_scope_policy(strict_isolation)
     store.ensure()
 
     with store.exclusive():
@@ -3435,13 +3749,36 @@ def start_run(
         if key:
             existing = store.get_key(key, repo=repo_root, base=base_sha)
             if existing:
-                return _start_result(store, existing, api_key=_resolve_api_key())
+                return _start_result(
+                    store,
+                    existing,
+                    api_key=_resolve_api_key(),
+                    insecure_key_in_worker=insecure_key_in_worker,
+                )
             # The atomic rename can land before the key mapping write.  Adopt
             # that complete registered run instead of creating a duplicate.
             adopted = _find_existing_run_for_key(store, key, repo_root, base_sha)
             if adopted:
                 store.set_key(key, adopted)
-                return _start_result(store, adopted, api_key=_resolve_api_key())
+                return _start_result(
+                    store,
+                    adopted,
+                    api_key=_resolve_api_key(),
+                    insecure_key_in_worker=insecure_key_in_worker,
+                )
+
+        # Default key policy: holder-mode or explicit tainted opt-in.  A
+        # non-retargetable provider config refuses here, before a run dir or
+        # worktree exists, instead of silently putting the key in the worker.
+        policy_key = _resolve_api_key()
+        key_mode = _resolve_key_mode(
+            policy_key,
+            model=model or os.environ.get("AGENTKIT_MODEL") or "",
+            stub_transcript=stub_transcript or os.environ.get("AGENTKIT_STUB_TRANSCRIPT") or None,
+            upstream=os.environ.get("AGENTKIT_API_BASE") or "",
+            insecure_key_in_worker=insecure_key_in_worker,
+        )
+        policy_key = None
 
         env_spec = _normalize_environment(
             environment,
@@ -3562,6 +3899,19 @@ def start_run(
             }
             if group:
                 status["group"] = group
+            if ptrace_status:
+                status.update(ptrace_status)
+            if key_mode == KEY_MODE_INSECURE:
+                status.update(
+                    {
+                        "key_mode": KEY_MODE_INSECURE,
+                        "key_mode_tainted": True,
+                        "key_mode_warning": _INSECURE_KEY_WARNING,
+                        "warning": _INSECURE_KEY_WARNING,
+                    }
+                )
+            elif key_mode == KEY_MODE_NONE:
+                status["key_mode"] = KEY_MODE_NONE
             # Stage every file before making the run directory visible.
             atomic_write_json(staging / "brief.json", brief)
             (staging / "events.jsonl").write_text("", encoding="utf-8")
@@ -3596,7 +3946,13 @@ def start_run(
             if api_key:
                 st.set_process_api_key(api_key)
             st.harden_if_credentials()
-            _ensure_worker_started(store, run_id, api_key=api_key, status=status)
+            _ensure_worker_started(
+                store,
+                run_id,
+                api_key=api_key,
+                status=status,
+                insecure_key_in_worker=insecure_key_in_worker,
+            )
         except EnvError:
             if not committed:
                 _cleanup_uncommitted()

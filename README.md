@@ -62,7 +62,7 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 
 | Command | Exit | JSON |
 | --- | --- | --- |
-| `run start --repo P (--task T | --task-brief F) [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--group G] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
+| `run start --repo P (--task T | --task-brief F) [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--group G] [--insecure-key-in-worker] [--strict-isolation] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
 | `run status <id>` | 0 running/done, 1 failed, 3 env | `{"run_id","state","step","elapsed_s","wall_limit_s","reason","next"}` (≤800 chars unless the complete `next` itself is longer) |
 | `run result <id>` | 0 done, 1 failed, 3 env | done: `{"run_id","state":"done","patch":"/abs/patch.diff","files":[...],"diffstat":"...","next"}`; failed: status shape with `reason` + retry `next` |
 | `run cancel <id>` | 0 | status shape, `state:"failed"`, `reason:"cancelled"` |
@@ -249,15 +249,37 @@ anything outside are never touched.
 
 ## Environment & secrets
 
+- Key holder (default): the real API key never enters the worker. A sibling
+  key-holder process holds it, accepts only the pinned OpenAI-compatible
+  chat-completions path on loopback, strips worker auth headers, injects the
+  real key only on the upstream leg, and enforces request/byte/wall-clock
+  budgets. The holder seals itself with `PR_SET_DUMPABLE=0` before reading the
+  key, runs `python -I -S` with a parent-constructed clean environment, and
+  never restarts after worker start. The worker sees only a dummy key and the
+  holder URL. This guarantee is a session oracle only: the worker cannot read
+  a reusable credential, but it can issue model calls while the run is live
+  (bounded by holder budgets).
+- Default refusal: if the configured provider cannot be retargeted through
+  the holder (missing/invalid `AGENTKIT_API_BASE`, a non-OpenAI provider
+  prefix in `--model`/`AGENTKIT_MODEL`, or a stub run carrying a key), `run
+  start` refuses by default with an error naming the reason. Only the explicit
+  `--insecure-key-in-worker` flag allows the legacy in-worker key path; it is
+  noisy on stderr and records tainted `key_mode="insecure_in_worker"` in
+  `status.json` (never `"holder"`). No environment variable or config file can
+  enable it.
+- `ptrace_scope`: AgentKit reads `/proc/sys/kernel/yama/ptrace_scope`. A value
+  of `0` warns on stderr and in `status.json`; `--strict-isolation` refuses to
+  start when it is `0` or unreadable. Same-UID ptrace of the holder during the
+  pre-seal window is not guaranteed to be blocked, and oracle abuse is bounded
+  by holder budgets rather than eliminated.
 - Env scrub: before any bash action the worker deletes every `*_API_KEY`,
   `*_TOKEN`, `*_SECRET` var from its own process so bash children never inherit
-  them; the model client keeps its own copy in a zeroable buffer. Proxy/CA
-  variables needed by the model client are allowlisted, with embedded URL
-  credentials stripped from proxy URLs and `AGENTKIT_API_BASE`. Docker
-  `forward_env` is opt-in and still filters secret-looking names. See
-  [docs/SECURITY.md](docs/SECURITY.md) for the residual same-UID risk and the
-  explicit opt-in required before a supervisor receives the key without true
-  UID isolation.
+  them. Proxy/CA variables needed by the model client are allowlisted, with
+  embedded URL credentials stripped from proxy URLs and `AGENTKIT_API_BASE`.
+  Docker `forward_env` is opt-in and still filters secret-looking names. See
+  [docs/SECURITY.md](docs/SECURITY.md) for the full honest contract, residual
+  same-UID risk, and the explicit opt-in required before a supervisor receives
+  the key without true UID isolation.
 - Model client: vendored mini's `LitellmModel` when `litellm` is importable,
   else a built-in minimal OpenAI-compatible client
   (`AGENTKIT_MODEL_CLIENT=auto|litellm|minimal`).

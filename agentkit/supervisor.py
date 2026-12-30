@@ -1170,6 +1170,7 @@ def _start_restart(
     run_id: str | None = None,
     sealed_spec: dict | None = None,
     sealed_qfile: Path | None = None,
+    insecure_key_in_worker: bool = False,
 ) -> str:
     """Launch the single allowed retry run and initialize inherited duty state.
 
@@ -1239,6 +1240,7 @@ def _start_restart(
         group=group,
         sealed_checks=spec,
         sealed_source_queue=str(sealed_qfile) if sealed_qfile is not None else None,
+        insecure_key_in_worker=bool(insecure_key_in_worker),
     )
     new_run_id = out.get("run_id") if isinstance(out, dict) else None
     if rc != 0 or not new_run_id:
@@ -1587,6 +1589,7 @@ def _launch_next_brief(
     consume: bool = True,
     meta: dict | None = None,
     launch_blocked_reason: str | None = None,
+    insecure_key_in_worker: bool = False,
 ) -> tuple[str | None, Path | None]:
     """Launch the first launchable queue brief and (optionally) consume it once.
 
@@ -1767,6 +1770,7 @@ def _launch_next_brief(
                 group=brief.get("group"),
                 sealed_checks=brief.get("sealed_checks"),
                 queue_claim=claim,
+                insecure_key_in_worker=bool(insecure_key_in_worker),
             )
         except Exception as e:  # noqa: BLE001 - never wedge on a bad head
             if errors is not None:
@@ -1798,9 +1802,13 @@ def _launch_next_brief(
             _consume_queue_file(qfile, digest)
         return str(new_run_id), qfile
     return None, None
-def _launch_queue_head(store: RunStore) -> tuple[str, Path] | None:
+def _launch_queue_head(
+    store: RunStore, *, insecure_key_in_worker: bool = False
+) -> tuple[str, Path] | None:
     """Launch the next launchable queue brief; return ``(new_run_id, path)``."""
-    new_run_id, qfile = _launch_next_brief(store)
+    new_run_id, qfile = _launch_next_brief(
+        store, insecure_key_in_worker=insecure_key_in_worker
+    )
     if new_run_id is None or qfile is None:
         return None
     return new_run_id, qfile
@@ -2709,6 +2717,7 @@ def _drain_run(
     inbox_dir: Path,
     *,
     key_handoff_refused: bool = False,
+    insecure_key_in_worker: bool = False,
 ) -> dict | None:
     run_id = run_dir.name
 
@@ -2827,6 +2836,7 @@ def _drain_run(
                             if key_handoff_refused
                             else None
                         ),
+                        insecure_key_in_worker=bool(insecure_key_in_worker),
                     )
                 except Exception as e:  # noqa: BLE001 - verdict must survive
                     launch_errors.append(f"chain: {type(e).__name__}")
@@ -2958,6 +2968,7 @@ def _drain_run(
                 launch_blocked_reason=(
                     KEY_HANDOFF_REFUSED_REASON if key_handoff_refused else None
                 ),
+                insecure_key_in_worker=bool(insecure_key_in_worker),
             )
         except Exception as e:  # noqa: BLE001 - never wedge the done run
             launch_errors.append(f"chain: {type(e).__name__}")
@@ -3143,6 +3154,7 @@ def _drain_run(
                 run_id=run_id,
                 sealed_spec=inherited_spec,
                 sealed_qfile=inherited_qfile,
+                insecure_key_in_worker=bool(insecure_key_in_worker),
             )
         except Exception as e:  # noqa: BLE001
             # If the restart cannot be launched, surface a deterministic card
@@ -3243,6 +3255,7 @@ def _drain_run_flagged(
     inbox_dir: Path,
     *,
     key_handoff_refused: bool = False,
+    insecure_key_in_worker: bool = False,
 ) -> dict | None:
     """_drain_run + a ``reconciled`` flag when a synthesized event was drained."""
     status = read_json(run_dir / "status.json")
@@ -3253,7 +3266,11 @@ def _drain_run_flagged(
         and not _has_terminal_event(terminals, run_dir.name, status)
     )
     res = _drain_run(
-        store, run_dir, inbox_dir, key_handoff_refused=key_handoff_refused
+        store,
+        run_dir,
+        inbox_dir,
+        key_handoff_refused=key_handoff_refused,
+        insecure_key_in_worker=insecure_key_in_worker,
     )
     if res is not None:
         res["reconciled"] = bool(needs_reconcile)
@@ -3265,6 +3282,7 @@ def supervise_once(
     inbox: str | Path | None = None,
     *,
     key_handoff_refused: bool = False,
+    insecure_key_in_worker: bool = False,
 ) -> tuple[dict, int]:
     """Drain unacked terminal events under an exclusive flock.
 
@@ -3315,7 +3333,11 @@ def supervise_once(
         try:
             from . import runner as _runner
 
-            _runner.resume_registered_runs(store, api_key=st.get_process_api_key())
+            _runner.resume_registered_runs(
+                store,
+                api_key=st.get_process_api_key(),
+                insecure_key_in_worker=insecure_key_in_worker,
+            )
         except Exception as e:  # noqa: BLE001 - recovery must never wedge a pass
             errors.append(f"resume: {type(e).__name__}")
         # A supervise call made right after ``run start`` can race the worker's
@@ -3331,6 +3353,7 @@ def supervise_once(
                     run_dir,
                     inbox_dir,
                     key_handoff_refused=refused_handoff,
+                    insecure_key_in_worker=insecure_key_in_worker,
                 )
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{run_dir.name}: {type(e).__name__}")
