@@ -82,7 +82,7 @@ def test_issue61_toml_parsing_uses_tomli_shim_when_tomllib_is_missing(monkeypatc
     exec(compile(issue61.read_text(encoding="utf-8"), str(issue61), "exec"), namespace)
 
     parsed = namespace["_pyproject"]()
-    assert parsed["project"]["version"] == "0.4.6"
+    assert parsed["project"]["version"] == "0.4.7"
     assert calls, "the fallback tomli.loads path was not exercised"
 
 

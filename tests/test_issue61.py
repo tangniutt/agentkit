@@ -7,7 +7,7 @@ Three acceptance items:
 2. an ImportError while setting up the litellm path must report the real
    missing module instead of falling back to the blanket litellm message;
 3. version has one source of truth: installed package metadata aligned with
-   pyproject.toml at 0.4.6.
+   pyproject.toml at 0.4.7.
 """
 
 from __future__ import annotations
@@ -122,7 +122,7 @@ def test_version_is_single_sourced_from_package_metadata():
     import agentkit
 
     pyproject_version = _pyproject()["project"]["version"]
-    assert pyproject_version == "0.4.6"
+    assert pyproject_version == "0.4.7"
     assert agentkit.__version__ == importlib.metadata.version("agentkit")
     assert agentkit.__version__ == pyproject_version
 
