@@ -128,6 +128,7 @@ def default_state() -> dict:
         "retry_count": 0,
         "restart_used": False,
         "next_started": False,
+        "key_handoff_refused": False,
     }
 
 
@@ -152,6 +153,7 @@ def read_state(run_dir: Path) -> dict:
             state["retry_count"] = 0
         state["restart_used"] = bool(data.get("restart_used"))
         state["next_started"] = bool(data.get("next_started"))
+        state["key_handoff_refused"] = bool(data.get("key_handoff_refused"))
         intent = data.get("next_intent")
         if isinstance(intent, dict):
             state["next_intent"] = intent
@@ -173,6 +175,18 @@ def write_state(run_dir: Path, state: dict) -> None:
     intent = state.get("next_intent")
     if isinstance(intent, dict):
         out["next_intent"] = st.redact_value(intent)
+    # Persist a refused key-handoff marker only when true.  If the caller did
+    # not mention it, preserve an existing marker so an unrelated state write
+    # cannot silently re-open a refused continuation.
+    if "key_handoff_refused" in state:
+        refused_marker = bool(state.get("key_handoff_refused"))
+    else:
+        existing = read_json(state_path(run_dir))
+        refused_marker = isinstance(existing, dict) and bool(
+            existing.get("key_handoff_refused")
+        )
+    if refused_marker:
+        out["key_handoff_refused"] = True
     atomic_write_json(state_path(run_dir), out)
 
 
@@ -619,6 +633,58 @@ def _write_card(
     card = st.redact_value(card)
     atomic_write_json(card_path, card)
     return card_path
+
+
+def _write_refusal_card(
+    inbox_dir: Path,
+    run_id: str,
+    event: dict,
+    reason: str | None,
+    actions: list[str],
+    retry_count: int,
+    diffstat: str,
+    paths: dict,
+    recommended_next: str,
+    *,
+    kind: str | None = None,
+) -> Path:
+    """Write the key-handoff refusal card once; later passes reuse it.
+
+    Repeated keyless supervise passes must keep escalating without churning
+    the same refusal card (and without rewriting its verdict when a sealed
+    check result is already cached).
+    """
+    card_path = inbox_dir / f"{run_id}.json"
+    existing = read_json(card_path)
+    if (
+        isinstance(existing, dict)
+        and existing.get("run_id") == run_id
+        and existing.get("reason") == reason
+    ):
+        return card_path
+    return _write_card(
+        inbox_dir,
+        run_id,
+        event,
+        reason,
+        actions,
+        retry_count,
+        diffstat,
+        paths,
+        recommended_next,
+        kind=kind,
+    )
+
+
+def _remove_refusal_card(inbox_dir: Path, run_id: str) -> None:
+    """Remove a stale refusal card after the continuation is accepted."""
+    card_path = inbox_dir / f"{run_id}.json"
+    existing = read_json(card_path)
+    if isinstance(existing, dict) and existing.get("reason") == KEY_HANDOFF_REFUSED_REASON:
+        try:
+            card_path.unlink()
+        except OSError:
+            pass
 
 
 def _queue_files(store: RunStore) -> list[Path]:
@@ -1489,20 +1555,25 @@ def _queue_claim_run(
     store: RunStore,
     qfile: Path,
     digest: str | None,
-    current_run_id: str | None,
+    current_run_id: str | None = None,
 ) -> str | None:
-    """Find a run that already claimed this exact queue item from this parent.
+    """Find an active global claim for this exact queue item.
 
-    This is the crash-retry discriminator for keyless items: an interrupted
-    pass that launched from *current_run_id* can resume idempotently, while an
-    older run with the same deterministic filename+content key was a previous
-    submission and must not swallow a new one.
+    A claim is identified by queue filename *and* content hash, and is not
+    scoped to the currently draining parent: any supervisor pass that sees an
+    unacked claim must treat the item as bound/in-flight rather than launching
+    a second copy under a fresh ``akq-...-2`` key.  Only once the claiming
+    parent's duty is acked may the same name+bytes count as a new submission.
+
+    The current parent's own claim is preferred when more than one match
+    exists so crash-retry recovery stays idempotent.
     """
-    if not isinstance(current_run_id, str) or not current_run_id:
+    if not isinstance(digest, str) or not digest:
         return None
     if not store.runs_dir.is_dir():
         return None
     ignored = {"worktrees", QUEUE_DIRNAME, INBOX_DIRNAME, GROUPS_DIRNAME}
+    other: str | None = None
     for entry in sorted(store.runs_dir.iterdir(), key=lambda p: p.name):
         if (
             not entry.is_dir()
@@ -1517,16 +1588,24 @@ def _queue_claim_run(
         claim = brief.get("queue_claim")
         if not isinstance(claim, dict):
             continue
-        if claim.get("parent_run_id") != current_run_id:
-            continue
         if claim.get("queue_file") != qfile.name:
             continue
         expected = claim.get("queue_sha256")
-        if isinstance(expected, str) and expected and digest is not None:
-            if expected != digest:
-                continue
-        return entry.name
-    return None
+        # A same-named file rewritten to new bytes is a new submission, never
+        # a crash-retry match for the old claim (N3).
+        if not isinstance(expected, str) or not expected or expected != digest:
+            continue
+        parent = claim.get("parent_run_id")
+        parent_id = parent if isinstance(parent, str) and parent else None
+        if parent_id and _run_terminal_acked(store, parent_id):
+            # The claiming parent already completed its duty; the item may now
+            # be treated as a genuinely new submission with a fresh key.
+            continue
+        if current_run_id and parent_id == current_run_id:
+            return entry.name
+        if other is None:
+            other = entry.name
+    return other
 
 
 def _next_available_queue_key(store: RunStore, base_key: str) -> str:
@@ -1618,6 +1697,52 @@ def _launch_next_brief(
     launch_meta = meta if isinstance(meta, dict) else {}
     launch_meta.setdefault("stale_queues", [])
     launch_meta.setdefault("self_queues", [])
+
+    def _recover_committed_claim(
+        qfile: Path, digest: str | None, fallback_key: str | None
+    ) -> tuple[str, Path] | None:
+        """Bind a claim persisted by start_run before a transient failure.
+
+        A claim made durable in the new run's brief is already the one launch
+        for this queue item; returning it here prevents another parent from
+        treating the still-present queue file as an unclaimed new submission.
+        """
+        claimed_after = _queue_claim_run(store, qfile, digest, current_run_id)
+        if claimed_after is None:
+            return None
+        claimed_brief = read_json(store.run_dir(claimed_after) / "brief.json")
+        claimed_claim = (
+            claimed_brief.get("queue_claim")
+            if isinstance(claimed_brief, dict)
+            else None
+        )
+        if not (
+            isinstance(claimed_claim, dict)
+            and claimed_claim.get("parent_run_id") == current_run_id
+        ):
+            return None
+        bound_status = read_json(store.run_dir(claimed_after) / "status.json")
+        if (
+            runner._is_registered_not_started(bound_status)
+            and not runner._run_launch_owner_alive(bound_status)
+        ):
+            try:
+                runner._ensure_worker_started(
+                    store,
+                    claimed_after,
+                    api_key=st.get_process_api_key()
+                    if st.key_handoff_allowed()
+                    else None,
+                )
+            except Exception:  # noqa: BLE001 - intent still wins
+                pass
+        launch_meta["queue_hash"] = digest
+        launch_meta["next_key"] = (
+            claimed_brief.get("key") if isinstance(claimed_brief, dict) else fallback_key
+        )
+        if consume:
+            _consume_queue_file(qfile, digest)
+        return claimed_after, qfile
 
     for qfile in _queue_files(store):
         if qfile in excluded:
@@ -1775,11 +1900,19 @@ def _launch_next_brief(
         except Exception as e:  # noqa: BLE001 - never wedge on a bad head
             if errors is not None:
                 errors.append(f"queue {qfile.name}: {type(e).__name__}")
+            # A transient ENOSPC (or similar) can hit *after* start_run made
+            # the claim durable in the new run's brief.
+            recovered = _recover_committed_claim(qfile, digest, key)
+            if recovered is not None:
+                return recovered
             continue
         new_run_id = out.get("run_id") if isinstance(out, dict) else None
         if rc != 0 or not new_run_id:
             if errors is not None:
                 errors.append(f"queue {qfile.name}: launch failed")
+            recovered = _recover_committed_claim(qfile, digest, effective_key)
+            if recovered is not None:
+                return recovered
             continue
         if current_run_id is not None and str(new_run_id) == current_run_id:
             # An idempotent key hit returned the draining run itself: that is
@@ -2717,6 +2850,7 @@ def _drain_run(
     inbox_dir: Path,
     *,
     key_handoff_refused: bool = False,
+    key_handoff_accepted: bool = False,
     insecure_key_in_worker: bool = False,
 ) -> dict | None:
     run_id = run_dir.name
@@ -2754,6 +2888,20 @@ def _drain_run(
     event_id = str(event.get("id"))
 
     state = read_state(run_dir)
+    persisted_refusal = bool(state.get("key_handoff_refused"))
+    effective_key_refusal = bool(
+        key_handoff_refused or (persisted_refusal and not key_handoff_accepted)
+    )
+    clear_refusal_on_success = bool(key_handoff_accepted and persisted_refusal)
+
+    def _save(_run_dir: Path, fields: dict) -> None:
+        out = dict(fields)
+        if effective_key_refusal:
+            out["key_handoff_refused"] = True
+        elif key_handoff_accepted:
+            out["key_handoff_refused"] = False
+        write_state(run_dir, out)
+
     if state.get("acked_id"):
         return None
     if run_state not in ("done", "failed"):
@@ -2833,7 +2981,7 @@ def _drain_run(
                         meta=launch_meta,
                         launch_blocked_reason=(
                             KEY_HANDOFF_REFUSED_REASON
-                            if key_handoff_refused
+                            if effective_key_refusal
                             else None
                         ),
                         insecure_key_in_worker=bool(insecure_key_in_worker),
@@ -2884,29 +3032,45 @@ def _drain_run(
             }
             # 1) durable hash-bound intent, 2) durable verdict card, 3) only
             # then delete matching queue items, 4) finally ack the event.
-            write_state(
+            _save(
                 run_dir,
                 _intent_state(actions, retry_count, restart_used, intent),
             )
-            card_path = str(
-                _write_card(
-                    inbox_dir,
-                    run_id,
-                    event,
-                    verdict_reason,
-                    actions,
-                    retry_count,
-                    diffstat,
-                    paths,
-                    recommended_next,
-                    kind=verdict_kind,
+            if launch_refused:
+                card_path = str(
+                    _write_refusal_card(
+                        inbox_dir,
+                        run_id,
+                        event,
+                        verdict_reason,
+                        actions,
+                        retry_count,
+                        diffstat,
+                        paths,
+                        recommended_next,
+                        kind=verdict_kind,
+                    )
                 )
-            )
+            else:
+                card_path = str(
+                    _write_card(
+                        inbox_dir,
+                        run_id,
+                        event,
+                        verdict_reason,
+                        actions,
+                        retry_count,
+                        diffstat,
+                        paths,
+                        recommended_next,
+                        kind=verdict_kind,
+                    )
+                )
             if launch_refused:
                 # Keep the terminal event unacked and the queued item intact:
                 # an operator who opts in can then continue the chain, while
                 # the sealed verdict itself is already durable and cached.
-                write_state(
+                _save(
                     run_dir,
                     {
                         "acked_id": None,
@@ -2927,7 +3091,7 @@ def _drain_run(
                     "exit_code": check_rc,
                 }
             _consume_intent_queues(intent)
-            write_state(
+            _save(
                 run_dir,
                 {
                     "acked_id": event_id,
@@ -2950,6 +3114,8 @@ def _drain_run(
             }
             if launch_errors:
                 result["errors"] = list(launch_errors)
+            if clear_refusal_on_success:
+                _remove_refusal_card(inbox_dir, run_id)
             return result
 
         # Plain done run (restart runs included: a retry that succeeds is a
@@ -2966,7 +3132,7 @@ def _drain_run(
                 consume=False,
                 meta=launch_meta,
                 launch_blocked_reason=(
-                    KEY_HANDOFF_REFUSED_REASON if key_handoff_refused else None
+                    KEY_HANDOFF_REFUSED_REASON if effective_key_refusal else None
                 ),
                 insecure_key_in_worker=bool(insecure_key_in_worker),
             )
@@ -2979,8 +3145,20 @@ def _drain_run(
         launch_refused = launch_meta.get("launch_refused")
         if launch_refused:
             actions.append(ACTION_ESCALATE)
+            # Marker first: a kill before the card write must still prevent a
+            # later keyless pass from launching a doomed continuation.
+            _save(
+                run_dir,
+                {
+                    "acked_id": None,
+                    "actions": actions,
+                    "retry_count": retry_count,
+                    "restart_used": restart_used,
+                    "next_started": False,
+                },
+            )
             card_path = str(
-                _write_card(
+                _write_refusal_card(
                     inbox_dir,
                     run_id,
                     event,
@@ -2991,16 +3169,6 @@ def _drain_run(
                     paths,
                     recommended_next,
                 )
-            )
-            write_state(
-                run_dir,
-                {
-                    "acked_id": None,
-                    "actions": actions,
-                    "retry_count": retry_count,
-                    "restart_used": restart_used,
-                    "next_started": False,
-                },
             )
             return {
                 "run_id": run_id,
@@ -3035,7 +3203,7 @@ def _drain_run(
                 "restart_used": restart_used,
                 "launch_errors": list(launch_errors),
             }
-            write_state(
+            _save(
                 run_dir,
                 _intent_state(actions, retry_count, restart_used, intent),
             )
@@ -3056,7 +3224,7 @@ def _drain_run(
                     )
                 )
             _consume_intent_queues(intent)
-            write_state(
+            _save(
                 run_dir,
                 {
                     "acked_id": event_id,
@@ -3081,7 +3249,7 @@ def _drain_run(
                         recommended_next,
                     )
                 )
-            write_state(
+            _save(
                 run_dir,
                 {
                     "acked_id": event_id,
@@ -3091,6 +3259,8 @@ def _drain_run(
                     "next_started": False,
                 },
             )
+        if clear_refusal_on_success:
+            _remove_refusal_card(inbox_dir, run_id)
         result = {
             "run_id": run_id,
             "event_id": event_id,
@@ -3105,10 +3275,24 @@ def _drain_run(
         return result
 
     quota_no_restart = reason == "model_error" and _is_quota_error(status, event)
-    if key_handoff_refused and reason in INFRA_REASONS and not is_retry and not quota_no_restart:
+    if effective_key_refusal and reason in INFRA_REASONS and not is_retry and not quota_no_restart:
         actions.append(ACTION_ESCALATE)
+        # Do not increment retry_count/restart_used and do not ack: if the
+        # operator opts in, a later supervise call can still perform the one
+        # allowed retry; meanwhile the card names exactly what was refused.
+        # Marker first so an interrupted pass cannot lose the refusal.
+        _save(
+            run_dir,
+            {
+                "acked_id": None,
+                "actions": actions,
+                "retry_count": retry_count,
+                "restart_used": restart_used,
+                "next_started": False,
+            },
+        )
         card_path = str(
-            _write_card(
+            _write_refusal_card(
                 inbox_dir,
                 run_id,
                 event,
@@ -3119,19 +3303,6 @@ def _drain_run(
                 paths,
                 recommended_next,
             )
-        )
-        # Do not increment retry_count/restart_used and do not ack: if the
-        # operator opts in, a later supervise call can still perform the one
-        # allowed retry; meanwhile the card names exactly what was refused.
-        write_state(
-            run_dir,
-            {
-                "acked_id": None,
-                "actions": actions,
-                "retry_count": retry_count,
-                "restart_used": restart_used,
-                "next_started": False,
-            },
         )
         return {
             "run_id": run_id,
@@ -3173,7 +3344,7 @@ def _drain_run(
                     recommended_next,
                 )
             )
-            write_state(
+            _save(
                 run_dir,
                 {
                     "acked_id": event_id,
@@ -3193,7 +3364,7 @@ def _drain_run(
             }
 
         actions.append(ACTION_RESTART)
-        write_state(
+        _save(
             run_dir,
             {
                 "acked_id": event_id,
@@ -3203,6 +3374,8 @@ def _drain_run(
                 "next_started": False,
             },
         )
+        if clear_refusal_on_success:
+            _remove_refusal_card(inbox_dir, run_id)
         return {
             "run_id": run_id,
             "event_id": event_id,
@@ -3230,7 +3403,7 @@ def _drain_run(
             recommended_next,
         )
     )
-    write_state(
+    _save(
         run_dir,
         {
             "acked_id": event_id,
@@ -3255,6 +3428,7 @@ def _drain_run_flagged(
     inbox_dir: Path,
     *,
     key_handoff_refused: bool = False,
+    key_handoff_accepted: bool = False,
     insecure_key_in_worker: bool = False,
 ) -> dict | None:
     """_drain_run + a ``reconciled`` flag when a synthesized event was drained."""
@@ -3270,6 +3444,7 @@ def _drain_run_flagged(
         run_dir,
         inbox_dir,
         key_handoff_refused=key_handoff_refused,
+        key_handoff_accepted=key_handoff_accepted,
         insecure_key_in_worker=insecure_key_in_worker,
     )
     if res is not None:
@@ -3300,12 +3475,14 @@ def supervise_once(
     )
     key_handoff = None
     refused_handoff = bool(key_handoff_refused)
+    handoff_accepted = False
     if key_present and st.key_handoff_allowed():
         if not st.get_process_api_key():
             st.set_process_api_key(
                 os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
             )
         key_handoff = "accepted"
+        handoff_accepted = True
     elif key_present or refused_handoff:
         st.clear_process_api_key()
         refused_handoff = True
@@ -3353,6 +3530,7 @@ def supervise_once(
                     run_dir,
                     inbox_dir,
                     key_handoff_refused=refused_handoff,
+                    key_handoff_accepted=handoff_accepted,
                     insecure_key_in_worker=insecure_key_in_worker,
                 )
             except Exception as e:  # noqa: BLE001
