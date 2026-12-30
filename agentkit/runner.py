@@ -280,7 +280,8 @@ def _write_status_safe(run_dir: Path | str, status: dict) -> bool:
     instead of raising when the run directory itself is unwritable.
     """
     path = _status_path(run_dir)
-    payload = st.redact_value(status)
+    payload = st.redact_structured(status)
+    payload = st.attach_artifact_secret_flags(Path(run_dir), payload)
     try:
         atomic_write_json(path, payload)
         return True
@@ -362,6 +363,13 @@ def status_view(store: RunStore, run_id: str, status: dict) -> dict:
         "reason": reason,
         "next": next_for(store, run_id, status),
     }
+    for flag_key in (
+        "artifact_secret_detected",
+        "artifact_secret_paths",
+        "artifact_secret_warning",
+    ):
+        if flag_key in status:
+            view[flag_key] = status[flag_key]
     if unknown_original is not None:
         _merge_reason_detail(view, unknown_original, existing=status.get("detail"))
     return view
@@ -583,8 +591,8 @@ def _update_running(store: RunStore, run_id: str, **fields) -> dict | None:
         status = _read_status_safe(run_dir, run_id)
         if not status or status.get("state") != "running":
             return None
-        status.update(st.redact_value(dict(fields)))
-        _write_status_safe(run_dir, st.redact_value(status))
+        status.update(st.redact_structured(dict(fields)))
+        _write_status_safe(run_dir, status)
         return status
 
 
@@ -814,8 +822,8 @@ def _finalize(
     swallowed and can never fail the worker run.
     """
     run_dir = store.run_dir(run_id)
-    # Redact while any in-memory key is still available to the redactor.
-    safe_fields = st.redact_value(dict(fields))
+    # Redact free-text fields while any in-memory key is still available.
+    safe_fields = st.redact_structured(dict(fields))
     with run_lock(run_dir):
         status = _read_status_safe(run_dir, run_id) or {"run_id": run_id}
         if status.get("state") in ("done", "failed"):
@@ -835,13 +843,16 @@ def _finalize(
         status["reason"] = st.redact_text(reason) if isinstance(reason, str) else reason
         status["finished_at"] = t
         status["elapsed_s"] = int(max(0.0, t - started))
-        status = st.redact_value(status)
+        status = st.redact_structured(status)
         # Kill every worker command/descendant leftover BEFORE the terminal
         # status becomes visible (issue #73).
         _reap_worker_leftovers(run_dir)
         # Defense in depth while the key is still known to the redactor:
         # scrub any log/patch/trajectory artifact already on disk.
         st.scrub_run_files(run_dir)
+        # Flag exact process-key occurrences in data artifacts while the key is
+        # still available; artifacts themselves are never silently rewritten.
+        status = st.attach_artifact_secret_flags(run_dir, status)
         # Overwrite the in-memory key and keep dumpable=0.  A supervisor pipe
         # fd is prepared only if key_handoff_allowed() has approved it.
         _release_worker_key_for_terminal()
@@ -2174,7 +2185,7 @@ def _record_holder_status(store: RunStore, run_id: str, info: dict) -> None:
             if status.get("key_mode") == KEY_MODE_INSECURE:
                 return
             status.update(fields)
-            _write_status_safe(run_dir, st.redact_value(status))
+            _write_status_safe(run_dir, status)
     except OSError:
         pass
 
@@ -2193,7 +2204,7 @@ def _record_insecure_key_status(store: RunStore, run_id: str) -> None:
             if not isinstance(status, dict):
                 return
             status.update(fields)
-            _write_status_safe(run_dir, st.redact_value(status))
+            _write_status_safe(run_dir, status)
     except OSError:
         pass
 
@@ -2448,7 +2459,7 @@ def _register_worker_pid(store: RunStore, run_id: str) -> None:
                     status["started_at"] = spawned_at
             status["launch_state"] = LAUNCH_STATE_STARTED
             status["worker_started"] = True
-            _write_status_safe(run_dir, st.redact_value(status))
+            _write_status_safe(run_dir, status)
     except OSError:
         pass
 
@@ -2676,7 +2687,7 @@ def worker_main(
         if exit_status == "Submitted":
             _append_event_safe(run_dir, "submitted", None)
             if docker_mode:
-                patch_text = st.redact_text("" if submission is None else str(submission))
+                patch_text = "" if submission is None else str(submission)
                 try:
                     patch_path = run_dir / "patch.diff"
                     patch_path.write_text(patch_text, encoding="utf-8")
@@ -2719,9 +2730,9 @@ def worker_main(
                 (run_dir / "extract_error.txt").write_text(detail + "\n", encoding="utf-8")
                 _fail(store, run_id, "crash", detail, step=step)
                 return 0
-            patch_text = st.redact_text(extracted["patch"])
-            files = [st.redact_text(str(x)) for x in extracted["files"]]
-            diffstat = st.redact_text(str(extracted["diffstat"]))
+            patch_text = str(extracted["patch"])
+            files = [str(x) for x in extracted["files"]]
+            diffstat = str(extracted["diffstat"])
             try:
                 patch_path = run_dir / "patch.diff"
                 patch_path.write_text(patch_text, encoding="utf-8")
@@ -3020,7 +3031,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                 found = _find_run_worker_pid(run_id, run_dir)
                 if found is not None:
                     status = _recover_corrupt_guardian_status(run_dir, run_id, found)
-                    _write_status_safe(run_dir, st.redact_value(status))
+                    _write_status_safe(run_dir, status)
                     corrupt_since = None
                 else:
                     if corrupt_since is None:
@@ -3050,12 +3061,12 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         }
                         _kill_active_command(run_dir)
                         _remove_recorded_container(run_dir)
-                        _write_status_safe(run_dir, st.redact_value(status))
+                        _write_status_safe(run_dir, status)
                         try:
                             duty.append_terminal_event(
                                 store,
                                 run_id,
-                                status=st.redact_value(status),
+                                status=status,
                                 locked=True,
                             )
                         except Exception:
@@ -3082,7 +3093,7 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                                 status["started_at"] = status["worker_started_at"]
                         status["launch_state"] = LAUNCH_STATE_STARTED
                         status["worker_started"] = True
-                        _write_status_safe(run_dir, st.redact_value(status))
+                        _write_status_safe(run_dir, status)
                 started = _worker_clock_start(status, run_dir / "status.json")
                 try:
                     wall = int(status.get("wall_limit_s", 0) or 0)
@@ -3102,10 +3113,10 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                     _terminate_holder(run_dir)
                     _remove_recorded_container(run_dir)
-                    _write_status_safe(run_dir, st.redact_value(status))
+                    _write_status_safe(run_dir, status)
                     try:
                         duty.append_terminal_event(
-                            store, run_id, status=st.redact_value(status), locked=True
+                            store, run_id, status=status, locked=True
                         )
                     except Exception:
                         pass
@@ -3141,10 +3152,10 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                     )
                     _terminate_holder(run_dir)
                     _remove_recorded_container(run_dir)
-                    _write_status_safe(run_dir, st.redact_value(terminal))
+                    _write_status_safe(run_dir, terminal)
                     try:
                         duty.append_terminal_event(
-                            store, run_id, status=st.redact_value(terminal), locked=True
+                            store, run_id, status=terminal, locked=True
                         )
                     except Exception:
                         pass
@@ -3170,10 +3181,10 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         detail="worker was never launched",
                     )
                     _remove_recorded_container(run_dir)
-                    _write_status_safe(run_dir, st.redact_value(status))
+                    _write_status_safe(run_dir, status)
                     try:
                         duty.append_terminal_event(
-                            store, run_id, status=st.redact_value(status), locked=True
+                            store, run_id, status=status, locked=True
                         )
                     except Exception:
                         pass
@@ -3296,7 +3307,7 @@ def recover_status(
             found = _find_run_worker_pid(run_id, run_dir)
             if found is not None:
                 status = _recover_corrupt_guardian_status(run_dir, run_id, found)
-                _write_status_safe(run_dir, st.redact_value(status))
+                _write_status_safe(run_dir, status)
             else:
                 inferred = _infer_terminal_status(run_dir, run_id)
                 if inferred is not None:
@@ -3326,10 +3337,10 @@ def recover_status(
                         detail="status.json unreadable and no live worker found",
                     )
                     status = base
-                    _write_status_safe(run_dir, st.redact_value(status))
+                    _write_status_safe(run_dir, status)
                     try:
                         duty.append_terminal_event(
-                            store, run_id, status=st.redact_value(status), locked=True
+                            store, run_id, status=status, locked=True
                         )
                     except Exception:
                         pass
@@ -3364,7 +3375,7 @@ def recover_status(
                             status["started_at"] = t
                     status["launch_state"] = LAUNCH_STATE_STARTED
                     status["worker_started"] = True
-                    _write_status_safe(run_dir, st.redact_value(status))
+                    _write_status_safe(run_dir, status)
             pending_launch = _launch_pending(status)
             if not pending_launch and wall > 0 and t - started > wall + 1:
                 status.update(
@@ -3378,9 +3389,9 @@ def recover_status(
                 _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                 _terminate_holder(run_dir)
                 _remove_recorded_container(run_dir)
-                _write_status_safe(run_dir, st.redact_value(status))
+                _write_status_safe(run_dir, status)
                 try:
-                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
                 except Exception:
                     pass
                 _append_event_safe(run_dir, "failed", "wall_limit")
@@ -3400,9 +3411,9 @@ def recover_status(
                 _kill_worker(pid, _status_pid_start(status), run_id=run_id)
                 _terminate_holder(run_dir)
                 _remove_recorded_container(run_dir)
-                _write_status_safe(run_dir, st.redact_value(status))
+                _write_status_safe(run_dir, status)
                 try:
-                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
                 except Exception:
                     pass
                 _append_event_safe(run_dir, "failed", "crash")
@@ -3427,9 +3438,9 @@ def recover_status(
                     detail="worker pid missing (detected on status read)",
                 )
                 _remove_recorded_container(run_dir)
-                _write_status_safe(run_dir, st.redact_value(status))
+                _write_status_safe(run_dir, status)
                 try:
-                    duty.append_terminal_event(store, run_id, status=st.redact_value(status), locked=True)
+                    duty.append_terminal_event(store, run_id, status=status, locked=True)
                 except Exception:
                     pass
                 _append_event_safe(run_dir, "failed", "crash")
@@ -3820,7 +3831,7 @@ def _ensure_worker_started(
                     current["worker_started_at"] = captured
                 if _finite_timestamp(current.get("started_at")) is None:
                     current["started_at"] = captured
-                _write_status_safe(run_dir, st.redact_value(current))
+                _write_status_safe(run_dir, current)
             return current
         if live is not None:
             captured = now()
@@ -3832,7 +3843,7 @@ def _ensure_worker_started(
                 current["worker_started_at"] = captured
             if _finite_timestamp(current.get("started_at")) is None:
                 current["started_at"] = captured
-            _write_status_safe(run_dir, st.redact_value(current))
+            _write_status_safe(run_dir, current)
             return current
 
         # The manager that registered this run may still be alive and about to
@@ -3864,7 +3875,7 @@ def _ensure_worker_started(
         current["launch_state"] = LAUNCH_STATE_STARTING
         current["launch_owner_pid"] = os.getpid()
         current["launch_owner_start_time"] = st.process_start_time(os.getpid())
-        _write_status_safe(run_dir, st.redact_value(current))
+        _write_status_safe(run_dir, current)
 
         _spawn_guardian(store, run_id, brief)
         try:
@@ -3881,7 +3892,7 @@ def _ensure_worker_started(
             failed["launch_owner_pid"] = None
             failed["launch_owner_start_time"] = None
             try:
-                _write_status_safe(run_dir, st.redact_value(failed))
+                _write_status_safe(run_dir, failed)
             except OSError:
                 pass
             raise
@@ -3906,7 +3917,7 @@ def _ensure_worker_started(
                     cur["started_at"] = spawned_at
             cur["launch_state"] = LAUNCH_STATE_STARTED
             cur["worker_started"] = True
-            _write_status_safe(run_dir, st.redact_value(cur))
+            _write_status_safe(run_dir, cur)
         return cur
 
 
@@ -4391,10 +4402,10 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
         # status.json may have been replaced by a directory or symlink while
         # live; publish through the path-repairing helper so cancel returns the
         # correct code instead of an env error after already killing the worker.
-        _write_status_safe(run_dir, st.redact_value(status))
+        _write_status_safe(run_dir, status)
         try:
             duty.append_terminal_event(
-                store, run_id, status=st.redact_value(status), locked=True
+                store, run_id, status=status, locked=True
             )
         except Exception:
             pass

@@ -688,9 +688,18 @@ def test_encoded_key_and_url_credentials_redacted_from_run_artifacts(tmp_path, r
     hx = SECRET.encode().hex()
     forms = [SECRET, b64, hx, hx.upper(), URL_USER, URL_PASS, URL_QUERY_SECRET]
     run_dir = runs_dir / out["run_id"]
+    # Issue #100 data-artifact contract: patch.diff is data, not a log.  An
+    # exact process-key occurrence is never silently rewritten; it stays
+    # byte-exact and is flagged loudly in status instead.
+    patch_text = (run_dir / "patch.diff").read_text(encoding="utf-8", errors="replace")
+    assert SECRET in patch_text and b64 in patch_text and hx in patch_text
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status.get("artifact_secret_detected") is True, status
+    assert "patch.diff" in status.get("artifact_secret_paths", []), status
+    assert status.get("artifact_secret_warning"), status
+    # Log/free-text surfaces still redact every known-secret form.
     targets = [
         run_dir / "trajectory.json",
-        run_dir / "patch.diff",
         run_dir / "events.jsonl",
         run_dir / "worker.log",
         card,

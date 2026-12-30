@@ -68,13 +68,23 @@ loopback URL.
   credentials in persisted run files. Free-text substring and encoded-variant
   replacement is limited to credential values at least 8 characters long;
   shorter values (for example `1`, `true`, `test`, or `e`) are not globally
-  substituted because doing so would corrupt diffs, paths, status text, events,
-  and dashboards. Short credentials are still redacted when their position
-  identifies them as credential material (secret-named fields, URL userinfo or
-  query credentials, Authorization/x-api-key headers, and Bearer tokens). The
-  8-character floor is a false-positive trade-off, not a security boundary: a
-  short credential outside a credential position is not covered. Redaction is
-  not a substitute for isolation and does not attempt every possible encoding.
+  substituted. Short credentials are still redacted when their position
+  identifies them as credential material (secret-named fields, URL
+  `user:pass@` userinfo, URL query credentials, Authorization/x-api-key/
+  X-Auth-Token/Private-Token headers, and API-key assignment forms).
+- Data artifacts are not logs. `patch.diff`, `brief.json`, supervisor
+  intent/queue paths, result `next`, and recorded repo/runs paths are never
+  substring-rewritten, even when an env secret-named value is a common word
+  (`postgres`, `localhost`, `changeme`, `12345678`). Free-text log surfaces
+  (status `detail`, events, trajectory, worker/supervisor logs) still redact
+  exact known-secret values. If the exact known process API key appears in a
+  data artifact it is not silently rewritten: status carries
+  `artifact_secret_detected: true`, `artifact_secret_paths`, and an
+  `artifact_secret_warning`, and `run status`/`run result` surface that flag.
+  The 8-character floor and encoding transforms are false-positive/backstop
+  trade-offs, not security boundaries: a short credential outside a credential
+  position, or an unenumerated encoding in a log, is not covered. Redaction is
+  not a substitute for isolation and does not chase arbitrary encoding variants.
 - Worker descendants are adopted through Linux child-subreaper support and
   known descendants/session leftovers are SIGKILLed before terminal status is
   published; a process that deliberately clears its environment or detaches
