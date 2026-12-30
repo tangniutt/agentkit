@@ -51,7 +51,7 @@ superseded; #56's cheating samples became the acceptance gate.
 ```bash
 pip install -e .            # add [litellm] for litellm model routing
 agentkit run start --repo /path/to/repo --task "fix the failing test" --key my-task-1
-agentkit run status <run_id>   # one line of JSON, ≤800 chars
+agentkit run status <run_id>   # one line of JSON (contract fields never truncated)
 agentkit run result <run_id>   # patch path + diffstat when done
 ```
 
@@ -63,9 +63,9 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 | Command | Exit | JSON |
 | --- | --- | --- |
 | `run start --repo P (--task T | --task-brief F) [--key K] [--base C] [--wall-minutes N] [--model M] [--target-files a,b] [--environment JSON] [--group G] [--insecure-key-in-worker] [--strict-isolation] [--runs-dir D]` | 0 / 2 / 3 | `{"run_id","state":"running","next":"agentkit run status <id>"}` |
-| `run status <id>` | 0 running/done, 1 failed, 3 env | `{"run_id","state","step","elapsed_s","wall_limit_s","reason","next"}` (≤800 chars unless the complete `next` itself is longer) |
+| `run status <id>` | 0 running/done, 1 failed, 3 env | `{"run_id","state","step","elapsed_s","wall_limit_s","reason","next"}` (soft ≤800 target: free text may be trimmed, but `reason` and the complete `next` are never truncated and may exceed 800) |
 | `run result <id>` | 0 done, 1 failed, 3 env | done: `{"run_id","state":"done","patch":"/abs/patch.diff","files":[...],"diffstat":"...","next"}`; failed: status shape with `reason` + retry `next` |
-| `run cancel <id>` | 0 | status shape, `state:"failed"`, `reason:"cancelled"` |
+| `run cancel <id>` | 0 / 1 / 2 / 3 | running: 0 with `state:"failed"`, `reason:"cancelled"`; already terminal: 0 returning that terminal state unchanged (never rewritten); corrupt status with no live worker: 1 (status left untouched); usage/env: 2 / 3 |
 | `run list [--runs-dir D]` | 0 | `{"runs":[{"run_id","state","elapsed_s"},…]}` |
 | `supervise --once [--runs-dir D] [--inbox DIR]` | 0 / 1 / 3 | duty summary (`drained`, `actions`, `cards`, `restarts`, `launches`, `reconciled`, `errors`) |
 | `inbox list [--runs-dir D] [--inbox DIR]` | 0 | `{"cards":[{"run_id","kind","reason","paths","recommended_next"},…],"count":N}` |
@@ -76,9 +76,13 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 
 Exit codes: **0** ok/done, **1** failed, **2** usage error, **3** environment
 error (missing/non-git repo, disk full, unknown run id, docker failure). Every
-failure JSON carries `reason` (one of `step_limit`, `wall_limit`, `model_error`,
-`crash`, `empty_submission`, `needs_input`, `cancelled`, `env_error`) and
-`next`, a directly executable shell command.
+failure JSON carries `reason` and `next`, a directly executable shell command.
+`reason` is always a contract code: the documented enums are `step_limit`,
+`wall_limit`, `model_error`, `crash`, `empty_submission`, `needs_input`,
+`cancelled`, `env_error`; identifier-like future codes using
+`[A-Za-z_][A-Za-z0-9_.:-]{0,63}` are preserved (lower-cased and trimmed).
+Unknown or malformed reason values are normalized to `crash` and the original
+value is retained in `detail`.
 
 - `run start` creates the run dir + detached git worktree from `--base`
   (default `HEAD`) and returns immediately. Same `--key` returns the existing
@@ -110,10 +114,13 @@ failure JSON carries `reason` (one of `step_limit`, `wall_limit`, `model_error`,
   `run start --task-brief`, so the task text (including trailing newlines) is
   preserved exactly without a `jq` dependency. The retry command remains one
   copy-paste executable shell line and still carries `--runs-dir`.
-- `run status` keeps its one-line JSON bounded by truncating non-contract
-  free-text fields when necessary. `reason` and `next` are contract fields and
-  are never dropped: the executable `next` is always complete and a failure
-  `reason` is shortened but stays non-empty even at very long runs-dir paths.
+- `run status` keeps its one-line JSON within a soft ~800-char target by
+  truncating or dropping non-contract free-text fields (`detail`, etc.) when
+  necessary. `reason` and `next` are contract fields and are never dropped or
+  shortened: the executable `next` is always complete, `reason` is always a
+  valid contract value (unknown values normalize to `crash` with the original
+  in `detail`), and the line may exceed 800 characters when the contract fields
+  themselves are longer.
 - Parallelism is the manager's job: start N runs (own worktrees), split and
   merge yourself. Best-of-N + outer acceptance to pick the winner is the
   intended pattern; there is no in-tool subagent tree.
