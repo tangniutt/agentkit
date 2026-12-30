@@ -174,7 +174,7 @@ def write_state(run_dir: Path, state: dict) -> None:
     }
     intent = state.get("next_intent")
     if isinstance(intent, dict):
-        out["next_intent"] = st.redact_value(intent)
+        out["next_intent"] = st.redact_structured(intent)
     # Persist a refused key-handoff marker only when true.  If the caller did
     # not mention it, preserve an existing marker so an unrelated state write
     # cannot silently re-open a refused continuation.
@@ -188,6 +188,17 @@ def write_state(run_dir: Path, state: dict) -> None:
     if refused_marker:
         out["key_handoff_refused"] = True
     atomic_write_json(state_path(run_dir), out)
+    # If the exact process API key landed in a data artifact (for example a
+    # queue path), flag it in status rather than silently rewriting the data.
+    try:
+        status_file = Path(run_dir) / "status.json"
+        status_obj = read_json(status_file)
+        if isinstance(status_obj, dict):
+            flagged = st.attach_artifact_secret_flags(Path(run_dir), status_obj)
+            if flagged != status_obj:
+                atomic_write_json(status_file, flagged)
+    except OSError:
+        pass
 
 
 def _next_command(run_id: str, runs_dir: Path | str | None = None) -> str:
@@ -215,7 +226,7 @@ def _read_events(events_path: Path) -> list[dict]:
 
 def _append_event_line(events_path: Path, event: dict) -> None:
     events_path.parent.mkdir(parents=True, exist_ok=True)
-    safe_event = st.redact_value(event)
+    safe_event = st.redact_structured(event)
     data = json.dumps(safe_event, separators=(",", ":"), ensure_ascii=False) + "\n"
     with open(events_path, "a", encoding="utf-8") as f:
         f.write(data)
@@ -630,7 +641,7 @@ def _write_card(
         "paths": dict(paths),
         "recommended_next": recommended_next,
     }
-    card = st.redact_value(card)
+    card = st.redact_structured(card)
     atomic_write_json(card_path, card)
     return card_path
 

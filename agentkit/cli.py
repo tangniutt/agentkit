@@ -405,7 +405,19 @@ def cmd_run_result(ns) -> int:
     if state in ("done", "failed"):
         st.scrub_run_files(run_dir)
     if state == "running":
-        emit({"run_id": ns.run_id, "state": "running", "next": runner.next_for(store, ns.run_id, status)})
+        view = {
+            "run_id": ns.run_id,
+            "state": "running",
+            "next": runner.next_for(store, ns.run_id, status),
+        }
+        for flag_key in (
+            "artifact_secret_detected",
+            "artifact_secret_paths",
+            "artifact_secret_warning",
+        ):
+            if flag_key in status:
+                view[flag_key] = status[flag_key]
+        emit(view)
         return OK
     if state == "done":
         patch = run_dir / "patch.diff"
@@ -415,16 +427,22 @@ def cmd_run_result(ns) -> int:
                 next_cmd=runner.next_for(store, ns.run_id, status),
             )
         brief = read_json(run_dir / "brief.json") or {}
-        emit(
-            {
-                "run_id": ns.run_id,
-                "state": "done",
-                "patch": str(patch.resolve()),
-                "files": status.get("files", []),
-                "diffstat": status.get("diffstat", ""),
-                "next": f"git -C {shlex.quote(str(brief.get('repo', '.')))} apply --check {shlex.quote(str(patch.resolve()))}",
-            }
-        )
+        view = {
+            "run_id": ns.run_id,
+            "state": "done",
+            "patch": str(patch.resolve()),
+            "files": status.get("files", []),
+            "diffstat": status.get("diffstat", ""),
+            "next": f"git -C {shlex.quote(str(brief.get('repo', '.')))} apply --check {shlex.quote(str(patch.resolve()))}",
+        }
+        for flag_key in (
+            "artifact_secret_detected",
+            "artifact_secret_paths",
+            "artifact_secret_warning",
+        ):
+            if flag_key in status:
+                view[flag_key] = status[flag_key]
+        emit(view)
         return OK
     # failed
     brief = read_json(run_dir / "brief.json") or {}

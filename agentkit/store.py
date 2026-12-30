@@ -184,7 +184,7 @@ def append_event(run_dir: Path, kind: str, reason: str | None = None) -> dict:
     except (FileNotFoundError, OSError, UnicodeError):
         pass
     event = {"seq": seq, "ts": round(time.time(), 3), "kind": kind, "reason": reason}
-    event = redact_value(event)
+    event = redact_structured(event)
     with open(events, "a", encoding="utf-8") as f:
         f.write(json.dumps(event, separators=(",", ":")) + "\n")
         f.flush()
@@ -725,8 +725,10 @@ class RunStore:
 
     def write_status(self, run_id: str, status: dict) -> None:
         path = self.run_dir(run_id) / "status.json"
+        payload = redact_structured(status)
+        payload = attach_artifact_secret_flags(path.parent, payload)
         try:
-            atomic_write_json(path, redact_value(status))
+            atomic_write_json(path, payload)
         except OSError as e:
             raise EnvError(f"cannot write status: {e}") from e
 
@@ -2134,21 +2136,41 @@ _URL_SCHEME_MAX_LENGTH = 32
 _URL_USERINFO_RE = re.compile(
     rf"([A-Za-z][A-Za-z0-9+.\-]{{0,{_URL_SCHEME_MAX_LENGTH - 1}}}://)([^/\s@?#]+)@"
 )
+# Redacting URL userinfo requires an explicit password separator.  A bare
+# ``ssh://git@github.com/org/repo.git`` is an ordinary remote, not a
+# credential, and must stay byte-identical.
+_URL_CRED_USERINFO_RE = re.compile(
+    rf"([A-Za-z][A-Za-z0-9+.\-]{{0,{_URL_SCHEME_MAX_LENGTH - 1}}}://)"
+    r"([^/\s@?#:]+:[^/\s@?#]*)@"
+)
 _QUERY_CRED_RE = re.compile(
     r"([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
     r"token|secret|password|passwd|key|credential|credentials|authorization)=)"
     r"([^&#\s\"'<>]+)",
     re.IGNORECASE,
 )
-# Bearer tokens are positional credentials and are redacted at any non-empty
-# length; a hard minimum here would leak short tokens.
+# Bare Bearer tokens are positional credentials.  The callback keeps prose
+# such as ``# bearer tokens are rotated daily`` intact while still redacting
+# known secrets, short flag-like tokens (``Bearer e``), credential-shaped
+# tokens, and long runs.
 _BEARER_RE = re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=\-]+)")
-# Header names may be quoted (JSON-like text) and Authorization commonly
-# carries a Bearer prefix.  Keep the prefix in group 1 so the normal output
-# shape (``Authorization: Bearer ***REDACTED***``) stays readable.
+# Header/assignment names in unmistakable credential positions.  Quoted JSON
+# forms are supported.  Scheme names (Bearer/Basic/...) are preserved so the
+# credential itself, not the scheme, is what gets redacted.  Placeholder values
+# (``{token}`` / ``${TOKEN}`` / expressions like ``" + token``) are not matched.
+_AUTH_SCHEME = r"(?:bearer|basic|token|digest|negotiate|ntlm)"
+_CRED_VALUE_CHARS = r"[^\"'\s,{}()\[\]$<>]+"
 _HEADER_CRED_RE = re.compile(
-    r"(?i)(?<![?&#])((?:[\"']?(?:x-api-key|api-key|authorization)[\"']?\s*[:=]\s*[\"']?"
-    r"(?:bearer\s+)?))([^\"'\s,}]+)"
+    r"(?i)(?<![?&#A-Za-z0-9_])"
+    r"(?P<head>[\"']?(?:authorization|x-api-key|api-key|api_key|openai_api_key|"
+    r"x-auth-token|x_auth_token|auth-token|private-token|private_token)[\"']?\s*[:=]\s*)"
+    r"(?P<q>[\"']?)"
+    r"(?:"
+    rf"(?P<scheme>{_AUTH_SCHEME})(?P<ssep>\s+)(?P<vq1>[\"']?)"
+    rf"(?P<cred1>{_CRED_VALUE_CHARS})(?P<c1>[\"']?)"
+    r"|"
+    rf"(?P<vq2>[\"']?)(?!{_AUTH_SCHEME}\b)(?P<cred2>{_CRED_VALUE_CHARS})(?P<c2>[\"']?)"
+    r")"
 )
 
 
@@ -2176,20 +2198,19 @@ def _url_credential_values(text: str) -> set[str]:
 
     if not isinstance(text, str) or not text:
         return values
-    for match in _URL_USERINFO_RE.finditer(text):
+    for match in _URL_CRED_USERINFO_RE.finditer(text):
         info = match.group(2)
         add(info)
-        if ":" in info:
-            user, password = info.split(":", 1)
-            add(user)
-            add(password)
+        user, password = info.split(":", 1)
+        add(user)
+        add(password)
     for match in _QUERY_CRED_RE.finditer(text):
         add(match.group(2))
     try:
         parts = urlsplit(text)
-        if parts.username:
-            add(parts.username)
         if parts.password:
+            if parts.username:
+                add(parts.username)
             add(parts.password)
         for key, val in parse_qsl(parts.query, keep_blank_values=True):
             if _is_credential_param(key):
@@ -2303,18 +2324,77 @@ def _collect_redaction_secrets(extra: object = None) -> set[str]:
     return values
 
 
+def _is_template_placeholder(value: str) -> bool:
+    v = value.strip()
+    if not v:
+        return True
+    if v.startswith(("$", "{", "<", "%")) or v.endswith(("}", "%", ">")):
+        return True
+    return bool(re.fullmatch(r"\$?\{[^{}\s]*\}", v))
+
+
+def _replace_header_cred(m: re.Match[str]) -> str:
+    """Redact the credential in a header/assignment match, not the scheme."""
+    if m.group("cred1") is not None:
+        cred = m.group("cred1")
+        if _is_template_placeholder(cred):
+            return m.group(0)
+        return (
+            m.group("head")
+            + m.group("q")
+            + m.group("scheme")
+            + m.group("ssep")
+            + m.group("vq1")
+            + REDACTED
+            + m.group("c1")
+        )
+    cred = m.group("cred2")
+    vq2 = m.group("vq2") or ""
+    if _is_template_placeholder(cred):
+        return m.group(0)
+    if not vq2:
+        tail = m.string[m.end():m.end() + 1]
+        if tail in ("(", "["):
+            return m.group(0)
+        if "." in cred:
+            parts = cred.split(".")
+            if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in parts):
+                return m.group(0)
+        if cred.lower() in {"getenv", "environ", "os", "none", "null"}:
+            return m.group(0)
+    return m.group("head") + m.group("q") + vq2 + REDACTED + m.group("c2")
+
+
+def _looks_like_bare_bearer_token(token: str, known: set[str]) -> bool:
+    if token in known:
+        return True
+    # Preserve ordinary prose such as "# bearer tokens are rotated daily"
+    # while still covering short flag-like tokens (existing contract) and
+    # credential-shaped/long tokens.
+    if len(token) <= 2 or len(token) >= 20:
+        return True
+    return any(ch.isdigit() or ch.isupper() or not ch.isalnum() for ch in token)
+
+
+def _replace_bare_bearer(m: re.Match[str], known: set[str]) -> str:
+    if _looks_like_bare_bearer_token(m.group(2), known):
+        return m.group(1) + REDACTED
+    return m.group(0)
+
+
 def _redact_text_with(text: str, secrets: set[str]) -> str:
     out = text
+    known = {str(secret) for secret in secrets}
     # Cheap marker pre-checks avoid scanning long no-match inputs while each
     # regex below is itself linear in the length of the text.
     if "@" in out and "://" in out:
-        out = _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", out)
+        out = _URL_CRED_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", out)
     if "?" in out or "&" in out or "#" in out:
         out = _QUERY_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
     if ":" in out or "=" in out:
-        out = _HEADER_CRED_RE.sub(lambda m: m.group(1) + REDACTED, out)
+        out = _HEADER_CRED_RE.sub(_replace_header_cred, out)
     if "bearer" in out.lower():
-        out = _BEARER_RE.sub(lambda m: m.group(1) + REDACTED, out)
+        out = _BEARER_RE.sub(lambda m: _replace_bare_bearer(m, known), out)
     variants: set[str] = set()
     for secret in secrets:
         # _secret_variants applies the free-text length floor and converts
@@ -2361,6 +2441,243 @@ def redact_value(value: object, extra_secrets: object = None) -> object:
     return visit(value)
 
 
+# Structured surfaces (status.json, events, cards, supervisor state) mix data
+# with free text.  Paths and commands are data and must stay byte-exact;
+# free-text log fields still receive exact known-secret redaction.
+_DATA_FIELD_NAMES = frozenset(
+    {
+        "next",
+        "repo",
+        "runs_dir",
+        "run_dir",
+        "worktree",
+        "path",
+        "paths",
+        "patch",
+        "files",
+        "queue",
+        "queue_claim",
+        "sealed_source_queue",
+        "consume_queues",
+        "recommended_next",
+        "key",
+        "next_key",
+        "idempotency_key",
+        "run_id",
+        "event_id",
+        "id",
+        "base_sha",
+        "base",
+        "target_files",
+        "task",
+        "environment",
+        "sealed_checks",
+        "group",
+        "stub_transcript",
+        "artifact_secret_paths",
+    }
+)
+
+
+def _is_data_field(name: object) -> bool:
+    low = str(name).strip().lower().replace("-", "_")
+    if low in _DATA_FIELD_NAMES:
+        return True
+    if low == "next" or low.startswith("next_") or low.endswith("_next"):
+        return True
+    for token in ("path", "paths", "dir", "repo", "worktree", "queue"):
+        if (
+            low == token
+            or low.startswith(token + "_")
+            or low.endswith("_" + token)
+            or ("_" + token + "_") in low
+        ):
+            return True
+    return False
+
+
+def _clone_data_value(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: _clone_data_value(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clone_data_value(entry) for entry in value]
+    return value
+
+
+def redact_structured(value: object, extra_secrets: object = None) -> object:
+    """Deep-copy *value*, preserving known data/path fields byte-exact.
+
+    Free-text fields and unknown strings receive the same exact-known-secret
+    and positional redaction as :func:`redact_text`.  Data fields are never
+    substring-rewritten (issue #100).
+    """
+    secrets = _collect_redaction_secrets(extra_secrets)
+
+    def visit(item: object) -> object:
+        if isinstance(item, dict):
+            out: dict[object, object] = {}
+            for key, val in item.items():
+                if _is_data_field(key):
+                    out[key] = _clone_data_value(val)
+                elif _is_secret_field(key):
+                    if isinstance(val, (str, int, float)) and str(val):
+                        out[key] = REDACTED
+                    elif val is None or val == "":
+                        out[key] = val
+                    else:
+                        out[key] = REDACTED
+                else:
+                    out[key] = visit(val)
+            return out
+        if isinstance(item, (list, tuple)):
+            return [visit(entry) for entry in item]
+        if isinstance(item, str):
+            return _redact_text_with(item, secrets)
+        return item
+
+    return visit(value)
+
+
+def _known_process_api_keys() -> set[str]:
+    """Only the model API key itself, never arbitrary secret-named env vars."""
+    keys: set[str] = set()
+
+    def add(value: object) -> None:
+        if not value:
+            return
+        text = value if isinstance(value, str) else str(value)
+        if len(text) >= REDACTION_MIN_SECRET_LENGTH:
+            keys.add(text)
+
+    if _PROCESS_API_KEY_BUF:
+        try:
+            add(bytes(_PROCESS_API_KEY_BUF).decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001
+            pass
+    if _PROCESS_API_KEY:
+        add(_PROCESS_API_KEY)
+    for name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY"):
+        add(os.environ.get(name))
+    return keys
+
+
+_DATA_ARTIFACT_FILES = (
+    "patch.diff",
+    "brief.json",
+    "status.json",
+    "events.jsonl",
+    "supervisor-state.json",
+)
+
+
+def _artifact_secret_hits(run_dir: Path | str, extra_obj: object = None) -> list[str]:
+    """Return data-artifact names containing an exact known process API key."""
+    keys = _known_process_api_keys()
+    if not keys:
+        return []
+    root = Path(run_dir)
+    hits: set[str] = set()
+    for name in _DATA_ARTIFACT_FILES:
+        try:
+            text = (root / name).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(key in text for key in keys):
+            hits.add(name)
+    if extra_obj is not None:
+        try:
+            text = json.dumps(extra_obj, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text and any(key in text for key in keys):
+            hits.add("status.json")
+    return sorted(hits)
+
+
+def attach_artifact_secret_flags(run_dir: Path | str, status: object) -> object:
+    """Flag status when an exact process API key is present in a data artifact.
+
+    The artifact is deliberately not rewritten.  The status record gains a
+    boolean ``artifact_secret_detected``, the affected artifact names, and a
+    human-readable ``artifact_secret_warning``.
+    """
+    if not isinstance(status, dict):
+        return status
+    hits = _artifact_secret_hits(run_dir, status)
+    if not hits:
+        return status
+    out = dict(status)
+    out["artifact_secret_detected"] = True
+    out["artifact_secret_paths"] = hits
+    out["artifact_secret_warning"] = (
+        "known process API key found in data artifact(s): "
+        + ", ".join(hits)
+        + "; artifacts left byte-exact and not silently rewritten"
+    )
+    return out
+
+
+def _scrub_structured_json_file(path: Path) -> bool:
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    try:
+        data = json.loads(text)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    scrubbed = redact_structured(data)
+    if scrubbed == data:
+        return False
+    try:
+        if isinstance(scrubbed, dict):
+            atomic_write_json(path, scrubbed)
+        else:
+            path.write_text(
+                json.dumps(scrubbed, separators=(",", ":"), ensure_ascii=False),
+                encoding="utf-8",
+            )
+    except OSError:
+        return False
+    return True
+
+
+def _scrub_structured_jsonl_file(path: Path) -> bool:
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    changed = False
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if not stripped:
+            out.append(line)
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (ValueError, UnicodeError, RecursionError):
+            out.append(line)
+            continue
+        scrubbed = redact_structured(obj)
+        if scrubbed != obj:
+            out.append(
+                json.dumps(scrubbed, separators=(",", ":"), ensure_ascii=False) + "\n"
+            )
+            changed = True
+        else:
+            out.append(line)
+    if not changed:
+        return False
+    try:
+        path.write_text("".join(out), encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
 def redact_file(path: Path) -> bool:
     """Rewrite *path* with secrets redacted when any were found."""
     path = Path(path)
@@ -2394,24 +2711,38 @@ def redact_file(path: Path) -> bool:
 
 
 def scrub_run_files(run_dir: Path) -> None:
-    """Best-effort redaction of every persisted run artifact that can hold text."""
+    """Redact log/free-text run artifacts without rewriting data artifacts.
+
+    ``patch.diff`` and ``brief.json`` are data artifacts and are never
+    substring-rewritten (issue #100).  ``status.json`` and ``events.jsonl`` are
+    scrubbed field-aware: path/next data stays byte-exact while free-text log
+    fields still redact exact known-secret values.  A known process API key
+    present in a data artifact is flagged in status, not silently rewritten.
+    """
     run_dir = Path(run_dir)
     for name in (
         "trajectory.json",
-        "patch.diff",
-        "events.jsonl",
         "worker.log",
         "supervisor.log",
         "sealed-check.log",
-        "status.json",
-        "brief.json",
         "extract_error.txt",
     ):
         redact_file(run_dir / name)
+    _scrub_structured_json_file(run_dir / "status.json")
+    _scrub_structured_jsonl_file(run_dir / "events.jsonl")
+    status_path = run_dir / "status.json"
+    status = read_json(status_path)
+    if isinstance(status, dict):
+        flagged = attach_artifact_secret_flags(run_dir, status)
+        if flagged != status:
+            try:
+                atomic_write_json(status_path, flagged)
+            except OSError:
+                pass
 
 
 def scrub_inbox_dir(inbox_dir: Path) -> None:
-    """Best-effort redaction of escalation cards already on disk."""
+    """Field-aware redaction of escalation cards already on disk."""
     inbox_dir = Path(inbox_dir)
     if not inbox_dir.is_dir():
         return
@@ -2421,4 +2752,4 @@ def scrub_inbox_dir(inbox_dir: Path) -> None:
         return
     for path in paths:
         if path.is_file() and not path.is_symlink() and path.suffix == ".json":
-            redact_file(path)
+            _scrub_structured_json_file(path)

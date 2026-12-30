@@ -284,6 +284,20 @@ anything outside are never touched.
   them. Proxy/CA variables needed by the model client are allowlisted, with
   embedded URL credentials stripped from proxy URLs and `AGENTKIT_API_BASE`.
   Docker `forward_env` is opt-in and still filters secret-looking names. See
+- Redaction: data artifacts are not logs. `patch.diff`, `brief.json`,
+  supervisor intent/queue paths, result `next`, and recorded repo/runs paths are
+  never substring-rewritten, even when a secret-named environment value is a
+  common word such as `postgres`, `localhost`, `changeme`, or `12345678`.
+  Log/free-text surfaces (status `detail`, events, trajectory, worker/supervisor
+  logs) still redact exact known-secret values. If the exact known process API
+  key itself appears in a data artifact, it is not silently rewritten: the run
+  status is marked with `artifact_secret_detected: true`, the affected
+  `artifact_secret_paths`, and an `artifact_secret_warning` (also surfaced by
+  `run status`/`run result`). Positional rules still redact unmistakable
+  credentials in logs (`Authorization: Bearer ...`, `X-Auth-Token`,
+  `Private-Token`, API-key assignments) without corrupting template code,
+  `ssh://git@...` remotes, or prose. Encoded-variant coverage beyond exact and
+  known transforms is a best-effort backstop, not an isolation substitute. See
   [docs/SECURITY.md](docs/SECURITY.md) for the full honest contract, residual
   same-UID risk, and the explicit opt-in required before a supervisor receives
   the key without true UID isolation.

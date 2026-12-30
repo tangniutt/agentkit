@@ -208,7 +208,13 @@ def test_ensure_vendor_on_path_keeps_stdlib_first(tmp_path, monkeypatch):
         sys.path[:] = [p for p in saved if Path(p).resolve() != vendor.resolve()]
         st.ensure_vendor_on_path()
         assert str(vendor) in sys.path
-        assert sys.path.index(stdlib_dir) < sys.path.index(str(vendor)), sys.path
+        # Under symlinked interpreters (uv/pyenv) sys.path entries can be
+        # symlinks while sysconfig reports the resolved stdlib path.  Compare
+        # resolved paths while keeping the stdlib-before-vendor assertion.
+        resolved = [str(Path(entry).resolve()) for entry in sys.path]
+        vendor_resolved = str(vendor.resolve())
+        assert vendor_resolved in resolved, sys.path
+        assert resolved.index(stdlib_dir) < resolved.index(vendor_resolved), sys.path
     finally:
         sys.path[:] = saved
 
