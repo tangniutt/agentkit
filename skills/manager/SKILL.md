@@ -23,7 +23,7 @@ Audience: the manager agent driving agentkit workers. Not for humans, not for wo
 - Slow != stuck, zero edits != idle. Wall-clock kill only.
 - Acceptance must fail closed: skip/0-test/forged junit/non-pytest = fail.
 - Secrets: worker env whitelist, clean-env spawn, redact trajectory; key never in brief/patch/logs.
-- Salvage from the worktree `git diff`, never the stored patch.diff — redaction corrupted #82's stored patch (2026-12-28). Salvage must pass the full clean-copy suite (worked #59/#72/#73/#74, rejected #60 attempt).
+- Salvage from the worktree `git diff`, never the stored patch.diff — redaction corrupted #82's stored patch (2026-12-28). Salvage must pass the full clean-copy suite (worked #59/#72/#73/#74, rejected #60 attempt). A terminal `model_error`/byte-budget or wall-kill is not a failed slice until salvage is checked: clean-copy-verify the worktree diff before redispatching anything, and redispatch only the verified gap, never the whole slice — S5 (step 133), #99 (step 110), and #100 (step 137) all terminated on holder byte budget on 2026-12-30 and all landed from salvage (S5 after two fix slices).
 - Channel diversity beats angle diversity for best-of-N; quota/429 = infrastructure, not capability.
 - Prior-art first for new projects: license gate MIT/Apache/BSD; GPL/ELv2/no-license = read architecture only, never copy, never feed source to workers.
 - Route by seat protocol limits, not just quota: a secret-filtered seat (Codex/Pirten) dies reading key-leak tests with fake `sk-` strings — send secret-adjacent issues straight to an unfiltered seat, don't burn a session proving it again (measured #71, 2026-12-27; #72 routed direct).
