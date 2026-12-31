@@ -40,6 +40,7 @@ import math
 import os
 import re
 import shlex
+import select
 import signal
 import subprocess
 import sys
@@ -72,6 +73,12 @@ KEY_HANDOFF_REFUSED_REASON = (
     "isolation; set AGENTKIT_ALLOW_UNISOLATED_KEY=1 or pass "
     "--allow-unisolated-key to continue"
 )
+
+# Issue #112 M4: the parent must not pre-fill the supervisor secret pipe.
+# The child seals itself, checks TracerPid, and writes this marker over an
+# inherited ready pipe; only then may the parent write the credential.
+SUPERVISOR_READY_MARKER = b"SUPERVISOR_SEALED_READY\n"
+SUPERVISOR_READY_TIMEOUT_S = 2.0
 
 # A model_error caused by rate-limit/quota exhaustion must not be retried
 # into a daily cap.  Classification prefers structured HTTP status / error
@@ -395,6 +402,85 @@ def _supervisor_subprocess_env(
     )
 
 
+def _self_tracer_pid() -> int | None:
+    """Return /proc/self/status TracerPid, or None when unreadable."""
+    try:
+        with open("/proc/self/status", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("TracerPid:"):
+                    try:
+                        return int(line.split(":", 1)[1].strip())
+                    except (ValueError, IndexError):
+                        return None
+    except OSError:
+        return None
+    return None
+
+
+def seal_supervisor_for_key_handoff() -> bool:
+    """Clear dumpability and verify (dumpable=0, TracerPid=0) fail-closed."""
+    if not st.disable_dumpable():
+        return False
+    if st.get_dumpable() != 0:
+        return False
+    return _self_tracer_pid() == 0
+
+
+def _close_quiet(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(int(fd))
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _supervisor_key_bytes(secret: str | bytes | bytearray | None) -> bytearray | None:
+    if not secret:
+        return None
+    if isinstance(secret, bytearray):
+        return bytearray(secret)
+    if isinstance(secret, bytes):
+        return bytearray(secret)
+    return bytearray(str(secret).encode("utf-8"))
+
+
+def _wait_for_supervisor_ready(fd: int, timeout: float) -> bool:
+    """Return True only after the child writes the sealed-ready marker."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    data = bytearray()
+    while True:
+        if SUPERVISOR_READY_MARKER in data:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            readable, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            return False
+        if not readable:
+            return False
+        try:
+            chunk = os.read(fd, 256)
+        except OSError:
+            return False
+        if not chunk:
+            return SUPERVISOR_READY_MARKER in data
+        data.extend(chunk)
+        if len(data) > 4096:
+            return False
+
+
+def _write_supervisor_key(fd: int, key_bytes: bytearray) -> None:
+    view = memoryview(key_bytes)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to supervisor secret pipe")
+        view = view[written:]
+
+
 def invoke_supervisor(
     store: RunStore,
     env: dict[str, str] | None = None,
@@ -403,20 +489,25 @@ def invoke_supervisor(
     api_key_fd: int | None = None,
     wait_s: float | None = None,
     key_handoff_refused: bool = False,
+    proxy_credentials: dict[str, str] | None = None,
 ) -> None:
     """Best-effort terminal hook: never fail (or block forever on) its caller.
 
-    The supervisor runs in its own session (detached, so it survives the
-    worker exiting) and is waited for at most ``HOOK_SYNC_WAIT_S`` seconds.
-    It is never killed: a sealed check longer than the grace keeps running to
-    its own ``timeout_s`` and writes its card (async settlement, no orphan).
-    The caller must NOT hold the per-run flock while this runs — the
-    supervisor works on the same run dir, and blocking on that flock is the
-    issue-#59 deadlock.  The API key is handed over an inherited pipe fd only.
-    Failure is swallowed; the durable terminal event remains for a later
-    explicit ``agentkit supervise --once`` invocation.
+    The API key is never placed in the supervisor subprocess environment and
+    the secret pipe is never pre-filled.  A fresh empty key pipe and a
+    sealed-ready pipe are inherited by the child; the child seals itself
+    (dumpable=0 + TracerPid=0) and signals ready before the parent writes any
+    key bytes.  Timeout or child failure sends no key and fails closed.
     """
     _reap_detached_supervisors()
+    key_bytes: bytearray | None = None
+    proxy_bytes: bytes | None = None
+    key_r: int | None = None
+    key_w: int | None = None
+    ready_r: int | None = None
+    ready_w: int | None = None
+    proxy_r: int | None = None
+    proxy_w: int | None = None
     try:
         # Issue #73: refuse the credential handoff by default when no true
         # cross-UID isolation exists and the operator has not explicitly
@@ -427,16 +518,33 @@ def invoke_supervisor(
             key_handoff_refused or api_key is not None or api_key_fd is not None
         )
         if not allowed:
-            if api_key_fd is not None:
-                try:
-                    os.close(api_key_fd)
-                except OSError:
-                    pass
-                api_key_fd = None
+            _close_quiet(api_key_fd)
+            api_key_fd = None
             api_key = None
-            read_fd = None
         else:
-            read_fd = api_key_fd if api_key_fd is not None else st.make_secret_pipe(api_key)
+            if api_key_fd is not None:
+                if api_key is None:
+                    api_key = st.read_secret_fd(api_key_fd)
+                else:
+                    _close_quiet(api_key_fd)
+                api_key_fd = None
+            key_bytes = _supervisor_key_bytes(api_key)
+            raw_proxy = (
+                proxy_credentials
+                if isinstance(proxy_credentials, dict)
+                else st.proxy_credentials()
+            )
+            clean_proxy = {
+                str(name): str(value)
+                for name, value in raw_proxy.items()
+                if name in st.PROXY_ENV_NAMES
+                and isinstance(value, str)
+                and value
+            }
+            if clean_proxy:
+                proxy_bytes = json.dumps(
+                    clean_proxy, separators=(",", ":")
+                ).encode("utf-8")
         cmd = st.isolated_python_command(
             "agentkit.cli:main",
             [
@@ -446,13 +554,25 @@ def invoke_supervisor(
                 str(store.runs_dir),
             ],
         )
-        if read_fd is not None:
-            cmd += ["--api-key-fd", str(read_fd)]
+        if key_bytes:
+            # Empty pipes: neither end carries the secret before Popen.
+            key_r, key_w = os.pipe()
+            ready_r, ready_w = os.pipe()
+            cmd += [
+                "--api-key-fd",
+                str(key_r),
+                "--sealed-ready-fd",
+                str(ready_w),
+            ]
+            if proxy_bytes:
+                proxy_r, proxy_w = os.pipe()
+                cmd += ["--proxy-fd", str(proxy_r)]
         if refused:
             # Issue #85: the supervisor must know the handoff was refused (not
             # merely absent) so it does not launch a doomed keyless retry.
             cmd += ["--key-handoff-refused"]
         proc: subprocess.Popen | None = None
+        child_fds = tuple(fd for fd in (key_r, ready_w, proxy_r) if fd is not None)
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -463,16 +583,35 @@ def invoke_supervisor(
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
                 close_fds=True,
-                pass_fds=(read_fd,) if read_fd is not None else (),
+                pass_fds=child_fds,
             )
         finally:
-            if read_fd is not None:
-                try:
-                    os.close(read_fd)
-                except OSError:
-                    pass
+            _close_quiet(key_r)
+            _close_quiet(ready_w)
+            _close_quiet(proxy_r)
+            key_r = ready_w = proxy_r = None
         if proc is None:
             return
+        if key_w is not None and ready_r is not None:
+            try:
+                if _wait_for_supervisor_ready(ready_r, SUPERVISOR_READY_TIMEOUT_S):
+                    if key_bytes:
+                        _write_supervisor_key(key_w, key_bytes)
+                    if proxy_bytes and proxy_w is not None:
+                        view = memoryview(proxy_bytes)
+                        while view:
+                            written = os.write(proxy_w, view)
+                            if written <= 0:
+                                raise OSError("short proxy credential write")
+                            view = view[written:]
+            except OSError:
+                # Broken pipe/failure means no key was accepted; fail closed.
+                pass
+            finally:
+                _close_quiet(key_w)
+                _close_quiet(ready_r)
+                _close_quiet(proxy_w)
+                key_w = ready_r = proxy_w = None
         grace = HOOK_SYNC_WAIT_S if wait_s is None else max(0.0, float(wait_s))
         try:
             proc.wait(timeout=grace)
@@ -493,6 +632,11 @@ def invoke_supervisor(
             pass
     except Exception:
         return
+    finally:
+        for fd in (key_r, key_w, ready_r, ready_w, proxy_r, proxy_w):
+            _close_quiet(fd)
+        if key_bytes is not None:
+            st.zero_secret_buffer(key_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1183,10 @@ def _run_sealed_check(
         "spec_tag = os.environ.pop('AK_SEALED_TAG', '')\n"
         "def kill_group():\n"
         "    try:\n"
+        "        os.kill(os.getppid(), signal.SIGKILL)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    try:\n"
         "        os.killpg(os.getpgrp(), signal.SIGKILL)\n"
         "    except OSError:\n"
         "        pass\n"
@@ -1087,8 +1235,9 @@ def _run_sealed_check(
         # When bubblewrap is available, the *bridge* runs inside the sandbox
         # and spawns the sealed command as its child: the check's parent is
         # then the clean bridge (readable minimal env, no key), while the
-        # command itself cannot write source/package dirs.  The bridge and
-        # bwrap stay in the same process group for timeout cleanup.
+        # command itself cannot write source/package dirs.  The bridge, bwrap
+        # and command share the host PID namespace and process group so
+        # timeout cleanup can kill the bwrap process itself and every child.
         bridge_cmd = [
             sys.executable,
             "-I",
@@ -1172,16 +1321,22 @@ def _run_sealed_check(
                 returncode=None,
                 timed_out=True,
             )
-            # The bridge leader may already have exited while a grandchild
-            # still holds stdout open.  killpg(proc.pid) still reaches every
-            # process that inherited the bridge's process group.
+            # Kill the bwrap process itself and its descendant tree: bwrap
+            # is the direct child we spawned, and its host PID stays visible
+            # because agentkit never enters a PID namespace (issue #117).
+            # Capture descendants before the leader exits, then signal the
+            # leader and process group explicitly.
+            try:
+                st.kill_tree(proc.pid)
+            except Exception:  # noqa: BLE001 - cleanup is best effort
+                pass
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
             try:
-                st.kill_tree(proc.pid)
-            except Exception:
+                os.kill(proc.pid, signal.SIGKILL)
+            except OSError:
                 pass
             try:
                 rest, _ = proc.communicate(timeout=5)
@@ -1318,6 +1473,9 @@ def _start_restart(
         sealed_checks=spec,
         sealed_source_queue=str(sealed_qfile) if sealed_qfile is not None else None,
         insecure_key_in_worker=bool(insecure_key_in_worker),
+        key_via_supervisor=bool(
+            st.get_process_api_key() and st.key_handoff_allowed()
+        ),
     )
     new_run_id = out.get("run_id") if isinstance(out, dict) else None
     if rc != 0 or not new_run_id:
@@ -1744,6 +1902,9 @@ def _launch_next_brief(
                     api_key=st.get_process_api_key()
                     if st.key_handoff_allowed()
                     else None,
+                    key_via_supervisor=bool(
+                        st.get_process_api_key() and st.key_handoff_allowed()
+                    ),
                 )
             except Exception:  # noqa: BLE001 - intent still wins
                 pass
@@ -1839,6 +2000,10 @@ def _launch_next_brief(
                                 api_key=st.get_process_api_key()
                                 if st.key_handoff_allowed()
                                 else None,
+                                key_via_supervisor=bool(
+                                    st.get_process_api_key()
+                                    and st.key_handoff_allowed()
+                                ),
                             )
                         except Exception:  # noqa: BLE001 - intent still wins
                             pass
@@ -1907,6 +2072,9 @@ def _launch_next_brief(
                 sealed_checks=brief.get("sealed_checks"),
                 queue_claim=claim,
                 insecure_key_in_worker=bool(insecure_key_in_worker),
+                key_via_supervisor=bool(
+                    st.get_process_api_key() and st.key_handoff_allowed()
+                ),
             )
         except Exception as e:  # noqa: BLE001 - never wedge on a bad head
             if errors is not None:
@@ -3525,6 +3693,9 @@ def supervise_once(
                 store,
                 api_key=st.get_process_api_key(),
                 insecure_key_in_worker=insecure_key_in_worker,
+                key_via_supervisor=bool(
+                    st.get_process_api_key() and st.key_handoff_allowed()
+                ),
             )
         except Exception as e:  # noqa: BLE001 - recovery must never wedge a pass
             errors.append(f"resume: {type(e).__name__}")
@@ -3601,6 +3772,10 @@ def supervise_once(
     }
     if key_handoff is not None:
         summary["key_handoff"] = key_handoff
+    if handoff_accepted:
+        # Not a plain in-manager holder: this pass holds a supervisor-handoff
+        # credential.  Launched follow-up runs record holder_via_supervisor.
+        summary["key_mode"] = "supervisor_handoff"
     if key_handoff == "refused_no_isolation":
         # Name the refusal and the explicit opt-in in the summary itself, not
         # only in the CLI post-processing wrapper.

@@ -104,8 +104,16 @@ def _sandbox_warning() -> str:
     bwrap = probe.get("bwrap") or "absent"
     if bwrap != "absent":
         bwrap_ver = probe.get("bwrap_version") or "unknown"
-        proc = "yes" if probe.get("bwrap_proc_mount") else "no"
-        bwrap_desc = f"{bwrap} ({bwrap_ver}, proc-mount={proc})"
+        proc_mount = bool(probe.get("bwrap_proc_mount"))
+        proc = "yes" if proc_mount else "no"
+        # PID namespaces are never applied: host-visible PIDs are required for
+        # timeout/cancel/finalize bwrap-process and descendant kill identity.
+        pid_ns = "no"
+        degraded = "yes" if probe.get("bwrap_basic") else "no"
+        bwrap_desc = (
+            f"{bwrap} ({bwrap_ver}, proc-mount-capable={proc}, "
+            f"pid-namespace={pid_ns}, degraded={degraded})"
+        )
     else:
         bwrap_desc = "absent"
     nsjail = probe.get("nsjail") or "absent"
@@ -115,18 +123,27 @@ def _sandbox_warning() -> str:
             "sandbox probe: separate-uid isolation active; "
             f"unshare-userns={userns}, bwrap={bwrap_desc}, nsjail={nsjail}"
         )
+    pid_note = ""
+    if bwrap != "absent" and probe.get("bwrap_basic"):
+        pid_note = (
+            " PID isolation degraded (pid-namespace-unavailable): agentkit "
+            "intentionally keeps the host PID namespace/procfs so child PIDs "
+            "stay host-visible and killable by timeout/cancel/finalize; "
+            "PR_SET_DUMPABLE=0 seal remains the key protection."
+        )
     return (
         "WARNING: no true UID isolation (same-uid residual); worker/supervisor/"
         "sealed-check memory and files share this uid; PR_SET_DUMPABLE=0 is "
         f"best-effort only. probe: unshare-userns={userns}, bwrap={bwrap_desc}, "
-        f"nsjail={nsjail}, route={route}. Supervisor API-key handoff is REFUSED "
+        f"nsjail={nsjail}, route={route}.{pid_note} Supervisor API-key handoff is REFUSED "
         f"by default; explicit opt-in only: {UNISOLATED_KEY_OPT_IN_ENV}=1"
     )
 
 
-def _check_model_env() -> tuple[bool, str]:
+def _check_model_env(env: dict[str, str] | None = None) -> tuple[bool, str]:
     required = ("AGENTKIT_MODEL", "AGENTKIT_API_BASE", "AGENTKIT_API_KEY")
-    missing = [name for name in required if not (os.environ.get(name) or "").strip()]
+    src = os.environ if env is None else env
+    missing = [name for name in required if not (src.get(name) or "").strip()]
     warning = _sandbox_warning()
     if missing:
         names = ", ".join(missing)
@@ -157,12 +174,14 @@ def _run_check(name: str, fn: Callable[[], tuple[bool, str]]) -> dict:
     return {"name": name, "ok": bool(ok), "detail": _one_line(detail)}
 
 
-def run_doctor(runs_dir: str | None = None) -> dict:
+def run_doctor(
+    runs_dir: str | None = None, *, env: dict[str, str] | None = None
+) -> dict:
     """Return the doctor report: ``{"ok": bool, "checks": [...]}``."""
     checks = [
         _run_check("python", _check_python),
         _run_check("runs_dir", lambda: _check_runs_dir(runs_dir)),
-        _run_check("model_env", _check_model_env),
+        _run_check("model_env", lambda: _check_model_env(env)),
         _run_check("git", _check_git),
     ]
     return {"ok": all(check["ok"] for check in checks), "checks": checks}

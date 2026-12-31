@@ -16,10 +16,12 @@ detection, no inner acceptance, no retry.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -609,6 +611,8 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
             _append_event_safe(run_dir, "step", None)
 
 
+_PENDING_HOOK_KEY: bytearray | None = None
+# Legacy compatibility name; runner never pre-fills a secret pipe any more.
 _PENDING_HOOK_KEY_FD: int | None = None
 _PENDING_HOOK_KEY_REFUSED = False
 _WORKER_KEY_STATE: dict[str, Any] | None = None
@@ -666,12 +670,22 @@ def _clear_model_secret(model: Any) -> None:
         pass
 
 
-def _stash_hook_key(api_key: Any) -> int | None:
-    """Pre-load the supervisor pipe with *api_key* (never via environment)."""
-    global _PENDING_HOOK_KEY_FD
-    if api_key and _PENDING_HOOK_KEY_FD is None:
-        _PENDING_HOOK_KEY_FD = st.make_secret_pipe(api_key)
-    return _PENDING_HOOK_KEY_FD
+def _stash_hook_key(api_key: Any) -> bytearray | None:
+    """Hold key material in memory until the supervisor seals itself.
+
+    Issue #112 M4: never pre-fill a secret pipe before supervisor Popen.  The
+    bytes stay in this process until ``invoke_supervisor`` can write them only
+    after the supervisor child signals sealed-ready.
+    """
+    global _PENDING_HOOK_KEY
+    if api_key and _PENDING_HOOK_KEY is None:
+        if isinstance(api_key, bytearray):
+            _PENDING_HOOK_KEY = bytearray(api_key)
+        elif isinstance(api_key, bytes):
+            _PENDING_HOOK_KEY = bytearray(api_key)
+        else:
+            _PENDING_HOOK_KEY = bytearray(str(api_key).encode("utf-8"))
+    return _PENDING_HOOK_KEY
 
 
 def _release_worker_key_for_terminal() -> None:
@@ -682,7 +696,7 @@ def _release_worker_key_for_terminal() -> None:
     only when the supervisor key-handoff policy allows it (issue #73); either
     way the in-process bytearray is zeroed and PR_SET_DUMPABLE stays 0.
     """
-    global _WORKER_KEY_STATE, _PENDING_HOOK_KEY_FD, _PENDING_HOOK_KEY_REFUSED
+    global _WORKER_KEY_STATE, _PENDING_HOOK_KEY, _PENDING_HOOK_KEY_FD, _PENDING_HOOK_KEY_REFUSED
     state = _WORKER_KEY_STATE
     buf = st.process_api_key_bytes()
     if buf and st.key_handoff_allowed():
@@ -692,6 +706,9 @@ def _release_worker_key_for_terminal() -> None:
             # Issue #85: remember that a credential existed and was refused so
             # the detached supervisor can report/refuse keyless continuation.
             _PENDING_HOOK_KEY_REFUSED = True
+        if _PENDING_HOOK_KEY is not None:
+            st.zero_secret_buffer(_PENDING_HOOK_KEY)
+            _PENDING_HOOK_KEY = None
         if _PENDING_HOOK_KEY_FD is not None:
             try:
                 os.close(_PENDING_HOOK_KEY_FD)
@@ -783,24 +800,32 @@ def _invoke_supervisor(store: RunStore) -> None:
     events and runs sealed checks, but retries/queued runs it launches will not
     receive a credential (issue #73).
     """
-    global _PENDING_HOOK_KEY_FD, _PENDING_HOOK_KEY_REFUSED
-    fd = _PENDING_HOOK_KEY_FD
+    global _PENDING_HOOK_KEY, _PENDING_HOOK_KEY_FD, _PENDING_HOOK_KEY_REFUSED
+    pending = _PENDING_HOOK_KEY
+    _PENDING_HOOK_KEY = None
+    legacy_fd = _PENDING_HOOK_KEY_FD
     _PENDING_HOOK_KEY_FD = None
-    refused = _PENDING_HOOK_KEY_REFUSED
-    _PENDING_HOOK_KEY_REFUSED = False
-    if fd is not None and st.key_handoff_allowed():
-        duty.invoke_supervisor(store, api_key_fd=fd)
-        return
-    if fd is not None:
+    if legacy_fd is not None:
         try:
-            os.close(fd)
+            os.close(legacy_fd)
         except OSError:
             pass
-    if refused and not st.key_handoff_allowed():
-        duty.invoke_supervisor(store, key_handoff_refused=True)
-        return
-    key = st.get_process_api_key() if st.key_handoff_allowed() else None
-    duty.invoke_supervisor(store, api_key=key)
+    refused = _PENDING_HOOK_KEY_REFUSED
+    _PENDING_HOOK_KEY_REFUSED = False
+    try:
+        if pending and st.key_handoff_allowed():
+            # The supervisor parent writes these bytes only after its child
+            # signals sealed-ready; no pre-filled pipe crosses Popen.
+            duty.invoke_supervisor(store, api_key=pending)
+            return
+        if refused and not st.key_handoff_allowed():
+            duty.invoke_supervisor(store, key_handoff_refused=True)
+            return
+        key = st.get_process_api_key() if st.key_handoff_allowed() else None
+        duty.invoke_supervisor(store, api_key=key)
+    finally:
+        if pending is not None:
+            st.zero_secret_buffer(pending)
 
 
 def _finalize(
@@ -1832,10 +1857,26 @@ def _run_command_reaping(command, cwd, env, timeout, run_dir):
             stdout, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             if os.name == "posix":
+                # Kill the bwrap leader and its descendant tree first so a
+                # setsid/background child cannot escape the process-group
+                # signal, then signal the bwrap process itself and its group
+                # explicitly (issue #117).
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
+                    st.kill_tree(
+                        process.pid,
+                        expected_start_time=command_start_time,
+                        run_id=Path(run_dir).name,
+                    )
+                except Exception:  # noqa: BLE001 - cleanup is best effort
                     pass
+                for _kill in (
+                    lambda: os.killpg(process.pid, signal.SIGKILL),
+                    lambda: os.kill(process.pid, signal.SIGKILL),
+                ):
+                    try:
+                        _kill()
+                    except OSError:
+                        pass
             else:
                 process.kill()
             stdout, _ = process.communicate()
@@ -1916,7 +1957,13 @@ HOLDER_META_FILE = "holder.json"
 
 KEY_MODE_NONE = "none"
 KEY_MODE_HOLDER = "holder"
+KEY_MODE_HOLDER_VIA_SUPERVISOR = "holder_via_supervisor"
 KEY_MODE_INSECURE = "insecure_in_worker"
+# Minimal local mirrors of key_holder constants.  The manager must never import
+# key_holder (that would execute a worker-writable module in a key-bearing
+# process); it reads the source bytes from the install tree only.
+_HOLDER_DUMMY_KEY = "agentkit-holder-dummy"
+_HOLDER_DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 _INSECURE_KEY_WARNING = (
     "WARNING: --insecure-key-in-worker is enabled: the real API credential is "
     "placed in the worker process on the legacy path and is readable by the "
@@ -1925,6 +1972,11 @@ _INSECURE_KEY_WARNING = (
 _PTRACE_ZERO_WARNING = (
     "WARNING: kernel.yama.ptrace_scope=0: same-UID processes may ptrace the "
     "key holder; use --strict-isolation to refuse this configuration."
+)
+_PTRACE_UNKNOWN_WARNING = (
+    "WARNING: kernel.yama.ptrace_scope is absent or unreadable: cannot verify "
+    "that same-UID processes are blocked from ptracing the key holder; use "
+    "--strict-isolation to refuse this configuration."
 )
 PTRACE_SCOPE_PATH = Path("/proc/sys/kernel/yama/ptrace_scope")
 HOLDER_RETARGETABLE_PROVIDERS = frozenset({"openai"})
@@ -1980,12 +2032,26 @@ def read_ptrace_scope(path: Path | str | None = None) -> int | None:
 
 
 def _apply_ptrace_scope_policy(strict_isolation: bool = False) -> dict[str, Any]:
-    """Warn on ptrace_scope=0 by default; refuse under --strict-isolation.
+    """Warn on unreadable or zero ptrace_scope by default; refuse under strict.
 
     Strict mode also refuses when the sysctl cannot be read because it then
-    cannot verify that the holder is protected from same-UID ptrace.
+    cannot verify that the holder is protected from same-UID ptrace.  Default
+    mode must never stay silent when the scope cannot be read: it emits a
+    stderr warning and returns a status record carrying ``ptrace_scope: null``
+    plus the warning text.
     """
     scope = read_ptrace_scope()
+    if scope is None:
+        if strict_isolation:
+            raise EnvError(
+                "refusing to start: --strict-isolation requires a readable "
+                "kernel.yama.ptrace_scope (1 or greater)"
+            )
+        print(_PTRACE_UNKNOWN_WARNING, file=sys.stderr, flush=True)
+        return {
+            "ptrace_scope": None,
+            "ptrace_scope_warning": _PTRACE_UNKNOWN_WARNING,
+        }
     if scope == 0:
         if strict_isolation:
             raise EnvError(
@@ -1995,14 +2061,70 @@ def _apply_ptrace_scope_policy(strict_isolation: bool = False) -> dict[str, Any]
             )
         print(_PTRACE_ZERO_WARNING, file=sys.stderr, flush=True)
         return {"ptrace_scope": 0, "ptrace_scope_warning": _PTRACE_ZERO_WARNING}
-    if strict_isolation and scope is None:
-        raise EnvError(
-            "refusing to start: --strict-isolation requires a readable "
-            "kernel.yama.ptrace_scope (1 or greater)"
-        )
-    if scope is None:
-        return {}
     return {"ptrace_scope": scope}
+
+
+def _parse_holder_upstream(upstream_base: str) -> dict[str, Any]:
+    """Validate the upstream without importing the key_holder module into the manager."""
+    if not isinstance(upstream_base, str) or not upstream_base.strip():
+        raise ValueError("upstream base is required")
+    parts = urllib.parse.urlsplit(upstream_base.strip())
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("upstream scheme must be http or https")
+    host = parts.hostname
+    if not host:
+        raise ValueError("upstream host is required")
+    if parts.username or parts.password:
+        raise ValueError("upstream base must not embed credentials")
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError as e:
+        raise ValueError("invalid upstream port") from e
+    base_path = parts.path.rstrip("/")
+    if base_path and not base_path.startswith("/"):
+        raise ValueError("invalid upstream path")
+    for segment in base_path.split("/"):
+        if segment in (".", ".."):
+            raise ValueError("invalid upstream path")
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": int(port),
+        "base_path": base_path,
+        "allowed_path": base_path + "/chat/completions",
+    }
+
+
+def _holder_package_root_inside_worker_writable(
+    store: RunStore, run_id: str, brief: dict | None
+) -> bool:
+    """True when the manager's install tree is inside the run's repo/worktree."""
+    try:
+        package_root = Path(__file__).resolve().parents[1]
+    except (OSError, RuntimeError):
+        return True
+    candidates: list[str] = []
+    if isinstance(brief, dict):
+        for name in ("worktree", "repo"):
+            value = brief.get(name)
+            if isinstance(value, str) and value:
+                candidates.append(value)
+    try:
+        candidates.append(str(store.worktree_dir(run_id)))
+    except Exception:  # noqa: BLE001 - trust check must stay fail-closed
+        pass
+    for candidate in candidates:
+        try:
+            root = Path(candidate).resolve()
+        except (OSError, RuntimeError):
+            continue
+        try:
+            if package_root == root or package_root.is_relative_to(root):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _holder_retarget_refusal_reason(
@@ -2020,9 +2142,7 @@ def _holder_retarget_refusal_reason(
     if not isinstance(upstream, str) or not upstream.strip():
         return "AGENTKIT_API_BASE is missing"
     try:
-        from .key_holder import parse_upstream
-
-        parse_upstream(upstream)
+        _parse_holder_upstream(upstream)
     except Exception as e:  # noqa: BLE001 - classify any invalid base
         return f"AGENTKIT_API_BASE is invalid for the key holder: {e}"
     name = model if isinstance(model, str) else ""
@@ -2099,6 +2219,153 @@ def _holder_env(run_dir: Path) -> dict[str, str]:
     return env
 
 
+_HOLDER_BOOTSTRAP = (
+    "import ctypes, hashlib, os, sys\n"
+    "PR_SET_DUMPABLE = 4\n"
+    "PR_GET_DUMPABLE = 3\n"
+    "_libc = ctypes.CDLL(None, use_errno=True)\n"
+    "if int(_libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) != 0:\n"
+    "    raise SystemExit(2)\n"
+    "if int(_libc.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)) != 0:\n"
+    "    raise SystemExit(2)\n"
+    "fd = int(sys.argv[1])\n"
+    "want = sys.argv[2]\n"
+    "src = bytearray()\n"
+    "while True:\n"
+    "    chunk = os.read(fd, 65536)\n"
+    "    if not chunk:\n"
+    "        break\n"
+    "    src.extend(chunk)\n"
+    "os.close(fd)\n"
+    "if hashlib.sha256(bytes(src)).hexdigest() != want:\n"
+    "    raise SystemExit(126)\n"
+    "g = {'__name__': '<agentkit-key-holder>', '__file__': '<sealed-memfd>'}\n"
+    "exec(compile(bytes(src), '<sealed-memfd>', 'exec'), g)\n"
+    "raise SystemExit(g['main'](sys.argv[3:]))\n"
+)
+
+
+def _holder_source_path() -> Path:
+    """Return the install-tree key_holder.py path the manager reads."""
+    return Path(__file__).parent / "key_holder.py"
+
+
+def _path_writable_by_current_uid(path: Path, *, directory: bool = False) -> bool:
+    """True when this UID can write the file, or write+search the directory."""
+    mode = os.W_OK | (os.X_OK if directory else 0)
+    try:
+        return bool(os.access(path, mode))
+    except (OSError, ValueError):
+        # If writability cannot be established, surface degraded rather than
+        # silently claiming the tree is read-only.
+        return True
+
+
+def _assess_holder_source_tree(package_root: Path | str) -> dict[str, Any]:
+    """Report whether the holder source tree is same-UID writable.
+
+    The memfd SHA-256 and seal are self-consistent only with the bytes read
+    from this tree; they are not a trusted anchor.  A prior same-UID run can
+    replace ``key_holder.py`` when the file or its containing package root is
+    writable, so record that condition explicitly.  Editable installs are not
+    refused: they proceed with degraded status and a stderr warning.
+    """
+    root = Path(package_root)
+    src_path = root / "key_holder.py"
+    writable_paths: list[str] = []
+    if _path_writable_by_current_uid(src_path):
+        writable_paths.append(str(src_path))
+    if _path_writable_by_current_uid(root, directory=True):
+        writable_paths.append(str(root))
+    degraded = bool(writable_paths)
+    return {
+        "degraded": degraded,
+        "status": "degraded" if degraded else "clean",
+        "writable_path": writable_paths[0] if writable_paths else None,
+        "writable_paths": writable_paths,
+        "source_path": str(src_path),
+        "package_root": str(root),
+    }
+
+
+def _holder_source_degradation_message(status: dict[str, Any] | None) -> str | None:
+    if not isinstance(status, dict) or not status.get("degraded"):
+        return None
+    writable_paths = status.get("writable_paths")
+    if isinstance(writable_paths, list) and writable_paths:
+        path = ", ".join(str(item) for item in writable_paths)
+    else:
+        path = str(status.get("writable_path") or "<unknown>")
+    return (
+        "warning: holder source degraded: install tree is writable by the "
+        f"current UID ({path}); a prior same-UID run could plant key_holder.py "
+        "and the self-consistent SHA-256/memfd seal does not cover the "
+        "writable tree"
+    )
+
+
+def _emit_holder_source_degradation(
+    status: dict[str, Any] | None, *, stream: Any = None
+) -> None:
+    message = _holder_source_degradation_message(status)
+    if not message:
+        return
+    target = sys.stderr if stream is None else stream
+    try:
+        target.write(message + "\n")
+        target.flush()
+    except Exception:  # noqa: BLE001 - warning must never abort holder spawn
+        pass
+
+
+def _holder_source_memfd() -> tuple[int, str]:
+    """Copy holder source bytes from the install tree into a sealed memfd.
+
+    The manager must never import the key_holder module (that would execute a
+    worker-writable module in a key-bearing process).  It reads only
+    ``Path(__file__).parent / "key_holder.py"``.  A same-UID writable file or
+    package root is self-consistent with any planted bytes, so callers surface
+    that as degraded status and a stderr warning instead of treating the memfd
+    hash as a trusted anchor; a package root inside a worker-writable run
+    worktree/repo is refused before this read.  The child still verifies the
+    SHA-256 before executing the bytes from an isolated stdlib-only interpreter.
+    """
+    src_path = _holder_source_path()
+    src = src_path.read_bytes()
+    digest = hashlib.sha256(src).hexdigest()
+    if not hasattr(os, "memfd_create"):
+        raise EnvError("sealed holder launch requires Linux memfd_create")
+    flags = int(getattr(os, "MFD_ALLOW_SEALING", 2))
+    fd = int(os.memfd_create("agentkit-key-holder", flags))
+    try:
+        view = memoryview(src)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            import fcntl
+        except ImportError as e:
+            raise EnvError("sealed holder memfd requires fcntl") from e
+        try:
+            # F_ADD_SEALS(1033) with SEAL|SHRINK|GROW|WRITE.
+            seal_result = fcntl.fcntl(fd, 1033, 1 | 2 | 4 | 8)
+        except (OSError, ValueError) as e:
+            raise EnvError(f"failed to seal holder memfd: {e}") from e
+        if seal_result != 0:
+            raise EnvError(
+                f"failed to seal holder memfd: F_ADD_SEALS returned {seal_result!r}"
+            )
+        os.set_inheritable(fd, True)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd, digest
+
+
 def _holder_command(
     *,
     upstream: str,
@@ -2110,32 +2377,43 @@ def _holder_command(
     wall_seconds: float,
     runs_dir: Path,
     run_id: str,
+    code_fd: int | None = None,
+    code_sha256: str | None = None,
 ) -> list[str]:
-    """Build the python -I -S holder command with only trusted sys.path entries."""
-    return st.isolated_python_command(
-        "agentkit.key_holder:main",
-        [
-            "--upstream",
-            str(upstream),
-            "--secret-fd",
-            str(secret_fd),
-            "--ready-fd",
-            str(ready_fd),
-            "--control-fd",
-            str(control_fd),
-            "--max-requests",
-            str(max_requests),
-            "--max-bytes",
-            str(max_bytes),
-            "--wall-seconds",
-            str(wall_seconds),
-            "--runs-dir",
-            str(runs_dir),
-            "--run-id",
-            run_id,
-        ],
-        include_site_packages=False,
-    )
+    """Build a stdlib-only, isolated holder command.
+
+    The holder code is read from an inherited sealed memfd (or a verified
+    source hash) and executed with ``-I -S -B``.  No repo, vendor, cwd, site,
+    ``.pth`` or ``__pycache__`` path is placed on the holder's ``sys.path``.
+    """
+    return [
+        os.path.realpath(sys.executable),
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        _HOLDER_BOOTSTRAP,
+        str(-1 if code_fd is None else int(code_fd)),
+        str(code_sha256 or ""),
+        "--upstream",
+        str(upstream),
+        "--secret-fd",
+        str(secret_fd),
+        "--ready-fd",
+        str(ready_fd),
+        "--control-fd",
+        str(control_fd),
+        "--max-requests",
+        str(max_requests),
+        "--max-bytes",
+        str(max_bytes),
+        "--wall-seconds",
+        str(wall_seconds),
+        "--runs-dir",
+        str(runs_dir),
+        "--run-id",
+        run_id,
+    ]
 
 
 def _holder_restart_refused(run_dir: Path) -> bool:
@@ -2170,11 +2448,19 @@ def _record_holder_meta(run_dir: Path, info: dict) -> None:
 
 def _record_holder_status(store: RunStore, run_id: str, info: dict) -> None:
     run_dir = store.run_dir(run_id)
+    mode = info.get("key_mode")
+    if mode not in (KEY_MODE_HOLDER, KEY_MODE_HOLDER_VIA_SUPERVISOR):
+        mode = KEY_MODE_HOLDER
     fields = {
-        "key_mode": KEY_MODE_HOLDER,
+        "key_mode": mode,
         "holder_pid": info.get("pid"),
         "holder_port": info.get("port"),
         "holder_url": info.get("base_url"),
+        "holder_source_status": info.get("holder_source_status"),
+        "holder_source_degraded": bool(info.get("holder_source_degraded")),
+        "holder_source_writable_path": info.get("holder_source_writable_path"),
+        "holder_source_writable_paths": info.get("holder_source_writable_paths"),
+        "holder_source_warning": info.get("holder_source_warning"),
     }
     try:
         with run_lock(run_dir):
@@ -2324,6 +2610,82 @@ def _read_ready_pipe(fd: int, timeout: float = 5.0) -> dict:
     return data
 
 
+def _holder_sys_path_entry_allowed(entry: object) -> bool:
+    if not isinstance(entry, str) or not entry or not os.path.isabs(entry):
+        return False
+    try:
+        resolved = os.path.realpath(entry)
+    except (OSError, ValueError):
+        return False
+    base_prefix = os.path.realpath(sys.base_prefix)
+    repo_root = os.path.realpath(str(Path(__file__).resolve().parents[1]))
+    lowered_parts = {part.lower() for part in Path(resolved).parts}
+    if lowered_parts & {"vendor", "worktree", "worktrees"}:
+        return False
+    if resolved == repo_root or resolved.startswith(repo_root + os.sep):
+        return False
+    if resolved == base_prefix or resolved.startswith(base_prefix + os.sep):
+        return True
+    return False
+
+
+def _holder_tracer_pid(pid: int) -> int | None:
+    try:
+        with open(
+            f"/proc/{int(pid)}/status", "r", encoding="ascii", errors="replace"
+        ) as fh:
+            for line in fh:
+                if line.startswith("TracerPid:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _validate_holder_ready(ready: dict, holder_pid: int) -> None:
+    if ready.get("ready") != "HOLDER_READY" or ready.get("sealed") is not True:
+        raise EnvError(
+            "key holder did not complete its seal handshake before startup"
+        )
+    sys_path = ready.get("sys_path")
+    if (
+        not isinstance(sys_path, list)
+        or not sys_path
+        or not all(_holder_sys_path_entry_allowed(entry) for entry in sys_path)
+    ):
+        raise EnvError("key holder sys.path is not stdlib-only")
+    tracer_pid = _holder_tracer_pid(holder_pid)
+    if tracer_pid != 0:
+        raise EnvError(f"key holder is traced (TracerPid={tracer_pid!r})")
+
+
+def _holder_supervisor_spec(store: RunStore, api_key: str | None) -> dict:
+    """Describe the terminal supervisor subprocess for stdlib-only holder code."""
+    allowed = bool(st.key_handoff_allowed())
+    refused = bool(api_key) and not allowed
+    cmd = st.isolated_python_command(
+        "agentkit.cli:main",
+        ["supervise", "--once", "--runs-dir", str(store.runs_dir)],
+    )
+    try:
+        env = duty._supervisor_subprocess_env(None, home_parent=store.runs_dir)
+    except Exception:  # noqa: BLE001 - best effort; holder hook is non-critical
+        env = st.worker_env(
+            os.environ,
+            home_parent=store.runs_dir,
+            home_prefix=".supervisor-home-",
+        )
+    proxy_credentials = st.proxy_credentials()
+    proxy_credentials.update(st.get_process_proxy_credentials())
+    return {
+        "cmd": cmd,
+        "env": env,
+        "key_handoff_allowed": allowed,
+        "key_handoff_refused": refused,
+        "proxy_credentials": proxy_credentials,
+    }
+
+
 def _spawn_holder(
     store: RunStore,
     run_id: str,
@@ -2331,15 +2693,40 @@ def _spawn_holder(
     api_key: str,
     upstream: str,
     brief: dict,
+    caller_token: str | None = None,
+    pinned_model: str | None = None,
+    max_tokens_cap: int | None = None,
+    key_via_supervisor: bool = False,
 ) -> tuple[subprocess.Popen, dict, int]:
-    """Start the sibling holder before the worker and return its control pipe."""
-    from . import key_holder
+    """Start the sibling holder before the worker and return its control pipe.
 
+    K1 two-stage handshake: the secret pipe starts EMPTY; the holder seals
+    itself, verifies TracerPid, starts listening, and writes HOLDER_READY; only
+    then does the manager write the credential into the pipe.
+    """
     run_dir = store.run_dir(run_id)
+    trust_brief = dict(brief) if isinstance(brief, dict) else {}
+    try:
+        persisted_brief = read_json(run_dir / "brief.json")
+    except Exception:  # noqa: BLE001 - trust check must remain fail-closed
+        persisted_brief = None
+    if isinstance(persisted_brief, dict):
+        for name in ("worktree", "repo"):
+            if not trust_brief.get(name):
+                trust_brief[name] = persisted_brief.get(name)
+    if _holder_package_root_inside_worker_writable(store, run_id, trust_brief):
+        raise EnvError(
+            "refusing key holder: package install tree is inside the "
+            "worker-writable run worktree/repo"
+        )
     if _holder_restart_refused(run_dir):
         raise EnvError(
             "refusing to restart the key holder after this run's worker has started"
         )
+    holder_source_status = _assess_holder_source_tree(_holder_source_path().parent)
+    _emit_holder_source_degradation(holder_source_status)
+    if not caller_token:
+        caller_token = "agentkit-holder-" + secrets.token_urlsafe(32)
     raw_proxies: dict[str, str] = {}
     for name in st.PROXY_ENV_NAMES:
         if name in ("NO_PROXY", "no_proxy"):
@@ -2347,41 +2734,57 @@ def _spawn_holder(
         value = os.environ.get(name)
         if isinstance(value, str) and value:
             raw_proxies[name] = value
+    # A supervisor spawned through the holder receives a sanitized environment;
+    # authenticated proxy credentials arrive over a private pipe and live in
+    # process memory.  Overlay them here so the next holder is not keyless at
+    # the proxy (which surfaced as an upstream 502).
+    for name, value in st.get_process_proxy_credentials().items():
+        if name in st.PROXY_ENV_NAMES and isinstance(value, str) and value:
+            raw_proxies[name] = value
+
+    step_limit = brief.get("step_limit") if isinstance(brief, dict) else None
+    try:
+        step_limit_i = int(step_limit or DEFAULT_STEP_LIMIT)
+    except (TypeError, ValueError, OverflowError):
+        step_limit_i = DEFAULT_STEP_LIMIT
+    max_requests = max(32, step_limit_i * 2 + 16)
+    wall_s = brief.get("wall_limit_s") if isinstance(brief, dict) else None
+    try:
+        wall_seconds = max(5.0, float(wall_s or DEFAULT_WALL_MINUTES * 60.0) + 30.0)
+    except (TypeError, ValueError, OverflowError):
+        wall_seconds = max(5.0, DEFAULT_WALL_MINUTES * 60.0 + 30.0)
+
     secret_payload = json.dumps(
-        {"api_key": api_key, "proxies": raw_proxies},
+        {
+            "api_key": api_key,
+            "holder_token": caller_token,
+            "proxies": raw_proxies,
+            "pinned_model": pinned_model,
+            "max_tokens_cap": max_tokens_cap,
+            "supervisor": _holder_supervisor_spec(store, api_key),
+        },
         separators=(",", ":"),
-    )
-    secret_fd = st.make_secret_pipe(secret_payload)
-    if secret_fd is None:
-        raise EnvError("cannot create key-holder secret pipe")
+    ).encode("utf-8")
+
+    code_fd, code_sha = _holder_source_memfd()
+    secret_r, secret_w = os.pipe()
     ready_r, ready_w = os.pipe()
     ctrl_r, ctrl_w = os.pipe()
+    proc: subprocess.Popen | None = None
     try:
-        # Parent-constructed minimal env: no manager HOME/XDG inheritance, no
-        # worker proxy/CA variables, no PYTHON* variables and no AGENTKIT_*.
-        # Upstream proxy credentials travel only over the private secret pipe.
         holder_env = _holder_env(run_dir)
-        step_limit = brief.get("step_limit") if isinstance(brief, dict) else None
-        try:
-            step_limit_i = int(step_limit or DEFAULT_STEP_LIMIT)
-        except (TypeError, ValueError, OverflowError):
-            step_limit_i = DEFAULT_STEP_LIMIT
-        max_requests = max(32, step_limit_i * 2 + 16)
-        wall_s = brief.get("wall_limit_s") if isinstance(brief, dict) else None
-        try:
-            wall_seconds = max(5.0, float(wall_s or DEFAULT_WALL_MINUTES * 60.0) + 30.0)
-        except (TypeError, ValueError, OverflowError):
-            wall_seconds = max(5.0, DEFAULT_WALL_MINUTES * 60.0 + 30.0)
         holder_cmd = _holder_command(
             upstream=str(upstream),
-            secret_fd=secret_fd,
+            secret_fd=secret_r,
             ready_fd=ready_w,
             control_fd=ctrl_r,
             max_requests=max_requests,
-            max_bytes=key_holder.DEFAULT_MAX_BYTES,
+            max_bytes=_HOLDER_DEFAULT_MAX_BYTES,
             wall_seconds=wall_seconds,
             runs_dir=store.runs_dir,
             run_id=run_id,
+            code_fd=code_fd,
+            code_sha256=code_sha,
         )
         try:
             proc = _spawn_detached(
@@ -2389,10 +2792,10 @@ def _spawn_holder(
                 "/",
                 holder_env,
                 run_dir / "holder.log",
-                pass_fds=(secret_fd, ready_w, ctrl_r),
+                pass_fds=(code_fd, secret_r, ready_w, ctrl_r),
             )
         finally:
-            for fd in (secret_fd, ready_w, ctrl_r):
+            for fd in (code_fd, secret_r, ready_w, ctrl_r):
                 try:
                     os.close(fd)
                 except OSError:
@@ -2401,17 +2804,51 @@ def _spawn_holder(
             ready = _read_ready_pipe(ready_r)
         except BaseException:
             _terminate_holder_process(proc)
+            raise
+        try:
+            _validate_holder_ready(ready, proc.pid)
+        except BaseException:
+            _terminate_holder_process(proc)
             try:
-                os.close(ctrl_w)
+                os.close(secret_w)
             except OSError:
                 pass
+            secret_w = -1
             raise
+        # HOLDER_READY was sent only after the holder sealed and checked
+        # TracerPid.  Now, and only now, send the credential over the pipe.
+        view = memoryview(secret_payload)
+        while view:
+            written = os.write(secret_w, view)
+            view = view[written:]
+        try:
+            os.close(secret_w)
+        except OSError:
+            pass
+        secret_w = -1
         info = {
             "pid": proc.pid,
             "pid_start_time": st.process_start_time(proc.pid),
             "port": int(ready["port"]),
             "base_url": str(ready.get("base_url") or f"http://127.0.0.1:{ready['port']}"),
-            "key_mode": "holder",
+            "key_mode": (
+                KEY_MODE_HOLDER_VIA_SUPERVISOR
+                if key_via_supervisor
+                else KEY_MODE_HOLDER
+            ),
+            "ready": str(ready.get("ready") or ""),
+            "sealed": bool(ready.get("sealed")),
+            "sys_path": list(ready.get("sys_path") or []),
+            "holder_code_origin": str(ready.get("holder_code_origin") or ""),
+            "holder_source_status": holder_source_status["status"],
+            "holder_source_degraded": bool(holder_source_status["degraded"]),
+            "holder_source_writable_path": holder_source_status["writable_path"],
+            "holder_source_writable_paths": list(
+                holder_source_status["writable_paths"]
+            ),
+            "holder_source_warning": _holder_source_degradation_message(
+                holder_source_status
+            ),
         }
         _record_holder_meta(run_dir, info)
         _record_holder_status(store, run_id, info)
@@ -2421,10 +2858,17 @@ def _spawn_holder(
             os.close(ready_r)
         except OSError:
             pass
+        if secret_w >= 0:
+            try:
+                os.close(secret_w)
+            except OSError:
+                pass
         try:
             os.close(ctrl_w)
         except OSError:
             pass
+        if proc is not None:
+            _terminate_holder_process(proc)
         raise
 
 
@@ -2496,7 +2940,10 @@ def worker_main(
 
     # Authoritative mode comes from the manager-written status file, never
     # from an environment spelling that a caller might smuggle in.
-    holder_mode = status_snapshot.get("key_mode") == "holder"
+    holder_mode = status_snapshot.get("key_mode") in (
+        KEY_MODE_HOLDER,
+        KEY_MODE_HOLDER_VIA_SUPERVISOR,
+    )
     _WORKER_HOLDER_MODE = holder_mode
     # In holder mode the worker has no real credential: the dummy key is a
     # placeholder replaced by the holder on the upstream leg.  Preserve the
@@ -2507,11 +2954,8 @@ def worker_main(
         st.clear_process_api_key()
         env_snapshot = st.sanitize_child_env(os.environ)
         model_env = st.model_client_env(env_snapshot, proxy_credentials)
-        try:
-            from .key_holder import HOLDER_DUMMY_KEY
-        except Exception:  # noqa: BLE001
-            HOLDER_DUMMY_KEY = "agentkit-holder-dummy"
-        model_env["AGENTKIT_API_KEY"] = HOLDER_DUMMY_KEY
+        holder_caller = os.environ.get("AGENTKIT_HOLDER_CALLER") or ""
+        model_env["AGENTKIT_API_KEY"] = holder_caller or _HOLDER_DUMMY_KEY
     else:
         # The API key arrives over a private pipe fd (never via env), is held
         # only in process memory, and is closed before any bash child can run.
@@ -3515,6 +3959,7 @@ def _spawn_worker(
     *,
     api_key: str | None,
     insecure_key_in_worker: bool = False,
+    key_via_supervisor: bool = False,
 ) -> subprocess.Popen:
     """Spawn a worker with a clean whitelisted env.
 
@@ -3577,8 +4022,6 @@ def _spawn_worker(
         _record_insecure_key_status(store, run_id)
         env.pop("AGENTKIT_KEY_MODE", None)
     if holder_mode and api_key:
-        from .key_holder import HOLDER_DUMMY_KEY
-
         if _holder_restart_refused(store.run_dir(run_id)):
             raise EnvError(
                 "refusing to restart the key holder after this run's worker has started"
@@ -3587,15 +4030,25 @@ def _spawn_worker(
         # the restart guard above prevents replacing a live started holder.
         _terminate_holder(store.run_dir(run_id))
         upstream = st.sanitize_api_base(upstream)
+        holder_token = "agentkit-holder-" + secrets.token_urlsafe(32)
+        if isinstance(brief.get("max_tokens"), int) and not isinstance(brief.get("max_tokens"), bool):
+            max_tokens_cap = max(1, int(brief["max_tokens"]))
+        else:
+            max_tokens_cap = None
         holder_proc, holder_info, ctrl_w = _spawn_holder(
             store,
             run_id,
             api_key=api_key,
             upstream=upstream,
             brief=brief,
+            caller_token=holder_token,
+            pinned_model=model_name or None,
+            max_tokens_cap=max_tokens_cap,
+            key_via_supervisor=key_via_supervisor,
         )
         env["AGENTKIT_API_BASE"] = str(holder_info["base_url"])
-        env["AGENTKIT_API_KEY"] = HOLDER_DUMMY_KEY
+        env["AGENTKIT_API_KEY"] = holder_token
+        env["AGENTKIT_HOLDER_CALLER"] = holder_token
         env["AGENTKIT_KEY_MODE"] = KEY_MODE_HOLDER
         _ensure_loopback_no_proxy(env)
     else:
@@ -3801,6 +4254,7 @@ def _ensure_worker_started(
     api_key: str | None,
     status: dict | None = None,
     insecure_key_in_worker: bool = False,
+    key_via_supervisor: bool = False,
 ) -> dict:
     """Ensure a complete registered run has exactly one live worker.
 
@@ -3884,6 +4338,7 @@ def _ensure_worker_started(
                 run_id,
                 api_key=api_key,
                 insecure_key_in_worker=insecure_key_in_worker,
+                key_via_supervisor=key_via_supervisor,
             )
         except BaseException:
             # Leave the run registered for a later recovery attempt, but clear
@@ -3959,6 +4414,7 @@ def resume_registered_runs(
     *,
     api_key: str | None = None,
     insecure_key_in_worker: bool = False,
+    key_via_supervisor: bool = False,
 ) -> list[str]:
     """Resume every complete registered-but-never-started run whose creator died.
 
@@ -3990,6 +4446,7 @@ def resume_registered_runs(
                 api_key=api_key,
                 status=status,
                 insecure_key_in_worker=insecure_key_in_worker,
+                key_via_supervisor=key_via_supervisor,
             )
         except Exception:  # noqa: BLE001 - one bad run must not wedge others
             continue
@@ -4071,6 +4528,7 @@ def start_run(
     sealed_source_queue: str | None = None,
     insecure_key_in_worker: bool = False,
     strict_isolation: bool = False,
+    key_via_supervisor: bool = False,
 ) -> tuple[dict, int]:
     """Create run + worktree, launch detached worker/guardian; returns (json, exit_code).
 
@@ -4322,6 +4780,7 @@ def start_run(
                 api_key=api_key,
                 status=status,
                 insecure_key_in_worker=insecure_key_in_worker,
+                key_via_supervisor=key_via_supervisor,
             )
         except EnvError:
             if not committed:

@@ -280,8 +280,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sv.add_argument("--runs-dir", default=None)
     sv.add_argument("--inbox", default=None, help="escalation card dir (default <runs_dir>/inbox)")
-    # Private inherited pipe fd carrying the API key (never an env var/argv value).
+    # Private inherited pipe fds (never an env var/argv value): the key is
+    # written only after the child signals sealed-ready on --sealed-ready-fd.
     sv.add_argument("--api-key-fd", dest="api_key_fd", type=_secret_fd_arg, default=None, help=argparse.SUPPRESS)
+    sv.add_argument("--sealed-ready-fd", dest="sealed_ready_fd", type=_secret_fd_arg, default=None, help=argparse.SUPPRESS)
+    sv.add_argument("--proxy-fd", dest="proxy_fd", type=_secret_fd_arg, default=None, help=argparse.SUPPRESS)
 
     ib = sub.add_parser("inbox", help="drain escalation cards")
     isub = ib.add_subparsers(dest="inbox_cmd")
@@ -516,7 +519,7 @@ def cmd_run_list(ns) -> int:
     return OK
 
 
-def _supervise_clean_intermediate(ns, store: RunStore) -> int:
+def _supervise_clean_intermediate(ns, store: RunStore) -> int | None:
     """Replace this CLI process with a clean, isolated ``supervise --once``.
 
     Issue #63: ``os.execve`` avoids a key-holding parent above sealed checks.
@@ -524,12 +527,30 @@ def _supervise_clean_intermediate(ns, store: RunStore) -> int:
     explicit sys.path, never inheriting PYTHONPATH/cwd/sitecustomize from a
     worker-writable directory; and the key is only passed over a private fd
     when key_handoff_allowed() permits it (true isolation or explicit opt-in).
+
+    Issue #112 M4: a pre-filled secret pipe before ``execve`` would reopen the
+    same pre-seal fd window as K1.  When this process already legitimately
+    holds an allowed key (sealed, dumpable=0), scrub the environment in place
+    and continue in the same sealed process instead of exec'ing with a
+    pre-filled fd.  Keyless/refused paths still exec cleanly with no fd.
     """
     key = (
         st.get_process_api_key()
         or os.environ.get("AGENTKIT_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
     )
+    if key and st.key_handoff_allowed():
+        clean_env = st.worker_env(
+            home_parent=store.runs_dir,
+            home_prefix=".supervisor-home-",
+        )
+        os.environ.clear()
+        os.environ.update(clean_env)
+        try:
+            os.chdir("/")
+        except OSError:
+            pass
+        return None
     refused = bool(key) and not st.key_handoff_allowed()
     if not st.key_handoff_allowed():
         st.clear_process_api_key()
@@ -545,13 +566,6 @@ def _supervise_clean_intermediate(ns, store: RunStore) -> int:
     if getattr(ns, "insecure_key_in_worker", False):
         args.append("--insecure-key-in-worker")
     cmd = st.isolated_python_command("agentkit.cli:main", args)
-    read_fd = st.make_secret_pipe(key) if key else None
-    if read_fd is not None:
-        try:
-            os.set_inheritable(read_fd, True)
-        except OSError:
-            pass
-        cmd += ["--api-key-fd", str(read_fd)]
     env = st.worker_env(
         home_parent=store.runs_dir,
         home_prefix=".supervisor-home-",
@@ -583,12 +597,41 @@ def cmd_supervise(ns) -> int:
     if getattr(ns, "allow_unisolated_key", False):
         os.environ[st.UNISOLATED_KEY_OPT_IN_ENV] = "1"
     fd = getattr(ns, "api_key_fd", None)
-    if fd is not None:
-        # Harden before validation/read even when main() is invoked in-process
-        # rather than through the isolated package-import bootstrap.
-        st.disable_dumpable()
+    ready_fd = getattr(ns, "sealed_ready_fd", None)
+    proxy_fd = getattr(ns, "proxy_fd", None)
     if fd is not None and not st.secret_fd_ready(fd):
         raise UsageError("--api-key-fd must be an open inherited pipe fd >= 3")
+    if ready_fd is not None and not st.writable_pipe_fd_ready(ready_fd):
+        raise UsageError("--sealed-ready-fd must be an open inherited writable pipe fd >= 3")
+    if proxy_fd is not None and not st.secret_fd_ready(proxy_fd):
+        raise UsageError("--proxy-fd must be an open inherited pipe fd >= 3")
+    if fd is not None or ready_fd is not None or proxy_fd is not None:
+        # Seal and verify before signalling ready or reading any secret fd.
+        if not supervisor.seal_supervisor_for_key_handoff():
+            for target in (fd, ready_fd, proxy_fd):
+                if target is not None:
+                    try:
+                        os.close(target)
+                    except OSError:
+                        pass
+            raise EnvError(
+                "supervisor could not seal (dumpable=0, TracerPid=0) before key handoff"
+            )
+    if ready_fd is not None:
+        try:
+            os.write(ready_fd, supervisor.SUPERVISOR_READY_MARKER)
+        except OSError as e:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise EnvError("supervisor could not signal sealed-ready") from e
+        finally:
+            try:
+                os.close(ready_fd)
+            except OSError:
+                pass
     env_key_present = bool(
         os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
     )
@@ -603,15 +646,22 @@ def cmd_supervise(ns) -> int:
             pass
         fd = None
     api_key = st.read_secret_fd(fd)
+    if proxy_fd is not None:
+        proxy_creds = st.read_proxy_credentials_fd(proxy_fd)
+        if proxy_creds:
+            st.set_process_proxy_credentials(proxy_creds)
     if api_key:
         st.set_process_api_key(api_key)
     elif not st.key_handoff_allowed():
         st.clear_process_api_key()
     store = _store(ns)
     if not api_key and st.env_needs_scrub():
-        # This process still carries credentials (or non-whitelisted env);
-        # replace it with a clean-env supervisor before any sealed check runs.
-        return _supervise_clean_intermediate(ns, store)
+        # This process still carries credentials (or non-whitelisted env).
+        # M4: if an allowed key is already held, scrub in place and continue
+        # sealed; otherwise exec a clean keyless supervisor (no secret window).
+        clean_rc = _supervise_clean_intermediate(ns, store)
+        if clean_rc is not None:
+            return clean_rc
     refusal = bool(refused or getattr(ns, "key_handoff_refused", False))
     out, rc = supervisor.supervise_once(
         store,
@@ -699,24 +749,75 @@ def cmd_accept_gate(ns) -> int:
 
 def cmd_doctor(ns) -> int:
     runs_dir = getattr(ns, "runs_dir", None) or getattr(ns, "root_runs_dir", None)
-    report = doctor_mod.run_doctor(runs_dir)
+    report = doctor_mod.run_doctor(
+        runs_dir, env=getattr(ns, "_doctor_env_snapshot", None)
+    )
     emit(report)
     return OK if report.get("ok") else FAILED
 
 
+def _command_needs_api_key(ns) -> bool:
+    """True only for commands that may legitimately start a keyed run."""
+    if getattr(ns, "version", False):
+        return False
+    if ns.cmd == "supervise":
+        return True
+    return ns.cmd == "run" and getattr(ns, "run_cmd", None) == "start"
+
+
+def _command_is_keyless(ns) -> bool:
+    """Commands that never read or hold the API key.
+
+    ``run cancel`` is keyless but mutating, so "keyless" is the honest
+    category name; it is not a read-only command.
+    """
+    return not _command_needs_api_key(ns)
+
+
+def _scrub_inherited_key_env() -> None:
+    """Remove inherited credential variables so no child or /proc sees them."""
+    for name in list(os.environ):
+        if name in ("AGENTKIT_API_KEY", "OPENAI_API_KEY") or st.is_secret_env_name(name):
+            os.environ.pop(name, None)
+
+
+def _doctor_env_snapshot() -> dict[str, str]:
+    """Presence-only env view for ``doctor`` captured before key scrubbing.
+
+    The API-key value is replaced by a non-secret sentinel: doctor reports only
+    whether required names are set and must never retain or print the key.
+    """
+    snapshot: dict[str, str] = {}
+    for name in ("AGENTKIT_MODEL", "AGENTKIT_API_BASE", "AGENTKIT_API_KEY"):
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        if name == "AGENTKIT_API_KEY" and value.strip():
+            snapshot[name] = "<set>"
+        else:
+            snapshot[name] = value
+    return snapshot
+
+
 def main(argv: list[str] | None = None) -> int:
-    # First thing: disable same-UID /proc access before parsing or dispatching.
-    # (agentkit/__init__.py also does a lighter check at package import, before
-    # the heavier CLI modules load.)
-    if not st.get_process_api_key():
-        st.set_process_api_key(
-            os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        )
-    st.harden_if_credentials()
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     try:
         ns = parser.parse_args(argv)
+        # K3: every CLI command seals itself (dumpable=0 when credentials are
+        # inherited) BEFORE any env API-key value is read into a process key.
+        # A keyless command must not leave inherited key variables in the
+        # environment its children receive.
+        st.harden_if_credentials()
+        if _command_needs_api_key(ns):
+            if not st.get_process_api_key():
+                st.set_process_api_key(
+                    os.environ.get("AGENTKIT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+                )
+        elif _command_is_keyless(ns):
+            if ns.cmd == "doctor":
+                ns._doctor_env_snapshot = _doctor_env_snapshot()
+            _scrub_inherited_key_env()
         if ns.version:
             if ns.cmd is not None:
                 raise UsageError("--version cannot be combined with a command")

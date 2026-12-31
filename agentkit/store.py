@@ -1051,6 +1051,7 @@ WORKER_ENV_ALLOWLIST = tuple(
             "AGENTKIT_MODEL_CLIENT",
             "AGENTKIT_API_BASE",
             "AGENTKIT_CONTEXT_WINDOW",
+            "AGENTKIT_HOLDER_CALLER",
             "AGENTKIT_STUB_TRANSCRIPT",
             "AGENTKIT_DOCKER_EXECUTABLE",
             "AGENTKIT_DOCKER_IMAGE",
@@ -1358,6 +1359,36 @@ def clear_process_api_key() -> None:
     _PROCESS_API_KEY = None
 
 
+# Authenticated proxy credentials handed to a keyed supervisor over a private
+# pipe and needed by holders that supervisor spawns for retries/queued runs.
+# They are process-scoped and never exported into a child environment.
+_PROCESS_PROXY_CREDENTIALS: dict[str, str] | None = None
+
+
+def set_process_proxy_credentials(creds: dict | None) -> None:
+    global _PROCESS_PROXY_CREDENTIALS
+    clean: dict[str, str] = {}
+    if isinstance(creds, dict):
+        for name, value in creds.items():
+            if (
+                isinstance(name, str)
+                and name in PROXY_ENV_NAMES
+                and isinstance(value, str)
+                and value
+            ):
+                clean[name] = value
+    _PROCESS_PROXY_CREDENTIALS = clean or None
+
+
+def get_process_proxy_credentials() -> dict[str, str]:
+    return dict(_PROCESS_PROXY_CREDENTIALS or {})
+
+
+def clear_process_proxy_credentials() -> None:
+    global _PROCESS_PROXY_CREDENTIALS
+    _PROCESS_PROXY_CREDENTIALS = None
+
+
 def harden_if_credentials() -> bool:
     """Set dumpable=0 when this process has any credential in env/memory."""
     has = bool(_PROCESS_API_KEY_BUF)
@@ -1408,6 +1439,22 @@ def secret_fd_ready(fd: int | None) -> bool:
         return False
     # A write end would block or fail on read; the contract is a read pipe.
     return (flags & os.O_ACCMODE) != os.O_WRONLY
+
+
+def writable_pipe_fd_ready(fd: int | None) -> bool:
+    """True when *fd* is a valid inherited writable pipe end >= 3."""
+    if isinstance(fd, bool) or not isinstance(fd, int):
+        return False
+    if fd < 3 or fd > 2_147_483_647:
+        return False
+    try:
+        mode = os.fstat(fd).st_mode
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    except (OSError, OverflowError, ValueError):
+        return False
+    if not stat.S_ISFIFO(mode):
+        return False
+    return (flags & os.O_ACCMODE) != os.O_RDONLY
 
 
 def read_secret_fd(fd: int | None) -> str | None:
@@ -1706,6 +1753,20 @@ def _site_package_dirs() -> list[str]:
     return out
 
 
+# Absent-on-Linux stdlib names that a worker could otherwise plant under the
+# package root or vendor/ and have imported by a key-bearing Python subprocess.
+# The isolated bootstrap pre-seeds these as ``sys.modules[name] = None`` before
+# any package/vendor path or import, so such plants can never shadow them.
+_ABSENT_ON_LINUX_STDLIB_NAMES = (
+    "winreg",
+    "_winapi",
+    "_wmi",
+    "msvcrt",
+    "_scproxy",
+    "nt",
+)
+
+
 def isolated_python_command(
     entry: str,
     args: list[str] | tuple[str, ...] = (),
@@ -1737,6 +1798,10 @@ def isolated_python_command(
             paths.append(str(path))
     boot = (
         "import sys\n"
+        f"_shadowed = {_ABSENT_ON_LINUX_STDLIB_NAMES!r}\n"
+        "if sys.platform.startswith('linux'):\n"
+        "    for _shadow_name in _shadowed:\n"
+        "        sys.modules[_shadow_name] = None\n"
         "if any(a in ('--api-key-fd', '--model-proxy-fd') or a.startswith("
         "('--api-key-fd=', '--model-proxy-fd=')) for a in sys.argv):\n"
         "    try:\n"
@@ -1887,13 +1952,29 @@ def probe_sandbox(force: bool = False) -> dict:
     )
     separate_uid = False
     if bwrap_ok:
-        # bubblewrap can confine the filesystem and create user/PID namespaces,
-        # but unprivileged bwrap keeps the caller's host kuid.  The 'proc'
-        # field records whether a fresh procfs could be mounted (false here
-        # often means the host /proc stays visible inside the sandbox).
+        # Bubblewrap can confine the filesystem and create user/IPC/UTS
+        # namespaces, but unprivileged bwrap keeps the caller's host kuid.
+        # Its PID/proc namespaces are deliberately not used (issue #117).
+        # The ``bwrap_proc_mount`` field records raw probe capability only.
         route = "bubblewrap"
     else:
         route = "none"
+    proc_mount = bool(bwrap_ok and bwrap_proc)
+    # Never enter a PID/proc namespace: worker commands and their descendants
+    # must keep host-visible PIDs so timeout, cancel, and finalize can
+    # identify, signal, and verify the bwrap process and every child from the
+    # manager side (issue #117).  A bwrap PID namespace makes descendants
+    # report namespace-local PIDs and reparent orphans to the in-sandbox
+    # PID 1, which breaks host-PID kill identity and the post-finalize sweep.
+    pid_namespace = False
+    degraded = bool(bwrap_ok)
+    degraded_reason = (
+        "pid-namespace-unavailable: bwrap PID/proc namespace isolation is "
+        "intentionally disabled so child PIDs stay host-visible and killable; "
+        "host PID namespace/procfs retained; dumpable=0 seal remains active"
+        if degraded
+        else ""
+    )
     result = {
         "unprivileged_userns": bool(userns_ok),
         "unprivileged_userns_detail": userns_detail,
@@ -1901,6 +1982,9 @@ def probe_sandbox(force: bool = False) -> dict:
         "bwrap_version": bwrap_version,
         "bwrap_basic": bool(bwrap_ok),
         "bwrap_proc_mount": bool(bwrap_proc),
+        "pid_namespace": pid_namespace,
+        "sandbox_degraded": degraded,
+        "degraded_reason": degraded_reason,
         "nsjail": nsjail_path or "",
         "separate_uid": bool(separate_uid),
         "separate_uid_capable": bool(separate_uid_capable),
@@ -1984,13 +2068,20 @@ def sandbox_command(
 ) -> list[str]:
     """Wrap *cmd* in unprivileged bubblewrap when the measured probe works.
 
-    The wrapper keeps the host PID namespace (so ``/proc/self`` and tests that
-    inspect ``/proc/<ppid>/environ`` behave normally), does not pretend to
-    change the host UID, makes ``/`` read-only, grants read-write only to the
-    listed run worktree/tmp paths (deduplicating nested paths), and re-mounts
-    source/package paths read-only only when they would otherwise inherit a
-    writable parent mount (e.g. a checkout under /tmp).  If bwrap is absent or
-    the probe failed, the original command is returned unchanged.
+    The wrapper intentionally keeps the host PID namespace and host procfs even
+    when bwrap could mount a fresh procfs.  A PID namespace makes commands
+    report namespace-local PIDs and reparent orphans to an in-sandbox PID 1,
+    which breaks timeout/cancel/finalize process-group and descendant kill
+    semantics (issue #117).  :func:`sandbox_status` and the doctor report surface
+    this as an explicit ``pid-namespace-unavailable`` degradation rather than
+    silently claiming PID isolation.
+
+    It does not pretend to change the host UID, makes ``/`` read-only, grants
+    read-write only to the listed run worktree/tmp paths (deduplicating nested
+    paths), and re-mounts source/package paths read-only only when they would
+    otherwise inherit a writable parent mount (e.g. a checkout under /tmp).
+    If bwrap is absent or the probe failed, the original command is returned
+    unchanged.
     """
     base = [str(x) for x in cmd]
     try:
@@ -2005,10 +2096,13 @@ def sandbox_command(
         "--unshare-user",
         "--unshare-ipc",
         "--unshare-uts",
-        # Deliberately no --die-with-parent and no --new-session: callers
-        # already put the sandbox process in its own session, and timeout
-        # cleanup must be able to SIGKILL the sandbox + child as one process
-        # group.  The sealed-check bridge has its own parent-death pipe.
+        # Deliberately no --unshare-pid / --proc (issue #117): host PIDs must
+        # stay visible so timeout/cancel/finalize can identify, kill, and
+        # verify the bwrap process itself and all of its descendants.  Also no
+        # --die-with-parent/--new-session: callers put bwrap in its own
+        # session and timeout cleanup kills that bwrap process group plus the
+        # descendant tree.  The sealed-check bridge has its own parent-death
+        # pipe.
         "--ro-bind",
         "/",
         "/",
@@ -2058,6 +2152,54 @@ def isolation_route() -> str:
         return str(probe_sandbox().get("route") or "none")
     except Exception:  # noqa: BLE001
         return "none"
+
+
+def sandbox_status() -> dict:
+    """Report the measured sandbox route and honest PID-namespace degradation.
+
+    ``pid_namespace`` is always false: agentkit intentionally keeps the host
+    PID namespace/procfs even when bwrap could create one, so timeout, cancel,
+    and finalize can identify and SIGKILL the bwrap process and its descendants
+    by host PID (issue #117).  When bwrap is usable this is surfaced as an
+    explicit ``degraded`` marker whose reason starts with
+    ``pid-namespace-unavailable``.  The holder's PR_SET_DUMPABLE=0 seal remains
+    the memory protection in that mode.
+    """
+    try:
+        probe = probe_sandbox()
+    except Exception as exc:  # noqa: BLE001 - diagnostics must degrade
+        return {
+            "route": "none",
+            "bwrap": "",
+            "bwrap_basic": False,
+            "bwrap_proc_mount": False,
+            "pid_namespace": False,
+            "degraded": True,
+            "degraded_reason": f"sandbox-probe-failed: {exc}",
+        }
+    bwrap = str(probe.get("bwrap") or "")
+    bwrap_basic = bool(probe.get("bwrap_basic"))
+    proc_mount = bool(probe.get("bwrap_proc_mount"))
+    usable = bool(bwrap and bwrap_basic)
+    pid_namespace = False
+    degraded = bool(usable)
+    if degraded:
+        reason = (
+            "pid-namespace-unavailable: bwrap PID/proc namespace isolation is "
+            "intentionally disabled so child PIDs stay host-visible and killable; "
+            "host PID namespace/procfs retained; dumpable=0 seal remains active"
+        )
+    else:
+        reason = ""
+    return {
+        "route": str(probe.get("route") or ("bubblewrap" if usable else "none")),
+        "bwrap": bwrap,
+        "bwrap_basic": bwrap_basic,
+        "bwrap_proc_mount": proc_mount,
+        "pid_namespace": pid_namespace,
+        "degraded": degraded,
+        "degraded_reason": reason,
+    }
 
 
 def key_handoff_isolation_available() -> bool:
@@ -2423,10 +2565,11 @@ def redact_value(value: object, extra_secrets: object = None) -> object:
             out: dict[object, object] = {}
             for key, val in item.items():
                 if _is_secret_field(key):
-                    if isinstance(val, (str, int, float)) and str(val):
-                        out[key] = REDACTED
-                    elif val is None or val == "":
+                    if isinstance(val, bool) or val is None or val == "":
+                        # Booleans/None are flags, never credential material.
                         out[key] = val
+                    elif isinstance(val, (str, int, float)) and str(val):
+                        out[key] = REDACTED
                     else:
                         out[key] = REDACTED
                 else:
@@ -2520,10 +2663,11 @@ def redact_structured(value: object, extra_secrets: object = None) -> object:
                 if _is_data_field(key):
                     out[key] = _clone_data_value(val)
                 elif _is_secret_field(key):
-                    if isinstance(val, (str, int, float)) and str(val):
-                        out[key] = REDACTED
-                    elif val is None or val == "":
+                    if isinstance(val, bool) or val is None or val == "":
+                        # Booleans/None are flags, never credential material.
                         out[key] = val
+                    elif isinstance(val, (str, int, float)) and str(val):
+                        out[key] = REDACTED
                     else:
                         out[key] = REDACTED
                 else:
