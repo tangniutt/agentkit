@@ -1952,18 +1952,25 @@ def probe_sandbox(force: bool = False) -> dict:
     )
     separate_uid = False
     if bwrap_ok:
-        # bubblewrap can confine the filesystem and create user/PID namespaces,
-        # but unprivileged bwrap keeps the caller's host kuid.  The 'proc'
-        # field records whether a fresh procfs could be mounted (false here
-        # often means the host /proc stays visible inside the sandbox).
+        # Bubblewrap can confine the filesystem and create user/IPC/UTS
+        # namespaces, but unprivileged bwrap keeps the caller's host kuid.
+        # Its PID/proc namespaces are deliberately not used (issue #117).
+        # The ``bwrap_proc_mount`` field records raw probe capability only.
         route = "bubblewrap"
     else:
         route = "none"
     proc_mount = bool(bwrap_ok and bwrap_proc)
-    pid_namespace = bool(proc_mount)
-    degraded = bool(bwrap_ok and not proc_mount)
+    # Never enter a PID/proc namespace: worker commands and their descendants
+    # must keep host-visible PIDs so timeout, cancel, and finalize can
+    # identify, signal, and verify the bwrap process and every child from the
+    # manager side (issue #117).  A bwrap PID namespace makes descendants
+    # report namespace-local PIDs and reparent orphans to the in-sandbox
+    # PID 1, which breaks host-PID kill identity and the post-finalize sweep.
+    pid_namespace = False
+    degraded = bool(bwrap_ok)
     degraded_reason = (
-        "pid-namespace-unavailable: bwrap procfs mount failed; "
+        "pid-namespace-unavailable: bwrap PID/proc namespace isolation is "
+        "intentionally disabled so child PIDs stay host-visible and killable; "
         "host PID namespace/procfs retained; dumpable=0 seal remains active"
         if degraded
         else ""
@@ -2061,18 +2068,20 @@ def sandbox_command(
 ) -> list[str]:
     """Wrap *cmd* in unprivileged bubblewrap when the measured probe works.
 
-    The wrapper uses a fresh PID namespace and procfs only when the
-    ``bwrap_proc_mount`` probe actually succeeded.  Where the host forbids
-    mounting a fresh procfs, it falls back to the pre-salvage bwrap argv and
-    keeps the host PID namespace (so ``/proc/self`` and tests that inspect
-    ``/proc/<ppid>/environ`` behave normally); that degradation is surfaced by
-    :func:`sandbox_status` and the doctor report rather than silently claiming
-    PID isolation.  It does not pretend to change the host UID, makes ``/``
-    read-only, grants read-write only to the listed run worktree/tmp paths
-    (deduplicating nested paths), and re-mounts source/package paths read-only
-    only when they would otherwise inherit a writable parent mount (e.g. a
-    checkout under /tmp).  If bwrap is absent or the probe failed, the original
-    command is returned unchanged.
+    The wrapper intentionally keeps the host PID namespace and host procfs even
+    when bwrap could mount a fresh procfs.  A PID namespace makes commands
+    report namespace-local PIDs and reparent orphans to an in-sandbox PID 1,
+    which breaks timeout/cancel/finalize process-group and descendant kill
+    semantics (issue #117).  :func:`sandbox_status` and the doctor report surface
+    this as an explicit ``pid-namespace-unavailable`` degradation rather than
+    silently claiming PID isolation.
+
+    It does not pretend to change the host UID, makes ``/`` read-only, grants
+    read-write only to the listed run worktree/tmp paths (deduplicating nested
+    paths), and re-mounts source/package paths read-only only when they would
+    otherwise inherit a writable parent mount (e.g. a checkout under /tmp).
+    If bwrap is absent or the probe failed, the original command is returned
+    unchanged.
     """
     base = [str(x) for x in cmd]
     try:
@@ -2082,30 +2091,24 @@ def sandbox_command(
     bwrap = str(probe.get("bwrap") or "")
     if not bwrap or not probe.get("bwrap_basic"):
         return base
-    pid_isolation = bool(probe.get("bwrap_proc_mount"))
     out: list[str] = [
         bwrap,
         "--unshare-user",
         "--unshare-ipc",
         "--unshare-uts",
-    ]
-    if pid_isolation:
-        out.append("--unshare-pid")
-    # Deliberately no --die-with-parent and no --new-session: callers
-    # already put the sandbox process in its own session, and timeout
-    # cleanup must be able to SIGKILL the sandbox + child as one process
-    # group.  The sealed-check bridge has its own parent-death pipe.
-    out += [
+        # Deliberately no --unshare-pid / --proc (issue #117): host PIDs must
+        # stay visible so timeout/cancel/finalize can identify, kill, and
+        # verify the bwrap process itself and all of its descendants.  Also no
+        # --die-with-parent/--new-session: callers put bwrap in its own
+        # session and timeout cleanup kills that bwrap process group plus the
+        # descendant tree.  The sealed-check bridge has its own parent-death
+        # pipe.
         "--ro-bind",
         "/",
         "/",
         "--dev",
         "/dev",
     ]
-    if pid_isolation:
-        # Mounting a fresh procfs requires a fresh PID namespace; only do both
-        # when probe_sandbox measured that bwrap_proc_mount actually works.
-        out += ["--proc", "/proc"]
     # /tmp and /var/tmp are usually the only writable roots a run needs;
     # putting them first lets nested run/worktree paths be skipped.
     rw_roots: list[str] = []
@@ -2152,13 +2155,15 @@ def isolation_route() -> str:
 
 
 def sandbox_status() -> dict:
-    """Report the measured sandbox route and any honest isolation degradation.
+    """Report the measured sandbox route and honest PID-namespace degradation.
 
-    ``pid_namespace`` is true only when bwrap is usable *and* its proc-mount
-    probe succeeded.  When procfs cannot be mounted, ``sandbox_command`` falls
-    back to the pre-salvage argv (host PID namespace/procfs) and this status
-    carries an explicit ``degraded`` marker plus reason.  The holder's
-    PR_SET_DUMPABLE=0 seal remains the protection in that fallback.
+    ``pid_namespace`` is always false: agentkit intentionally keeps the host
+    PID namespace/procfs even when bwrap could create one, so timeout, cancel,
+    and finalize can identify and SIGKILL the bwrap process and its descendants
+    by host PID (issue #117).  When bwrap is usable this is surfaced as an
+    explicit ``degraded`` marker whose reason starts with
+    ``pid-namespace-unavailable``.  The holder's PR_SET_DUMPABLE=0 seal remains
+    the memory protection in that mode.
     """
     try:
         probe = probe_sandbox()
@@ -2176,11 +2181,12 @@ def sandbox_status() -> dict:
     bwrap_basic = bool(probe.get("bwrap_basic"))
     proc_mount = bool(probe.get("bwrap_proc_mount"))
     usable = bool(bwrap and bwrap_basic)
-    pid_namespace = bool(usable and proc_mount)
-    degraded = bool(usable and not proc_mount)
+    pid_namespace = False
+    degraded = bool(usable)
     if degraded:
         reason = (
-            "pid-namespace-unavailable: bwrap procfs mount failed; "
+            "pid-namespace-unavailable: bwrap PID/proc namespace isolation is "
+            "intentionally disabled so child PIDs stay host-visible and killable; "
             "host PID namespace/procfs retained; dumpable=0 seal remains active"
         )
     else:

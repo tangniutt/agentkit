@@ -1183,6 +1183,10 @@ def _run_sealed_check(
         "spec_tag = os.environ.pop('AK_SEALED_TAG', '')\n"
         "def kill_group():\n"
         "    try:\n"
+        "        os.kill(os.getppid(), signal.SIGKILL)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    try:\n"
         "        os.killpg(os.getpgrp(), signal.SIGKILL)\n"
         "    except OSError:\n"
         "        pass\n"
@@ -1231,8 +1235,9 @@ def _run_sealed_check(
         # When bubblewrap is available, the *bridge* runs inside the sandbox
         # and spawns the sealed command as its child: the check's parent is
         # then the clean bridge (readable minimal env, no key), while the
-        # command itself cannot write source/package dirs.  The bridge and
-        # bwrap stay in the same process group for timeout cleanup.
+        # command itself cannot write source/package dirs.  The bridge, bwrap
+        # and command share the host PID namespace and process group so
+        # timeout cleanup can kill the bwrap process itself and every child.
         bridge_cmd = [
             sys.executable,
             "-I",
@@ -1316,16 +1321,22 @@ def _run_sealed_check(
                 returncode=None,
                 timed_out=True,
             )
-            # The bridge leader may already have exited while a grandchild
-            # still holds stdout open.  killpg(proc.pid) still reaches every
-            # process that inherited the bridge's process group.
+            # Kill the bwrap process itself and its descendant tree: bwrap
+            # is the direct child we spawned, and its host PID stays visible
+            # because agentkit never enters a PID namespace (issue #117).
+            # Capture descendants before the leader exits, then signal the
+            # leader and process group explicitly.
+            try:
+                st.kill_tree(proc.pid)
+            except Exception:  # noqa: BLE001 - cleanup is best effort
+                pass
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
             try:
-                st.kill_tree(proc.pid)
-            except Exception:
+                os.kill(proc.pid, signal.SIGKILL)
+            except OSError:
                 pass
             try:
                 rest, _ = proc.communicate(timeout=5)

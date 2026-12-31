@@ -10,6 +10,8 @@ import http.server
 import json
 import os
 import re
+import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -371,20 +373,39 @@ def test_k2_planted_winreg_and_winapi_never_execute_in_holder(
 
 
 def test_k1_bwrap_uses_new_pid_namespace(monkeypatch):
-    """When bwrap and procfs mounts work, unshare PID and mount fresh /proc."""
-    monkeypatch.setattr(
-        store,
-        "probe_sandbox",
-        lambda: {
-            "bwrap": "/usr/bin/bwrap",
-            "bwrap_basic": True,
-            "bwrap_proc_mount": True,
-        },
-    )
+    """Issue #117: never enter a PID namespace even when its probe works.
+
+    The historical function name is kept, but the corrected contract is the
+    opposite: host-visible PIDs are required so timeout/cancel/finalize can
+    identify and kill the bwrap process and every descendant.
+    """
+    from agentkit import doctor
+
+    probe = {
+        "unprivileged_userns": True,
+        "bwrap": "/usr/bin/bwrap",
+        "bwrap_version": "bwrap 0.9",
+        "bwrap_basic": True,
+        "bwrap_proc_mount": True,
+        "nsjail": "",
+        "separate_uid": False,
+        "route": "bubblewrap",
+    }
+    monkeypatch.setattr(store, "probe_sandbox", lambda: dict(probe))
+    monkeypatch.setattr(doctor, "probe_sandbox", lambda: dict(probe))
     cmd = store.sandbox_command(["true"])
     assert cmd and cmd[0] == "/usr/bin/bwrap", cmd
-    assert "--unshare-pid" in cmd, cmd
-    assert "--proc" in cmd and "/proc" in cmd, cmd
+    assert "--unshare-pid" not in cmd, cmd
+    assert "--proc" not in cmd, cmd
+    assert cmd[-2:] == ["--", "true"], cmd
+    status = store.sandbox_status()
+    assert status["route"] == "bubblewrap", status
+    assert status["pid_namespace"] is False, status
+    assert status["degraded"] is True, status
+    assert "pid-namespace-unavailable" in status["degraded_reason"], status
+    warning = doctor._sandbox_warning()
+    assert "pid-namespace=no" in warning, warning
+    assert "degraded=yes" in warning, warning
 
 
 def test_k1_bwrap_drops_pidns_when_proc_mount_unavailable(monkeypatch):
@@ -2109,3 +2130,196 @@ def test_b2_actual_supervisor_starts_with_all_shadow_names_planted(
     )
     summary = json.loads(proc.stdout.strip())
     assert summary.get("ok") is True, summary
+
+
+# ---------------------------------------------------------------------------
+# Issue #117 regression: forcing the bwrap proc-mount/PID-namespace path must
+# not hide host PIDs from timeout/cancel/finalize killing.  The box cannot run
+# real bwrap (uid_map is read-only), so these tests use a test-only bwrap shim
+# that enters a PID namespace only when --unshare-pid is selected.
+# ---------------------------------------------------------------------------
+
+
+def _issue117_fake_bwrap(tmp_path: Path) -> Path:
+    fake = tmp_path / "fake-bwrap"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "pidns=0\n"
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "--" ]; then shift; break; fi\n'
+        '  if [ "$1" = "--unshare-pid" ]; then pidns=1; fi\n'
+        "  shift\n"
+        "done\n"
+        'if [ "$pidns" = "1" ]; then exec unshare -Upf "$@"; fi\n'
+        'exec "$@"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    return fake
+
+
+def _issue117_forced_probe(fake: Path) -> dict:
+    return {
+        "unprivileged_userns": True,
+        "bwrap": str(fake),
+        "bwrap_version": "fake-pidns-shim",
+        "bwrap_basic": True,
+        "bwrap_proc_mount": True,
+        "pid_namespace": True,
+        "sandbox_degraded": False,
+        "degraded_reason": "",
+        "nsjail": "",
+        "separate_uid": False,
+        "separate_uid_capable": False,
+        "route": "bubblewrap",
+    }
+
+
+def _issue117_wait_dead(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not store.pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not store.pid_alive(pid)
+
+
+def _issue117_cleanup_pid(pid_file: Path) -> None:
+    if not pid_file.is_file():
+        return
+    try:
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+
+
+def test_issue117_forced_proc_probe_never_selects_pid_namespace(monkeypatch):
+    from agentkit import doctor
+
+    forced = _issue117_forced_probe(Path("/usr/bin/bwrap"))
+    monkeypatch.setattr(store, "probe_sandbox", lambda *a, **k: dict(forced))
+    monkeypatch.setattr(doctor, "probe_sandbox", lambda *a, **k: dict(forced))
+    cmd = store.sandbox_command(["true"])
+    assert cmd and cmd[0] == "/usr/bin/bwrap", cmd
+    assert "--unshare-pid" not in cmd, cmd
+    assert "--proc" not in cmd, cmd
+    assert cmd[-2:] == ["--", "true"], cmd
+    status = store.sandbox_status()
+    assert status["pid_namespace"] is False, status
+    assert status["degraded"] is True, status
+    assert "pid-namespace-unavailable" in status["degraded_reason"], status
+    warning = doctor._sandbox_warning()
+    assert "pid-namespace=no" in warning, warning
+    assert "degraded=yes" in warning, warning
+
+
+def test_issue117_forced_proc_probe_timeout_grandchild_dies(monkeypatch, tmp_path):
+    fake = _issue117_fake_bwrap(tmp_path)
+    monkeypatch.setattr(
+        store, "probe_sandbox", lambda *a, **k: _issue117_forced_probe(fake)
+    )
+    pid_file = tmp_path / "grandchild.pid"
+    run_dir = tmp_path / "run-timeout"
+    run_dir.mkdir()
+    code = (
+        "import pathlib,subprocess,sys,time; "
+        "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+        "time.sleep(30)"
+    )
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+    env = base_env({"AGENTKIT_RUN_ID": "r-issue117-timeout"})
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner._run_command_reaping(
+                command, str(tmp_path), env, 1.0, run_dir
+            )
+        assert pid_file.is_file(), "timeout command did not start its grandchild"
+        grandchild = int(pid_file.read_text())
+        assert _issue117_wait_dead(grandchild), (
+            f"forced PID-namespace timeout left visible PID {grandchild} alive"
+        )
+    finally:
+        _issue117_cleanup_pid(pid_file)
+
+
+def test_issue117_forced_proc_probe_nohup_leftover_dies(monkeypatch, tmp_path):
+    fake = _issue117_fake_bwrap(tmp_path)
+    monkeypatch.setattr(
+        store, "probe_sandbox", lambda *a, **k: _issue117_forced_probe(fake)
+    )
+    pid_file = tmp_path / "nohup.pid"
+    run_dir = tmp_path / "run-nohup"
+    run_dir.mkdir()
+    command = f"nohup sleep 30 >/dev/null 2>&1 & echo $! > {pid_file}"
+    env = base_env({"AGENTKIT_RUN_ID": "r-issue117-nohup"})
+    try:
+        runner._run_command_reaping(command, str(tmp_path), env, 5.0, run_dir)
+        assert pid_file.is_file(), "nohup command did not record its child"
+        child = int(pid_file.read_text())
+        assert _issue117_wait_dead(child), (
+            f"forced PID-namespace command end left visible PID {child} alive"
+        )
+    finally:
+        _issue117_cleanup_pid(pid_file)
+
+
+def test_issue117_forced_proc_probe_setsid_finalize_leftover_dies(tmp_path):
+    fake = _issue117_fake_bwrap(tmp_path)
+    pid_file = tmp_path / "setsid.pid"
+    result_file = tmp_path / "setsid-result.json"
+    run_dir = tmp_path / "run-setsid"
+    run_dir.mkdir()
+    helper = tmp_path / "setsid_worker.py"
+    helper.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "from agentkit import runner, store as st\n"
+        "fake, pidf, result, rdir = sys.argv[1:5]\n"
+        "st.set_child_subreaper(True)\n"
+        "runner._WORKER_REAP_ENABLED = True\n"
+        "st.probe_sandbox = lambda *a, **k: {\n"
+        "    'unprivileged_userns': True, 'bwrap': fake,\n"
+        "    'bwrap_version': 'fake-pidns-shim', 'bwrap_basic': True,\n"
+        "    'bwrap_proc_mount': True, 'pid_namespace': True,\n"
+        "    'sandbox_degraded': False, 'degraded_reason': '',\n"
+        "    'nsjail': '', 'separate_uid': False,\n"
+        "    'separate_uid_capable': False, 'route': 'bubblewrap',\n"
+        "}\n"
+        "env = dict(os.environ)\n"
+        "env['AGENTKIT_RUN_ID'] = 'r-issue117-setsid'\n"
+        "cmd = 'setsid sleep 30 >/dev/null 2>&1 & echo $! > ' + pidf\n"
+        "runner._run_command_reaping(cmd, rdir, env, 5.0, Path(rdir))\n"
+        "runner._reap_worker_leftovers(Path(rdir))\n"
+        "pid = int(Path(pidf).read_text())\n"
+        "Path(result).write_text(json.dumps({'pid': pid, 'alive': st.pid_alive(pid)}))\n",
+        encoding="utf-8",
+    )
+    env = base_env({"AGENTKIT_RUN_ID": "r-issue117-setsid"})
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(helper),
+            str(fake),
+            str(pid_file),
+            str(result_file),
+            str(run_dir),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        start_new_session=True,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    result = json.loads(result_file.read_text(encoding="utf-8"))
+    try:
+        assert result["alive"] is False, (
+            f"forced PID-namespace finalize left visible PID {result['pid']} alive"
+        )
+    finally:
+        try:
+            os.kill(int(result["pid"]), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+

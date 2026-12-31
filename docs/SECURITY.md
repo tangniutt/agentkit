@@ -130,7 +130,12 @@ loopback URL.
   source/package/site-packages (and repo `.git` hooks/config) are read-only
   even below `/tmp`, and only the worktree, run dir and tmp paths are
   writable. This is filesystem confinement and user/IPC/UTS namespaces, not
-  a UID change.
+  a UID change. AgentKit intentionally does **not** use bwrap's PID namespace
+  or mount a fresh procfs: commands must keep host-visible PIDs so timeout,
+  cancel, and finalize can identify, signal, and verify the bwrap process and
+  all its descendants (including nohup/setsid leftovers). The doctor and
+  `sandbox_status()` surface this as the explicit `pid-namespace-unavailable`
+  degradation.
 - No secrets in code, tests, logs, or docs. Status output carries paths and
   diffstats only. The tool holds no accounts and does no telemetry, account
   rotation, or limit bypass.
@@ -141,8 +146,9 @@ The feasibility probe in this environment found unprivileged user namespaces
 (`unshare -Ur`), bubblewrap present, nsjail absent, and no `newuidmap`/subuid
 helper; an unprivileged bubblewrap namespace preserves the caller's host UID
 and cannot mount a fresh `/proc` here. Bubblewrap is still used for worker
-command and sealed-check filesystem confinement, but **true cross-UID
-isolation is not available by default.** The worker runtime process itself
+command and sealed-check filesystem confinement, but PID/proc namespace
+isolation is intentionally not applied (host PIDs stay visible and killable),
+and **true cross-UID isolation is not available by default.** The worker runtime process itself
 must stay outside the bwrap mount namespace so its supervisor hook can create
 follow-up worktrees.
 

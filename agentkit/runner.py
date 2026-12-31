@@ -1857,10 +1857,26 @@ def _run_command_reaping(command, cwd, env, timeout, run_dir):
             stdout, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             if os.name == "posix":
+                # Kill the bwrap leader and its descendant tree first so a
+                # setsid/background child cannot escape the process-group
+                # signal, then signal the bwrap process itself and its group
+                # explicitly (issue #117).
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
+                    st.kill_tree(
+                        process.pid,
+                        expected_start_time=command_start_time,
+                        run_id=Path(run_dir).name,
+                    )
+                except Exception:  # noqa: BLE001 - cleanup is best effort
                     pass
+                for _kill in (
+                    lambda: os.killpg(process.pid, signal.SIGKILL),
+                    lambda: os.kill(process.pid, signal.SIGKILL),
+                ):
+                    try:
+                        _kill()
+                    except OSError:
+                        pass
             else:
                 process.kill()
             stdout, _ = process.communicate()

@@ -106,10 +106,12 @@ def _sandbox_warning() -> str:
         bwrap_ver = probe.get("bwrap_version") or "unknown"
         proc_mount = bool(probe.get("bwrap_proc_mount"))
         proc = "yes" if proc_mount else "no"
-        pid_ns = "yes" if proc_mount else "no"
-        degraded = "yes" if probe.get("bwrap_basic") and not proc_mount else "no"
+        # PID namespaces are never applied: host-visible PIDs are required for
+        # timeout/cancel/finalize bwrap-process and descendant kill identity.
+        pid_ns = "no"
+        degraded = "yes" if probe.get("bwrap_basic") else "no"
         bwrap_desc = (
-            f"{bwrap} ({bwrap_ver}, proc-mount={proc}, "
+            f"{bwrap} ({bwrap_ver}, proc-mount-capable={proc}, "
             f"pid-namespace={pid_ns}, degraded={degraded})"
         )
     else:
@@ -122,15 +124,12 @@ def _sandbox_warning() -> str:
             f"unshare-userns={userns}, bwrap={bwrap_desc}, nsjail={nsjail}"
         )
     pid_note = ""
-    if (
-        bwrap != "absent"
-        and probe.get("bwrap_basic")
-        and not probe.get("bwrap_proc_mount")
-    ):
+    if bwrap != "absent" and probe.get("bwrap_basic"):
         pid_note = (
-            " PID isolation degraded: fresh procfs unavailable, so workers keep "
-            "the host PID namespace and PR_SET_DUMPABLE=0 seal remains the key "
-            "protection."
+            " PID isolation degraded (pid-namespace-unavailable): agentkit "
+            "intentionally keeps the host PID namespace/procfs so child PIDs "
+            "stay host-visible and killable by timeout/cancel/finalize; "
+            "PR_SET_DUMPABLE=0 seal remains the key protection."
         )
     return (
         "WARNING: no true UID isolation (same-uid residual); worker/supervisor/"
