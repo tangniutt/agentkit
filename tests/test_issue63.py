@@ -628,19 +628,72 @@ def _write_encoded_secret_script(path: Path, secret: str) -> None:
     )
 
 
+class _CommandUpstream:
+    """Tiny OpenAI-compatible upstream returning one bash tool call."""
+
+    def __init__(self, command: str):
+        self.command = command
+        self.calls: list[dict] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                outer.calls.append({"path": self.path, "body": body})
+                payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": json.dumps(
+                                                    {"command": outer.command}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def port(self) -> int:
+        return int(self.server.server_address[1])
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 def test_encoded_key_and_url_credentials_redacted_from_run_artifacts(tmp_path, repo):
     runs_dir = tmp_path / "runs"
     script = tmp_path / "write_encoded.py"
     _write_encoded_secret_script(script, SECRET)
-    stub = write_stub(
-        tmp_path,
-        [
-            f"{sys.executable} {script}",
-            "cat hello.txt",
-            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
-        ],
-        name="stub_redact63.json",
-    )
     # Associate a sealed check so the supervisor writes an inbox card whose
     # diffstat includes the hex-named leaked file.
     (runs_dir / "queue").mkdir(parents=True)
@@ -655,39 +708,67 @@ def test_encoded_key_and_url_credentials_redacted_from_run_artifacts(tmp_path, r
             },
         },
     )
-    env = base_env(
-        {
-            "AGENTKIT_STUB_TRANSCRIPT": str(stub),
-            "AGENTKIT_API_KEY": SECRET,
-            "AGENTKIT_API_BASE": f"http://{URL_USER}:{URL_PASS}@example.test/v1?api-key={URL_QUERY_SECRET}",
-        }
-    )
-    rc, out, raw, err = run_cli(
-        [
-            "run",
-            "start",
-            "--repo",
-            str(repo),
-            "--task",
-            "t",
-            "--key",
-            "job-issue63-redact",
-            "--insecure-key-in-worker",
-            "--runs-dir",
-            str(runs_dir),
-        ],
-        env=env,
-    )
-    assert rc == 0, (out, raw, err)
-    final = wait_terminal(runs_dir, out["run_id"], env)
-    assert final["state"] == "done", final
-    card = runs_dir / "inbox" / f"{out['run_id']}.json"
-    _wait_for(card.is_file, timeout=20)
+    # Issue #112 K3: a polling `run status` process must not read the key.  Use
+    # a real keyed worker run (not a stub) so the key-holding worker itself
+    # detects the exact process-key occurrences in data artifacts.
+    command = f"echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT; {sys.executable} {script}"
+    with _CommandUpstream(command) as up:
+        env = base_env(
+            {
+                "AGENTKIT_MODEL": "fake-model",
+                "AGENTKIT_MODEL_CLIENT": "minimal",
+                "AGENTKIT_API_KEY": SECRET,
+                "AGENTKIT_API_BASE": (
+                    f"http://{URL_USER}:{URL_PASS}@127.0.0.1:{up.port}/v1"
+                    f"?api-key={URL_QUERY_SECRET}"
+                ),
+            }
+        )
+        rc, out, raw, err = run_cli(
+            [
+                "run",
+                "start",
+                "--repo",
+                str(repo),
+                "--task",
+                "t",
+                "--key",
+                "job-issue63-redact",
+                "--insecure-key-in-worker",
+                "--runs-dir",
+                str(runs_dir),
+            ],
+            env=env,
+        )
+        assert rc == 0, (out, raw, err)
+        run_id = out["run_id"]
+        status_path = runs_dir / run_id / "status.json"
+        status = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                status = None
+            if isinstance(status, dict) and status.get("state") in ("done", "failed"):
+                break
+            time.sleep(0.05)
+        assert isinstance(status, dict) and status.get("state") == "done", status
+        # The key-holding worker set the flag at finalize, BEFORE any polling
+        # CLI (which now has no key) reads status.
+        assert status.get("artifact_secret_detected") is True, status
+        assert "patch.diff" in status.get("artifact_secret_paths", []), status
+        assert status.get("artifact_secret_warning"), status
+        assert up.calls, "keyed worker never reached the pinned upstream"
 
+        final = wait_terminal(runs_dir, run_id, env)
+        assert final["state"] == "done", final
+        card = runs_dir / "inbox" / f"{run_id}.json"
+        _wait_for(card.is_file, timeout=20)
+        run_dir = runs_dir / run_id
     b64 = base64.b64encode(SECRET.encode()).decode()
     hx = SECRET.encode().hex()
     forms = [SECRET, b64, hx, hx.upper(), URL_USER, URL_PASS, URL_QUERY_SECRET]
-    run_dir = runs_dir / out["run_id"]
     # Issue #100 data-artifact contract: patch.diff is data, not a log.  An
     # exact process-key occurrence is never silently rewritten; it stays
     # byte-exact and is flagged loudly in status instead.
@@ -779,3 +860,42 @@ def test_worker_log_and_error_artifacts_redact_encoded_key(tmp_path, repo):
             text = path.read_text(encoding="utf-8", errors="replace")
             for form in (SECRET, b64, hx):
                 assert form not in text, f"leak in {path}: {form!r}"
+
+
+def test_submit_marker_trailing_output_is_not_terminal_before_slice_b(tmp_path):
+    """Slice A preserves vendor leading-marker semantics only.
+
+    #114 owns any terminal/trailing-marker changes.  Here, output that merely
+    ends with the submission marker must not raise Submitted.
+    """
+    from minisweagent.exceptions import Submitted
+
+    from agentkit.runner import SUBMIT_MARKER, _make_local_environment
+
+    worker_env = _make_local_environment(str(tmp_path), {}, tmp_path)
+    with pytest.raises(Submitted):
+        worker_env._check_finished(
+            {"output": f"{SUBMIT_MARKER}\n", "returncode": 0}
+        )
+    worker_env._check_finished(
+        {
+            "output": f"pre-marker output\n{SUBMIT_MARKER}\n",
+            "returncode": 0,
+        }
+    )
+
+
+def test_redact_structured_scrubs_artifact_secret_warning_and_preserves_bool():
+    """Secret-flagged warning text redacts; boolean flags stay booleans."""
+    from agentkit import store
+
+    fake_key = "sk-test-FAKE-artifact-warning-secret-0123456789"
+    for flag in (True, False):
+        payload = {
+            "artifact_secret_detected": flag,
+            "artifact_secret_warning": f"known process API key found: {fake_key}",
+        }
+        redacted = store.redact_structured(payload, extra_secrets=[fake_key])
+        assert redacted["artifact_secret_detected"] is flag
+        assert fake_key not in str(redacted["artifact_secret_warning"])
+        assert redacted["artifact_secret_warning"] != payload["artifact_secret_warning"]

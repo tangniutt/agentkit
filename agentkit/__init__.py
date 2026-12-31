@@ -34,10 +34,10 @@ def _early_harden() -> None:
                 break
             if not _value:
                 continue
-            # The holder-proxy dummy is a public placeholder, not a credential:
-            # treating it as a secret would make the keyless worker dumpable=0
-            # and hide its (dummy-only) environment from the contract checks.
-            if _value == "agentkit-holder-dummy":
+            # The holder proxy dummy / per-run caller token is a non-credential
+            # capability, not the real API key: treating it as a secret would
+            # make the keyless worker dumpable=0 and hide its environment.
+            if _value == "agentkit-holder-dummy" or _value.startswith("agentkit-holder-"):
                 continue
             _upper = _name.upper()
             if _upper in ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"):

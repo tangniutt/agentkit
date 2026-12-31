@@ -10,6 +10,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -177,7 +178,13 @@ def _http_request(
 def _holder(upstream_base: str, **kwargs):
     from agentkit.key_holder import KeyHolder
 
+    kwargs.setdefault("pinned_model", "m")
     return KeyHolder(upstream_base, REAL_KEY, **kwargs)
+
+
+def _auth(holder) -> dict[str, str]:
+    """Per-run holder caller auth (issue #112 M1); the dummy key is not enough."""
+    return {"Authorization": f"Bearer {holder.caller_token}"}
 
 
 # a) Worker env and argv contain only the holder dummy, never the real key.
@@ -220,11 +227,52 @@ def test_issue96_s4_a_worker_env_and_cmdline_contain_dummy_not_real_key(tmp_path
         cmd_blob = Path(f"/proc/{worker_pid}/cmdline").read_bytes()
         assert REAL_KEY.encode() not in env_blob
         assert REAL_KEY.encode() not in cmd_blob
-        assert b"AGENTKIT_API_KEY=" + DUMMY_KEY.encode() in env_blob
+        # Issue #112 M1: the worker carries a per-run holder token, never the
+        # fixed public dummy and never the real key.  The token must be a real
+        # random credential, not merely a fixed prefix.
+        env_entries = {}
+        for item in env_blob.split(b"\0"):
+            if b"=" in item:
+                key, value = item.split(b"=", 1)
+                env_entries[key] = value
+        worker_token = env_entries.get(b"AGENTKIT_API_KEY", b"").decode(
+            "utf-8", errors="replace"
+        )
+        assert worker_token.startswith("agentkit-holder-"), worker_token
+        assert len(worker_token) >= 32, worker_token
+        assert re.fullmatch(r"[A-Za-z0-9_-]+", worker_token), worker_token
+        assert worker_token != DUMMY_KEY
+        assert b"AGENTKIT_API_KEY=" + DUMMY_KEY.encode() not in env_blob
         assert b"AGENTKIT_API_KEY=" not in cmd_blob  # argv carries no key at all
 
         final = wait_terminal(runs_dir, run_id, env, timeout=25)
         assert final["state"] == "done", final
+
+
+# b) The holder injects the real key upstream and never forwards a worker
+#    credential.  A bogus bearer (different from dummy and caller token) has no
+#    caller authority and must be refused before any upstream forward.
+def test_issue96_s4_b_bogus_worker_authorization_is_refused_not_forwarded():
+    with _StubUpstream() as up:
+        holder = _holder(up.base)
+        holder.start()
+        try:
+            bogus = "worker-supplied-different-token"
+            assert bogus != DUMMY_KEY
+            assert bogus != holder.caller_token
+            for supplied in (bogus, DUMMY_KEY):
+                status, _headers, _body = _http_request(
+                    holder.base_url,
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {supplied}"},
+                )
+                assert status == 403, (supplied, status)
+                assert up.calls == [], (supplied, up.calls)
+            assert all(
+                bogus not in json.dumps(call["headers"]) for call in up.calls
+            ), up.calls
+        finally:
+            holder.stop()
 
 
 # b) The holder injects the real key upstream and replaces whatever bearer the
@@ -235,10 +283,16 @@ def test_issue96_s4_b_holder_replaces_worker_authorization_with_real_key():
         holder.start()
         try:
             upstream_path = "/v1/chat/completions"
+            caller_token = holder.caller_token
+            assert caller_token != DUMMY_KEY
+            # A caller-supplied proxy credential must not leak upstream either.
             status, _headers, _body = _http_request(
                 holder.base_url,
                 upstream_path,
-                headers={"Authorization": "Bearer worker-supplied-different-token"},
+                headers={
+                    "Authorization": f"Bearer {caller_token}",
+                    "Proxy-Authorization": "Bearer worker-supplied-different-token",
+                },
             )
             assert status == 200, status
             assert len(up.calls) == 1, up.calls
@@ -246,7 +300,10 @@ def test_issue96_s4_b_holder_replaces_worker_authorization_with_real_key():
             assert call["method"] == "POST"
             assert call["path"] == "/v1/chat/completions"
             assert call["headers"].get("authorization") == f"Bearer {REAL_KEY}"
+            assert caller_token not in json.dumps(call["headers"])
+            assert DUMMY_KEY not in json.dumps(call["headers"])
             assert "worker-supplied-different-token" not in json.dumps(call["headers"])
+            assert "proxy-authorization" not in call["headers"]
         finally:
             holder.stop()
 
@@ -311,7 +368,11 @@ def test_issue96_s4_d_streaming_sse_is_forwarded_incrementally():
                 "POST",
                 "/v1/chat/completions",
                 body=body,
-                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    **_auth(holder),
+                },
             )
             resp = conn.getresponse()
             assert resp.status == 200, resp.status
@@ -339,9 +400,10 @@ def test_issue96_s4_e_request_budget_exceeded_returns_error_no_forward():
         holder = _holder(up.base, max_requests=1)
         holder.start()
         try:
-            first, _, _ = _http_request(holder.base_url, "/v1/chat/completions")
+            auth = _auth(holder)
+            first, _, _ = _http_request(holder.base_url, "/v1/chat/completions", headers=auth)
             assert first == 200, first
-            second, _, _ = _http_request(holder.base_url, "/v1/chat/completions")
+            second, _, _ = _http_request(holder.base_url, "/v1/chat/completions", headers=auth)
             assert second >= 400, second
             assert len(up.calls) == 1, up.calls
         finally:
@@ -355,8 +417,10 @@ def test_issue96_s4_e_byte_budget_exceeded_returns_error_no_forward():
         holder.start()
         try:
             body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "x" * 200}]}).encode()
-            status, _, _ = _http_request(holder.base_url, "/v1/chat/completions", body=body)
-            assert status >= 400, status
+            status, _, _ = _http_request(
+                holder.base_url, "/v1/chat/completions", body=body, headers=_auth(holder)
+            )
+            assert status == 413, status
             assert up.calls == [], up.calls
         finally:
             holder.stop()
@@ -368,8 +432,10 @@ def test_issue96_s4_e_wall_deadline_exceeded_returns_error_no_forward():
         holder.start()
         try:
             time.sleep(0.35)
-            status, _, _ = _http_request(holder.base_url, "/v1/chat/completions")
-            assert status >= 400, status
+            status, _, _ = _http_request(
+                holder.base_url, "/v1/chat/completions", headers=_auth(holder)
+            )
+            assert status == 503, status
             assert up.calls == [], up.calls
         finally:
             holder.stop()
@@ -463,11 +529,12 @@ def test_issue96_s4_reattack_redirect_not_followed_and_headers_stripped():
             holder = _holder(up.base)
             holder.start()
             try:
+                caller_token = holder.caller_token
                 status, headers, _body = _http_request(
                     holder.base_url,
                     "/v1/chat/completions",
                     headers={
-                        "Authorization": "Bearer worker-attacker-token",
+                        **_auth(holder),
                         "Proxy-Authorization": "Basic cHJveHk6cHJveHk=",
                         "X-Forwarded-Host": "attacker.example",
                     },
@@ -477,6 +544,7 @@ def test_issue96_s4_reattack_redirect_not_followed_and_headers_stripped():
                 assert up.calls, "upstream was not reached"
                 hdrs = up.calls[0]["headers"]
                 assert hdrs.get("authorization") == f"Bearer {REAL_KEY}"
+                assert caller_token not in json.dumps(hdrs)
                 assert "proxy-authorization" not in hdrs
                 assert "x-forwarded-host" not in hdrs
                 assert evil.calls == [], evil.calls

@@ -258,14 +258,48 @@ anything outside are never touched.
 
 - Key holder (default): the real API key never enters the worker. A sibling
   key-holder process holds it, accepts only the pinned OpenAI-compatible
-  chat-completions path on loopback, strips worker auth headers, injects the
-  real key only on the upstream leg, and enforces request/byte/wall-clock
-  budgets. The holder seals itself with `PR_SET_DUMPABLE=0` before reading the
-  key, runs `python -I -S` with a parent-constructed clean environment, and
-  never restarts after worker start. The worker sees only a dummy key and the
-  holder URL. This guarantee is a session oracle only: the worker cannot read
-  a reusable credential, but it can issue model calls while the run is live
-  (bounded by holder budgets).
+  chat-completions path on loopback, requires a per-run caller token, strips
+  worker auth headers, injects the real key only on the upstream leg, pins the
+  model, caps `n`/`max_tokens`, and enforces request/byte/wall-clock budgets.
+  The manager reads the holder source from the install tree without importing
+  it, copies those bytes into a sealed memfd whose SHA-256 the child checks
+  before execution under `python -I -S -B` with a stdlib-only `sys.path` (no
+  repo, package root, `vendor/`, cwd, user-site, `.pth` or `__pycache__`) and a
+  parent-constructed clean environment. It seals itself with
+  `PR_SET_DUMPABLE=0`, refuses to start if `/proc/self/status` shows a tracer,
+  and signals `HOLDER_READY`; only then does the manager send the credential
+  over an initially empty inherited pipe. This trust boundary assumes the
+  install tree is not worker-writable: if the package root lies inside the run
+  worktree/repo, holder key handoff is refused fail-closed. A same-UID writable install tree
+  means the holder source is plantable by a prior same-UID run: the manager's
+  SHA-256 and memfd seal are self-consistent with
+  the bytes read and the seal does not cover the writable tree. The manager
+  therefore warns on stderr naming the writable package root or
+  `key_holder.py` and records `holder_source_degraded=true`,
+  `holder_source_status="degraded"`, and `holder_source_writable_path` in
+  `status.json`; editable installs still run rather than being refused.
+  The isolated supervisor bootstrap also pre-seeds `sys.modules[name] = None`
+  for absent-on-Linux stdlib names `winreg`, `_winapi`, `_wmi`, `msvcrt`,
+  `_scproxy`, and `nt` before adding package root/`vendor` to `sys.path` or
+  importing package code, so worker-planted modules with those names cannot
+  shadow them in the key-holding supervisor. Without bubblewrap,
+  a same-UID residual remains (same-UID ptrace and session-oracle risk);
+  `PR_SET_DUMPABLE=0`, the tracer check, and holder budgets narrow but do not
+  eliminate it. The worker receives only a per-run holder token and the holder
+  URL in its environment (no fixed public dummy and no real key), and can issue
+  model calls while the run is live, bounded by holder budgets.
+- Do not export `AGENTKIT_API_KEY` in a long-lived shell. A persistent export
+  leaks the credential into every child process, terminal history, and
+  `/proc/<pid>/environ` of unrelated commands. Supply it only to the one
+  `agentkit run start` invocation (for example with a one-shot environment or a
+  secret fd), then unset it. Scrubbing or unsetting an environment variable in
+  a process does not erase the kernel's initial `/proc/<pid>/environ` area;
+  `PR_SET_DUMPABLE=0` (the process seal) is the actual protection against
+  same-UID `/proc` reads, and it must be applied before a credential is
+  handled. Keyless commands (every command except `run start` and `supervise`,
+  including `run status`, `run result`, `run list`, and the mutating
+  `run cancel`) never read or need the API key and scrub inherited credential
+  variables before spawning children. `run cancel` is keyless, not read-only.
 - Default refusal: if the configured provider cannot be retargeted through
   the holder (missing/invalid `AGENTKIT_API_BASE`, a non-OpenAI provider
   prefix in `--model`/`AGENTKIT_MODEL`, or a stub run carrying a key), `run
@@ -274,6 +308,10 @@ anything outside are never touched.
   noisy on stderr and records tainted `key_mode="insecure_in_worker"` in
   `status.json` (never `"holder"`). No environment variable or config file can
   enable it.
+- Supervisor handoff status: when an explicitly opted-in key-bearing
+  supervisor launches a retry or queued run, that run records
+  `key_mode="holder_via_supervisor"` in `status.json` (not plain `"holder"`),
+  and the supervisor summary records `key_mode="supervisor_handoff"`.
 - `ptrace_scope`: AgentKit reads `/proc/sys/kernel/yama/ptrace_scope`. A value
   of `0` warns on stderr and in `status.json`; `--strict-isolation` refuses to
   start when it is `0` or unreadable. Same-UID ptrace of the holder during the

@@ -7,22 +7,56 @@ API key never enters the worker: the manager starts the holder before the
 worker, and the worker receives only a public dummy key plus the holder's
 loopback URL.
 
-- **Holder mode guarantee:** the worker cannot read a reusable credential; the
-  holder is a session oracle only. The worker cannot read the real key from its
-  own environment, argv, memory, or files. On the upstream leg the holder
+- **Holder mode boundary:** the holder is a session oracle only: it keeps the real
+  key out of the worker's environment, argv, and files, and on the upstream leg
   strips worker-supplied `Authorization`/proxy headers, injects the real key
   only for the pinned OpenAI-compatible chat-completions path, refuses
-  redirects, and enforces request, byte, and wall-clock budgets.
-- **Holder process seal:** the holder is started with `python -I -S` from a
-  parent-constructed clean environment (no inherited worker proxy/CA values,
-  no `PYTHON*` variables, no manager `HOME` inheritance, and no
-  worker-writable `sys.path` entries). The holder itself uses only the Python
-  standard library (`stdlib` ctypes for the seal; package-root and `vendor/`
-  sys.path entries are trusted parent-selected locations, never worker-writable
-  paths). It calls `PR_SET_DUMPABLE=0` (best
-  effort, Linux `prctl` via stdlib `ctypes`) *before* reading the real key from
-  its private pipe fd. Unsupported platforms no-op without crashing. A holder
-  is never restarted after its worker has started.
+  redirects, and enforces request, byte, and wall-clock budgets. This is not a
+  hard same-UID security boundary when bubblewrap is unavailable: a same-UID
+  process cannot read a reusable credential from the holder only when kernel or
+  container isolation blocks ptrace and /proc access; without bubblewrap the
+  same-UID residual remains, so use a dedicated UID/container for hostile code.
+- **Holder process seal:** the manager reads `key_holder.py` from the install
+  tree without importing it and copies those bytes into a sealed memfd; the
+  child checks the SHA-256 before execution under `python -I -S -B` with a
+  parent-constructed clean environment (no inherited worker proxy/CA values, no
+  `PYTHON*` variables, no manager `HOME` inheritance, and a stdlib-only
+  `sys.path`: no repo, package root, `vendor/`, cwd, user-site, `.pth` or
+  `__pycache__` entry). The install tree must not be worker-writable: if the
+  package root lies inside the run worktree/repo, the manager refuses holder key
+  handoff fail-closed. A same-UID writable install tree makes the holder source
+  plantable by a prior same-UID run: the SHA-256 check and memfd seal are
+  self-consistent with whatever bytes were read and the seal does not cover the
+  writable tree. The manager warns on stderr naming the writable package root
+  or `key_holder.py` and records `holder_source_degraded=true`,
+  `holder_source_status="degraded"`, and `holder_source_writable_path` in
+  `status.json` instead of failing closed, so editable installs remain usable.
+  The holder calls `PR_SET_DUMPABLE=0` (Linux `prctl` via
+  stdlib `ctypes`), refuses to continue if `/proc/self/status` reports a
+  non-zero `TracerPid`, and only then writes `HOLDER_READY`. The manager sends
+  the credential over an initially empty inherited pipe *after* `HOLDER_READY`;
+  no pre-filled secret pipe exists before exec/seal, and seal failure is
+  fail-closed. The holder itself uses only the
+  Python standard library. A holder is never restarted after its worker has
+  started.
+- **Holder caller auth and request pins:** the worker receives a per-run random
+  holder token, never the fixed public dummy key alone and never the real key.
+  Requests with no token, a wrong token, or the fixed dummy key receive `403`.
+  The holder pins the configured model and refuses `n != 1` or
+  `max_tokens`/`max_completion_tokens` above its cap.
+- **Do not export `AGENTKIT_API_KEY` in a long-lived shell.** A persistent
+  export exposes the credential to every child process, shell history, and
+  `/proc/<pid>/environ` of unrelated commands. Pass it only to the single
+  `agentkit run start` invocation (one-shot environment or secret fd), then
+  unset it. Scrubbing or unsetting an environment variable in a process does
+  not erase the kernel's initial `/proc/<pid>/environ` area; the `dumpable=0`
+  process seal (`PR_SET_DUMPABLE=0`) is the actual protection against same-UID
+  `/proc` reads, and it must be applied before a credential is handled. Keyless
+  commands (every command except `run start` and `supervise`, including
+  `run status`, `run result`, `run list`, and the mutating `run cancel`) never
+  read or need the API key and scrub inherited credential variables before
+  spawning children. `run cancel` is keyless, not read-only; key handoff to the
+  holder uses a one-time channel.
 - **Default policy:** a run whose provider/config cannot be retargeted through
   the holder refuses to start by default, with an error naming the reason,
   before a run directory or worktree is created. That includes a missing or
@@ -46,13 +80,14 @@ loopback URL.
   warning on stderr and in `status.json` by default. `--strict-isolation`
   refuses to start when the value is `0`, and also when the sysctl cannot be
   read (because strict isolation cannot verify the holder's ptrace boundary).
-- **What is not guaranteed:** there is an OS `exec`-to-first-Python-code
-  window before `PR_SET_DUMPABLE=0`, and same-UID ptrace of the holder is not
-  guaranteed to be blocked when `kernel.yama.ptrace_scope=0` or when a process
-  has `CAP_SYS_PTRACE`. A same-UID worker can also act as a session oracle:
-  it can send requests through the holder while the run is live. Oracle abuse
-  is not prevented; it is bounded only by the holder's request, byte, and
-  wall-clock budgets, and the holder is stopped when the worker exits.
+- **What is not guaranteed:** no secret exists in the holder process or its
+  secret pipe before the seal and `HOLDER_READY` gate, but same-UID ptrace of
+  the holder is not guaranteed to be blocked after sealing when
+  `kernel.yama.ptrace_scope=0` or when a process has `CAP_SYS_PTRACE`. A
+  same-UID worker can also act as a session oracle: it can send requests
+  through the holder while the run is live. Oracle abuse is not prevented; it
+  is bounded only by holder request, byte, model/token, and wall-clock budgets,
+  and the holder is stopped when the worker exits.
 - The worker's `AGENTKIT_API_BASE` and proxy URLs are stripped of embedded
   credentials. Proxy and CA variables are allowlisted for the model client,
   but the holder receives proxy configuration only over its private secret
@@ -118,26 +153,39 @@ Consequences:
   malicious worker with a pre-existing write capability is not fully
   contained by AgentKit alone; use a dedicated UID, container, or host-level
   sandbox for hostile repositories.
-- Same-UID ptrace of the holder is limited by `PR_SET_DUMPABLE=0` only after
-  the seal executes. The pre-seal `exec` window and a host with
-  `kernel.yama.ptrace_scope=0` remain residual risks; use
+- Same-UID ptrace of the holder is limited by `PR_SET_DUMPABLE=0` after the
+  seal executes; the holder also refuses if `TracerPid` is already non-zero.
+  Because the credential is not sent until after `HOLDER_READY`, no secret is
+  present during the pre-seal `exec` window. A host with
+  `kernel.yama.ptrace_scope=0` remains a residual risk; use
   `--strict-isolation` to refuse when the host sysctl is `0` or unreadable,
   or use a dedicated UID/container.
-- Supervisor and key-holding Python subprocesses are started with `-I -S`,
-  no `PYTHONPATH`, and a cwd outside the worktree, so `sitecustomize.py`,
-  `usercustomize.py`, `.pth` files and cwd import poisoning from
-  worker-writable paths are not imported. Their explicit bootstrap keeps the
-  stdlib ahead of package root, `vendor/` and site-packages: vendor is
-  searched only for packages absent from stdlib, so a planted
-  `vendor/gzip.py` or `vendor/json.py` cannot shadow stdlib or execute in
-  the next key-holding worker.
+- The holder runs with a stdlib-only `sys.path` and loads its code from a
+  sealed memfd after a SHA-256 check of bytes read from the install tree; the
+  install tree must not be worker-writable, and holder handoff is refused when
+  the package root lies inside the run worktree/repo. Repo, package root,
+  `vendor/`, cwd, user-site, `.pth` and `__pycache__` entries are never
+  consulted. The supervisor and other key-holding Python subprocesses are
+  started with `-I -S`, no `PYTHONPATH`, and a cwd outside the worktree, keeping
+  the stdlib ahead of package root, `vendor/` and site-packages so a planted
+  module cannot shadow stdlib in the next key-holding process. Before adding
+  package root/`vendor` or importing package code, the isolated bootstrap
+  pre-seeds `sys.modules[name] = None` for the absent-on-Linux stdlib names
+  `winreg`, `_winapi`, `_wmi`, `msvcrt`, `_scproxy`, and `nt`, so planting
+  those modules under package root or `vendor/` cannot shadow them in the
+  key-holding supervisor. Without
+  bubblewrap, the same-UID residual remains: same-UID code can still inspect
+  user-writable paths and, where kernel policy permits, key-holding processes.
 - Handing the API key to a supervisor (automatic retry/queue chaining) is
   **refused by default** when no true UID isolation is available. The
   supervisor still drains events and runs sealed checks, but it cannot pass a
   credential to follow-up runs. Operators who accept the same-UID residual
   risk can explicitly opt in with `AGENTKIT_ALLOW_UNISOLATED_KEY=1` (or
   `agentkit supervise --once --allow-unisolated-key`). This opt-in is never
-  enabled implicitly and does not enable `--insecure-key-in-worker`.
+  enabled implicitly and does not enable `--insecure-key-in-worker`. Runs
+  launched by such a key-bearing supervisor record
+  `key_mode="holder_via_supervisor"` (not plain `"holder"`), and the supervisor
+  summary records `key_mode="supervisor_handoff"`.
 - `agentkit doctor` reports the measured probe result and the residual-risk
   warning. It does not print credential values.
 

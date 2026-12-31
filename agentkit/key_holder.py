@@ -20,44 +20,108 @@ from __future__ import annotations
 
 import argparse
 import base64
-import http.server
+import hmac
 import json
 import os
+import secrets
 import select
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Any
 
 HOLDER_DUMMY_KEY = "agentkit-holder-dummy"
 DUMMY_KEY = HOLDER_DUMMY_KEY
 PR_SET_DUMPABLE = 4
+PR_GET_DUMPABLE = 3
+DEFAULT_MAX_REQUESTS = 4096
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_WALL_SECONDS = 4 * 60 * 60.0
+DEFAULT_MAX_TOKENS_CAP = 32768
+_REDACTED = b"***REDACTED***"
+_SUPERVISOR_READY_MARKER = b"SUPERVISOR_SEALED_READY\n"
+_SUPERVISOR_READY_TIMEOUT_S = 2.0
 
 
-def _seal_process() -> bool:
-    """Set Linux PR_SET_DUMPABLE=0 (best effort; stdlib ctypes only).
+class _DuplicateJSONKey(ValueError):
+    """Raised when a JSON request object contains duplicate keys."""
 
-    The holder process calls this before reading the secret pipe so the real
-    credential is never resident in a dumpable process.  Unsupported platforms
-    or restricted seccomp environments return False and never raise.
-    """
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateJSONKey(key)
+        obj[key] = value
+    return obj
+
+
+def _get_dumpable() -> int | None:
+    """Return Linux PR_GET_DUMPABLE, or None when unavailable."""
+    if not sys.platform.startswith("linux"):
+        return None
     try:
         import ctypes
 
         libc = ctypes.CDLL(None, use_errno=True)
-        return int(libc.prctl(int(PR_SET_DUMPABLE), 0, 0, 0, 0)) == 0
-    except Exception:  # noqa: BLE001 - hardening must never crash the holder
+        return int(libc.prctl(int(PR_GET_DUMPABLE), 0, 0, 0, 0))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _seal_process() -> bool:
+    """Set Linux PR_SET_DUMPABLE=0 and verify PR_GET_DUMPABLE==0."""
+    if not sys.platform.startswith("linux"):
         return False
-DEFAULT_MAX_REQUESTS = 4096
-DEFAULT_MAX_BYTES = 64 * 1024 * 1024
-DEFAULT_WALL_SECONDS = 4 * 60 * 60.0
-_REDACTED = b"***REDACTED***"
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if int(libc.prctl(int(PR_SET_DUMPABLE), 0, 0, 0, 0)) != 0:
+            return False
+        return int(libc.prctl(int(PR_GET_DUMPABLE), 0, 0, 0, 0)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_traced() -> bool:
+    """Return True when /proc/self/status reports a non-zero TracerPid."""
+    try:
+        with open("/proc/self/status", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("TracerPid:"):
+                    try:
+                        return int(line.split(":", 1)[1].strip()) > 0
+                    except ValueError:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _close_quiet(*fds: int | None) -> None:
+    for fd in fds:
+        if fd is None:
+            continue
+        try:
+            os.close(int(fd))
+        except (OSError, TypeError, ValueError):
+            pass
+
+
+def _write_error_ready(fd: int | None, code: str) -> None:
+    if fd is None:
+        return
+    try:
+        _write_all_fd(int(fd), json.dumps({"error": code}).encode("utf-8"))
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 class _BudgetExceeded(Exception):
@@ -193,7 +257,7 @@ def _proxy_map(proxies: dict[str, str] | None) -> dict[str, str]:
     return out
 
 
-class _HolderHTTPServer(http.server.ThreadingHTTPServer):
+class _HolderHTTPServerMixin:
     daemon_threads = True
     allow_reuse_address = True
 
@@ -202,7 +266,7 @@ class _HolderHTTPServer(http.server.ThreadingHTTPServer):
         super().__init__(server_address, RequestHandlerClass)
 
 
-class _HolderHandler(http.server.BaseHTTPRequestHandler):
+class _HolderHandlerMixin:
     protocol_version = "HTTP/1.1"
     server_version = "agentkit-key-holder/0.1"
     sys_version = ""
@@ -223,6 +287,15 @@ class _HolderHandler(http.server.BaseHTTPRequestHandler):
 
     def _forbidden(self) -> None:
         self._send_json(403, "forbidden method")
+
+    def send_error(self, code, message=None, explain=None):
+        # An oversized Authorization header is an authentication failure for
+        # this holder, not an infrastructure error: keep the public contract
+        # (403) instead of letting the stdlib HTTP parser emit 431.
+        if int(code) == 431:
+            self._send_json(403, "authorization header too large")
+            return
+        super().send_error(code, message, explain)
 
     def _send_json(self, code: int, message: str) -> None:
         payload = json.dumps(
@@ -273,6 +346,24 @@ class _HolderHandler(http.server.BaseHTTPRequestHandler):
         if not self._target_allowed() or not self._host_allowed():
             self._send_json(403, "forbidden path or host")
             return
+        supplied = (self.headers.get("Authorization") or "").strip()
+        expected = f"Bearer {self.holder.caller_token}" if self.holder.caller_token else ""
+        # Compare UTF-8 bytes: hmac.compare_digest() rejects non-ASCII str
+        # operands with TypeError (an unhandled crash/connection drop), while
+        # any malformed, non-ASCII, or oversized Authorization must be a clean
+        # 403.  Keep a bounded length before doing the constant-time compare.
+        if not expected or not supplied or len(supplied) > 4096:
+            self._send_json(403, "holder caller authentication required")
+            return
+        try:
+            supplied_bytes = supplied.encode("utf-8")
+            expected_bytes = expected.encode("utf-8")
+        except (AttributeError, UnicodeError):
+            self._send_json(403, "holder caller authentication required")
+            return
+        if not hmac.compare_digest(supplied_bytes, expected_bytes):
+            self._send_json(403, "holder caller authentication required")
+            return
         if (self.headers.get("Transfer-Encoding") or "").strip():
             self._send_json(403, "chunked request bodies are not allowed")
             return
@@ -307,7 +398,65 @@ class _HolderHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, "incomplete request body")
                 return
         try:
-            self.holder.charge_request(len(body))
+            parsed = (
+                json.loads(
+                    body.decode("utf-8"),
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
+                if body
+                else {}
+            )
+        except _DuplicateJSONKey as e:
+            self._send_json(400, f"duplicate JSON key: {e}")
+            return
+        except (ValueError, UnicodeError):
+            self._send_json(400, "invalid JSON request body")
+            return
+        if not isinstance(parsed, dict):
+            self._send_json(400, "request body must be a JSON object")
+            return
+        pinned = self.holder.pinned_model
+        if not pinned:
+            self._send_json(403, "model pinning is not configured")
+            return
+        if str(parsed.get("model") or "") != pinned:
+            self._send_json(403, "model is pinned by the manager")
+            return
+        if "n" in parsed:
+            n_val = parsed.get("n")
+            if isinstance(n_val, bool) or not isinstance(n_val, int) or n_val != 1:
+                self._send_json(400, "n must be 1")
+                return
+        cap = self.holder.max_tokens_cap
+        if cap is not None:
+            for field in ("max_tokens", "max_completion_tokens"):
+                if field not in parsed:
+                    continue
+                val = parsed.get(field)
+                if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                    self._send_json(400, f"{field} must be a positive integer")
+                    return
+                if val > cap:
+                    self._send_json(400, f"{field} exceeds holder cap {cap}")
+                    return
+        allowed_fields = {
+            "model", "messages", "tools", "tool_choice", "temperature",
+            "top_p", "max_tokens", "max_completion_tokens", "n", "stream",
+            "stop", "response_format", "user", "presence_penalty",
+            "frequency_penalty", "seed", "parallel_tool_calls", "logprobs",
+            "top_logprobs", "reasoning_effort",
+        }
+        if any(k not in allowed_fields for k in parsed):
+            self._send_json(400, "request field not allowed")
+            return
+        if "max_tokens" not in parsed and "max_completion_tokens" not in parsed:
+            effective_cap = cap if cap is not None else DEFAULT_MAX_TOKENS_CAP
+            parsed["max_tokens"] = effective_cap
+        forward_body = json.dumps(
+            parsed, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        try:
+            self.holder.charge_request(len(forward_body))
         except _BudgetExceeded as e:
             self._send_json(e.status, e.message)
             return
@@ -326,7 +475,7 @@ class _HolderHandler(http.server.BaseHTTPRequestHandler):
             headers["Authorization"] = f"Bearer {self.holder.api_key}"
 
         upstream_url = self.holder.upstream_url
-        req = urllib.request.Request(upstream_url, data=body, headers=headers, method="POST")
+        req = urllib.request.Request(upstream_url, data=forward_body, headers=headers, method="POST")
         try:
             resp = self.holder.opener.open(req, timeout=self.holder.request_timeout())
         except urllib.error.HTTPError as e:
@@ -425,6 +574,25 @@ class _HolderHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+_SERVER_CLASSES: tuple[type, type] | None = None
+
+
+def _server_classes() -> tuple[type, type]:
+    """Import http.server only after the holder has sealed itself."""
+    global _SERVER_CLASSES
+    if _SERVER_CLASSES is None:
+        import http.server
+
+        class _HolderHTTPServer(_HolderHTTPServerMixin, http.server.ThreadingHTTPServer):
+            pass
+
+        class _HolderHandler(_HolderHandlerMixin, http.server.BaseHTTPRequestHandler):
+            pass
+
+        _SERVER_CLASSES = (_HolderHTTPServer, _HolderHandler)
+    return _SERVER_CLASSES
+
+
 class KeyHolder:
     """In-process/standalone local proxy that holds one real credential."""
 
@@ -439,6 +607,9 @@ class KeyHolder:
         proxies: dict[str, str] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
+        caller_token: str | None = None,
+        pinned_model: str | None = None,
+        max_tokens_cap: int | None = DEFAULT_MAX_TOKENS_CAP,
     ):
         info = parse_upstream(upstream_base)
         if host not in ("127.0.0.1",):
@@ -450,6 +621,14 @@ class KeyHolder:
         self.base_path = info["base_path"]
         self.allowed_path = info["allowed_path"]
         self.api_key = str(api_key or "")
+        self.caller_token = str(caller_token) if caller_token else (
+            "agentkit-holder-" + secrets.token_urlsafe(32)
+        )
+        self.pinned_model = str(pinned_model).strip() if pinned_model is not None else ""
+        self.pinned_model = self.pinned_model or None
+        self.max_tokens_cap = (
+            None if max_tokens_cap is None else max(1, int(max_tokens_cap))
+        )
         self.max_requests = max(0, int(max_requests))
         self.max_bytes = max(0, int(max_bytes))
         self._deadline = (
@@ -472,11 +651,7 @@ class KeyHolder:
         # enabled; later changes to a worker's proxy/CA environment cannot
         # influence this holder's upstream leg.
         self._ssl_context = ssl.create_default_context()
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler(self._proxies),
-            urllib.request.HTTPSHandler(context=self._ssl_context),
-            _NoRedirectHandler(),
-        )
+        self._rebuild_opener()
         self._lock = threading.Lock()
         self._requests_used = 0
         self._bytes_used = 0
@@ -484,6 +659,34 @@ class KeyHolder:
         self._thread: threading.Thread | None = None
         self.port = int(port)
         self.base_url: str | None = None
+
+    def _rebuild_opener(self) -> None:
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(self._proxies),
+            urllib.request.HTTPSHandler(context=self._ssl_context),
+            _NoRedirectHandler(),
+        )
+
+    def configure_secret(
+        self,
+        api_key: str,
+        *,
+        caller_token: str | None = None,
+        proxies: dict[str, str] | None = None,
+        pinned_model: str | None = None,
+        max_tokens_cap: int | None = None,
+    ) -> None:
+        """Install the credential only after the holder is sealed and ready."""
+        self.api_key = str(api_key or "")
+        if caller_token:
+            self.caller_token = str(caller_token)
+        if proxies is not None:
+            self._proxies = _proxy_map(proxies)
+        if pinned_model is not None:
+            self.pinned_model = str(pinned_model).strip() or None
+        if max_tokens_cap is not None:
+            self.max_tokens_cap = max(1, int(max_tokens_cap))
+        self._rebuild_opener()
 
     @property
     def upstream_url(self) -> str:
@@ -527,7 +730,8 @@ class KeyHolder:
     def start(self) -> str:
         if self._server is not None:
             return self.base_url or ""
-        srv = _HolderHTTPServer(("127.0.0.1", int(self.port)), _HolderHandler, self)
+        srv_cls, handler_cls = _server_classes()
+        srv = srv_cls(("127.0.0.1", int(self.port)), handler_cls, self)
         self._server = srv
         self.port = int(srv.server_address[1])
         self.base_url = f"http://127.0.0.1:{self.port}{self.base_path}"
@@ -603,11 +807,39 @@ def _write_all_fd(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _wait_supervisor_sealed_ready(fd: int, timeout: float) -> bool:
+    """Wait for the supervisor child's sealed-ready marker (stdlib only)."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    data = bytearray()
+    while True:
+        if _SUPERVISOR_READY_MARKER in data:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            readable, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            return False
+        if not readable:
+            return False
+        try:
+            chunk = os.read(fd, 256)
+        except OSError:
+            return False
+        if not chunk:
+            return _SUPERVISOR_READY_MARKER in data
+        data.extend(chunk)
+        if len(data) > 4096:
+            return False
+
+
 def _worker_gone(pid: int) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return True
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
         after = raw.rsplit(")", 1)[1].strip()
         state = after.split(" ", 1)[0] if after else ""
         return state in ("Z", "X", "x")
@@ -642,37 +874,134 @@ def _read_control_pid(fd: int | None) -> int | None:
         return None
 
 
-def _maybe_invoke_supervisor(runs_dir: str | None, run_id: str | None, api_key: str) -> None:
+def _maybe_invoke_supervisor(
+    runs_dir: str | None,
+    run_id: str | None,
+    api_key: str,
+    supervisor_spec: Any,
+) -> None:
+    """Spawn the terminal supervisor from stdlib-only holder code.
+
+    The manager supplies the already-built supervisor argv/env in the private
+    secret payload.  The holder process itself never imports package code from
+    a worker-writable sys.path; it only hands the credential over a one-time
+    pipe fd to the separately spawned supervisor.
+    """
     if not runs_dir or not run_id or not api_key:
         return
+    if not isinstance(supervisor_spec, dict):
+        return
     try:
-        from . import store as st
-        from . import supervisor as duty
-
-        store = st.RunStore(Path(runs_dir))
-        run_dir = store.run_dir(run_id)
-        status = st.read_json(run_dir / "status.json")
+        run_dir = os.path.join(str(runs_dir), str(run_id))
+        with open(os.path.join(run_dir, "status.json"), "r", encoding="utf-8") as fh:
+            status = json.load(fh)
         if not isinstance(status, dict) or status.get("state") not in ("done", "failed"):
             return
-        state = st.read_json(run_dir / "supervisor-state.json")
-        if isinstance(state, dict) and state.get("acked_id"):
+        state_path = os.path.join(run_dir, "supervisor-state.json")
+        if os.path.exists(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+                if isinstance(state, dict) and state.get("acked_id"):
+                    return
+            except (OSError, ValueError):
+                pass
+        cmd = [str(x) for x in (supervisor_spec.get("cmd") or [])]
+        if not cmd:
             return
-        allowed = st.key_handoff_allowed()
-        if allowed:
-            duty.invoke_supervisor(store, api_key=api_key, wait_s=0.0)
-        else:
-            duty.invoke_supervisor(store, key_handoff_refused=True, wait_s=0.0)
+        env = {
+            str(k): str(v)
+            for k, v in (supervisor_spec.get("env") or {}).items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
+        allowed = bool(supervisor_spec.get("key_handoff_allowed"))
+        refused = bool(supervisor_spec.get("key_handoff_refused"))
+        raw_proxy_creds = supervisor_spec.get("proxy_credentials")
+        proxy_creds: dict[str, str] = {}
+        if isinstance(raw_proxy_creds, dict):
+            for name, value in raw_proxy_creds.items():
+                if (
+                    isinstance(name, str)
+                    and name in (
+                        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                        "http_proxy", "https_proxy", "all_proxy",
+                    )
+                    and isinstance(value, str)
+                    and value
+                ):
+                    proxy_creds[name] = value
+        read_fd: int | None = None
+        key_w: int | None = None
+        ready_r: int | None = None
+        ready_w: int | None = None
+        proxy_r: int | None = None
+        proxy_w: int | None = None
+        try:
+            if allowed:
+                # Issue #112 M4: empty pipes only.  The child seals and signals
+                # sealed-ready before the holder writes the credential.
+                read_fd, key_w = os.pipe()
+                ready_r, ready_w = os.pipe()
+                os.set_inheritable(read_fd, True)
+                os.set_inheritable(ready_w, True)
+                cmd = [
+                    *cmd,
+                    "--api-key-fd",
+                    str(read_fd),
+                    "--sealed-ready-fd",
+                    str(ready_w),
+                ]
+                if proxy_creds:
+                    proxy_r, proxy_w = os.pipe()
+                    os.set_inheritable(proxy_r, True)
+                    cmd += ["--proxy-fd", str(proxy_r)]
+            elif refused:
+                cmd = [*cmd, "--key-handoff-refused"]
+            subprocess.Popen(
+                cmd,
+                cwd="/",
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=tuple(
+                    fd for fd in (read_fd, ready_w, proxy_r) if fd is not None
+                ),
+            )
+            for child_fd in (read_fd, ready_w, proxy_r):
+                if child_fd is not None:
+                    try:
+                        os.close(child_fd)
+                    except OSError:
+                        pass
+            read_fd = ready_w = proxy_r = None
+            if key_w is not None and ready_r is not None:
+                if _wait_supervisor_sealed_ready(
+                    ready_r, _SUPERVISOR_READY_TIMEOUT_S
+                ):
+                    _write_all_fd(key_w, api_key.encode("utf-8"))
+                    if proxy_w is not None:
+                        _write_all_fd(
+                            proxy_w,
+                            json.dumps(proxy_creds, separators=(",", ":")).encode(
+                                "utf-8"
+                            ),
+                        )
+        finally:
+            for fd in (read_fd, key_w, ready_r, ready_w, proxy_r, proxy_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
     except Exception:  # noqa: BLE001 - cleanup hook must never crash holder
         return
 
 
 def main(argv: list[str] | None = None) -> int:
     """Internal process entry point used by the manager spawner."""
-    # Seal before parsing argv or reading the secret fd.  The secret pipe is
-    # the only copy of the real credential outside the manager; reading it
-    # while dumpable would expose /proc/<pid>/mem and /proc/<pid>/fd to
-    # same-UID processes.
-    _seal_process()
     parser = argparse.ArgumentParser(prog="agentkit.key_holder")
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--secret-fd", type=int, required=True)
@@ -685,40 +1014,82 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", default=None)
     args = parser.parse_args(argv)
 
-    secret_raw = _read_all_fd(args.secret_fd)
-    try:
-        secret_obj = json.loads(secret_raw.decode("utf-8", errors="replace"))
-    except (ValueError, UnicodeError):
-        secret_obj = {"api_key": secret_raw.decode("utf-8", errors="replace")}
-    if isinstance(secret_obj, dict):
-        api_key = str(secret_obj.get("api_key") or "")
-        proxies = secret_obj.get("proxies") if isinstance(secret_obj.get("proxies"), dict) else {}
-    else:
-        api_key = str(secret_obj or "")
-        proxies = {}
+    # K1: seal and verify the tracer state before any secret can exist in this
+    # process.  Failure is fail-closed: never continue to read --secret-fd.
+    if not _seal_process():
+        _write_error_ready(args.ready_fd, "seal_failed")
+        _close_quiet(args.ready_fd, args.secret_fd, args.control_fd)
+        return 2
+    if _get_dumpable() != 0:
+        _write_error_ready(args.ready_fd, "dumpable")
+        _close_quiet(args.ready_fd, args.secret_fd, args.control_fd)
+        return 2
+    if _is_traced():
+        _write_error_ready(args.ready_fd, "traced")
+        _close_quiet(args.ready_fd, args.secret_fd, args.control_fd)
+        return 2
 
+    # Start the listener before HOLDER_READY so the manager learns the port,
+    # but with no credential and no caller token: every request is 403 until
+    # the manager has received HOLDER_READY and sent the secret payload.
     holder = KeyHolder(
         args.upstream,
-        api_key,
+        "",
         max_requests=args.max_requests,
         max_bytes=args.max_bytes,
         wall_seconds=args.wall_seconds,
-        proxies=proxies,
+        caller_token="",
     )
     worker_pid: int | None = None
     done = threading.Event()
     try:
         base_url = holder.start()
+        code_origin = str(globals().get("__file__") or "")
+        if not code_origin or code_origin.startswith("<"):
+            code_origin = "memfd:agentkit-key-holder"
         ready = json.dumps(
-            {"port": holder.port, "base_url": base_url, "pid": os.getpid()}
+            {
+                "ready": "HOLDER_READY",
+                "sealed": True,
+                "port": holder.port,
+                "base_url": base_url,
+                "pid": os.getpid(),
+                "sys_path": list(sys.path),
+                "holder_code_origin": code_origin,
+            }
         ).encode("utf-8")
         try:
             _write_all_fd(args.ready_fd, ready)
+        except OSError:
+            holder.stop()
+            _close_quiet(args.secret_fd, args.control_fd)
+            return 2
         finally:
-            try:
-                os.close(args.ready_fd)
-            except OSError:
-                pass
+            _close_quiet(args.ready_fd)
+
+        secret_raw = _read_all_fd(args.secret_fd)
+        if not secret_raw:
+            return 2
+        try:
+            secret_obj = json.loads(secret_raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeError):
+            return 2
+        if not isinstance(secret_obj, dict):
+            return 2
+        api_key = str(secret_obj.get("api_key") or "")
+        caller_token = str(secret_obj.get("holder_token") or "")
+        proxies = secret_obj.get("proxies") if isinstance(secret_obj.get("proxies"), dict) else {}
+        if not api_key or not caller_token:
+            return 2
+        pinned_model = secret_obj.get("pinned_model")
+        max_tokens_cap = secret_obj.get("max_tokens_cap")
+        holder.configure_secret(
+            api_key,
+            caller_token=caller_token,
+            proxies=proxies,
+            pinned_model=str(pinned_model) if pinned_model else None,
+            max_tokens_cap=max_tokens_cap if isinstance(max_tokens_cap, int) else None,
+        )
 
         def _watch() -> None:
             nonlocal worker_pid
@@ -731,10 +1102,11 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=_watch, name="agentkit-holder-watch", daemon=True).start()
         while not done.wait(0.2):
             pass
-        # Release the listening port immediately when the worker is gone.
         holder.stop()
         if worker_pid is not None:
-            _maybe_invoke_supervisor(args.runs_dir, args.run_id, api_key)
+            _maybe_invoke_supervisor(
+                args.runs_dir, args.run_id, api_key, secret_obj.get("supervisor")
+            )
         return 0
     finally:
         holder.stop()

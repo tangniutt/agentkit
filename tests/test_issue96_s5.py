@@ -176,9 +176,12 @@ def test_issue96_s5_b2_same_config_without_insecure_flag_refuses(tmp_path, repo)
 
 
 def test_issue96_s5_c1_holder_seals_before_reading_the_key(monkeypatch):
+    import os
+
     from agentkit import key_holder
 
     events: list[str] = []
+    ready_chunks: list[bytes] = []
 
     class _StopAfterRead(Exception):
         pass
@@ -187,26 +190,44 @@ def test_issue96_s5_c1_holder_seals_before_reading_the_key(monkeypatch):
         events.append("seal")
         return True
 
+    def _ready(fd, data):
+        events.append("ready")
+        ready_chunks.append(bytes(data))
+        os.write(fd, data)
+
     def _read(fd):
         events.append("read")
         raise _StopAfterRead()
 
-    monkeypatch.setattr(key_holder, "_seal_process", _seal)
-    monkeypatch.setattr(key_holder, "_read_all_fd", _read)
-    with pytest.raises(_StopAfterRead):
-        key_holder.main(
-            [
-                "--upstream",
-                "http://127.0.0.1:9/v1",
-                "--secret-fd",
-                "10",
-                "--ready-fd",
-                "11",
-                "--control-fd",
-                "12",
-            ]
-        )
-    assert events[:2] == ["seal", "read"], events
+    secret_r, secret_w = os.pipe()
+    ready_r, ready_w = os.pipe()
+    ctrl_r, ctrl_w = os.pipe()
+    try:
+        monkeypatch.setattr(key_holder, "_seal_process", _seal)
+        monkeypatch.setattr(key_holder, "_write_all_fd", _ready)
+        monkeypatch.setattr(key_holder, "_read_all_fd", _read)
+        with pytest.raises(_StopAfterRead):
+            key_holder.main(
+                [
+                    "--upstream",
+                    "http://127.0.0.1:9/v1",
+                    "--secret-fd",
+                    str(secret_r),
+                    "--ready-fd",
+                    str(ready_w),
+                    "--control-fd",
+                    str(ctrl_r),
+                ]
+            )
+    finally:
+        for fd in (secret_w, ready_r, ctrl_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    # K1: seal -> HOLDER_READY -> secret read; never the reverse.
+    assert events[:3] == ["seal", "ready", "read"], events
+    assert ready_chunks and b"HOLDER_READY" in ready_chunks[0]
 
 
 def test_issue96_s5_c2_holder_env_has_no_poisoned_inheritance(tmp_path, monkeypatch):
