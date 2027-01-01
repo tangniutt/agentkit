@@ -68,7 +68,9 @@ def _secret_fd_arg(text: str) -> int:
 
 
 def emit(obj: dict) -> int:
-    sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+    # One shared serializer: every command gets valid single-line JSON with
+    # surrogates/line separators/bidi controls escaped.
+    sys.stdout.write(runner.one_line(obj) + "\n")
     sys.stdout.flush()
     return 0
 
@@ -84,26 +86,12 @@ def env_fail(msg: str, reason: str = "env_error", next_cmd: str = "agentkit run 
 
 
 STATUS_LINE_LIMIT = 800
-# Documented failure reason codes (README contract).  Short identifier-like
-# values are also treated as enum-like so future codes are never shortened.
-KNOWN_REASON_ENUMS = frozenset(
-    {
-        "step_limit",
-        "wall_limit",
-        "model_error",
-        "crash",
-        "empty_submission",
-        "needs_input",
-        "cancelled",
-        "env_error",
-    }
-)
-REASON_ENUM_MAX_LEN = 64
+# Documented failure reason codes (README contract).  This is the exact enum:
+# anything else is normalized to ``crash`` with the original kept in detail.
+KNOWN_REASON_ENUMS = frozenset(runner.KNOWN_REASON_ENUMS)
 
 
 def _is_contract_reason(value: str) -> bool:
-    # Future enum-like codes may contain punctuation (- . :) that Python's
-    # str.isidentifier() rejects; delegate to the shared bounded alphabet.
     return runner.is_contract_reason(value)
 
 
@@ -115,15 +103,24 @@ def _bounded_status_view(
 ) -> tuple[dict, str]:
     """Normalize ``reason`` and keep the one-line view bounded.
 
-    ``reason`` is a contract enum (or identifier-like future code): unknown
-    free-text values are normalized to ``crash`` with the original retained in
-    ``detail`` (issue #99).  Contract values and the executable ``next`` are
+    ``reason`` must be one of the documented contract enums: any other value
+    is normalized to ``crash`` with the original retained safely (single-line
+    escaped) in ``detail`` (issue #114 M5).  Contract values and executable ``next`` are
     never truncated; only non-contract free-text fields (``detail`` etc.) may
     be shortened or dropped to meet the soft *limit*.  If the contract fields
     themselves exceed *limit* the line is allowed to be longer.
     """
     def _line(obj: dict) -> str:
         return runner.one_line(obj)
+
+    # Free-text fields must be safe before line measurement/truncation; this
+    # keeps a control or surrogate from expanding inside a later JSON escape.
+    for field in free_fields:
+        if field == "reason":
+            continue
+        value = view.get(field)
+        if isinstance(value, str):
+            view[field] = runner.sanitize_text(value)
 
     state = view.get("state")
     raw_reason = view.get("reason")
@@ -308,7 +305,14 @@ def build_parser() -> argparse.ArgumentParser:
     db.add_argument("--out", default=None, help="write one self-contained HTML snapshot")
     db.add_argument("--serve", action="store_true", help="serve the dashboard over localhost")
     db.add_argument("--port", type=int, default=None, help="port for --serve (default 8765; 0 picks a free port)")
-    db.add_argument("--host", default="127.0.0.1")
+    db.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "bind host for --serve (default 127.0.0.1; empty and '0' are "
+            "rejected; type 0.0.0.0 or :: explicitly for a wildcard bind)"
+        ),
+    )
     db.add_argument(
         "--allow-host",
         dest="allow_hosts",
@@ -424,11 +428,25 @@ def cmd_run_result(ns) -> int:
         return OK
     if state == "done":
         patch = run_dir / "patch.diff"
-        if not patch.is_file():
-            return env_fail(
-                f"run {ns.run_id} is done but patch.diff is missing",
-                next_cmd=runner.next_for(store, ns.run_id, status),
+        patch_issue = runner.done_patch_issue(run_dir)
+        if patch_issue is not None:
+            # status.json alone is advisory telemetry; do not present a
+            # forged/incomplete done as a done-with-patch result, and never
+            # hand back ``run result`` as next (that is a non-transient loop).
+            honest = dict(status)
+            honest["state"] = "failed"
+            honest["reason"] = "crash"
+            out = runner.status_view(store, ns.run_id, honest)
+            out["state"] = "failed"
+            out["reason"] = "crash"
+            out["detail"] = runner.sanitize_text(
+                f"run {ns.run_id} claims done but patch.diff is {patch_issue}"
             )
+            out["next"] = _run_list_next(store)
+            out.pop("patch", None)
+            out, _line = _bounded_status_view(out, free_fields=("detail", "reason"))
+            emit(out)
+            return FAILED
         brief = read_json(run_dir / "brief.json") or {}
         view = {
             "run_id": ns.run_id,
@@ -459,7 +477,7 @@ def cmd_run_result(ns) -> int:
     # A normalized unknown reason already carries its original value in
     # detail; otherwise preserve the capped free-text detail as before.
     if not out.get("detail") and status.get("detail"):
-        out["detail"] = str(status["detail"])[:300]
+        out["detail"] = runner.sanitize_text(str(status["detail"])[:300])
     out, _line = _bounded_status_view(out, free_fields=("detail", "reason"))
     emit(out)
     return ENV if out.get("reason") == "env_error" else FAILED
@@ -655,6 +673,7 @@ def cmd_supervise(ns) -> int:
     elif not st.key_handoff_allowed():
         st.clear_process_api_key()
     store = _store(ns)
+    store.cleanup_all_status_garbage()
     if not api_key and st.env_needs_scrub():
         # This process still carries credentials (or non-whitelisted env).
         # M4: if an allowed key is already held, scrub in place and continue
@@ -714,6 +733,10 @@ def cmd_dashboard(ns) -> int:
         return rc
     if ns.port is not None and (ns.port < 0 or ns.port > 65535):
         raise UsageError("--port must be between 0 and 65535")
+    try:
+        host = dashboard_mod.validate_bind_host(ns.host)
+    except ValueError as e:
+        raise UsageError(str(e)) from e
     allow_hosts: list[str] = []
     for raw in getattr(ns, "allow_hosts", None) or []:
         normalized = dashboard_mod._normalize_host_header(raw)
@@ -722,7 +745,7 @@ def cmd_dashboard(ns) -> int:
         allow_hosts.append(normalized)
     port = 8765 if ns.port is None else ns.port
     return dashboard_mod.serve_runs(
-        store.runs_dir, host=ns.host, port=port, allow_hosts=allow_hosts
+        store.runs_dir, host=host, port=port, allow_hosts=allow_hosts
     )
 
 
