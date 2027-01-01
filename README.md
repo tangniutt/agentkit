@@ -77,12 +77,12 @@ Model via `--model` / `AGENTKIT_MODEL`, endpoint `AGENTKIT_API_BASE`, key
 Exit codes: **0** ok/done, **1** failed, **2** usage error, **3** environment
 error (missing/non-git repo, disk full, unknown run id, docker failure). Every
 failure JSON carries `reason` and `next`, a directly executable shell command.
-`reason` is always a contract code: the documented enums are `step_limit`,
+`reason` is always one of the documented contract enums: `step_limit`,
 `wall_limit`, `model_error`, `crash`, `empty_submission`, `needs_input`,
-`cancelled`, `env_error`; identifier-like future codes using
-`[A-Za-z_][A-Za-z0-9_.:-]{0,63}` are preserved (lower-cased and trimmed).
-Unknown or malformed reason values are normalized to `crash` and the original
-value is retained in `detail`.
+`cancelled`, `env_error` (case-insensitive, surrounding spaces trimmed). Any
+other reason value is normalized to `crash` and the original value is retained
+safely in `detail` (control characters, line separators, bidi controls, and
+lone surrogates are escaped so every output stays one line of JSON).
 
 - `run start` creates the run dir + detached git worktree from `--base`
   (default `HEAD`) and returns immediately. Same `--key` returns the existing
@@ -94,8 +94,11 @@ value is retained in `detail`.
   `run status` also self-heals on read. The guardian is spawned before the
   worker and the idempotency key is recorded before either child starts, so a
   manager killed immediately after worker spawn cannot leave an unsupervised
-  worker or make a same-key rerun launch a second one. The wall/grace clock
-  starts at actual worker spawn, not during worktree preparation. After a
+  worker or make a same-key rerun launch a second one. The wall limit and
+  wall/grace clock origin are carried by the manager-spawned guardian in its
+  own argv (with manager-written brief/event fallbacks for direct recovery),
+  never read from worker-writable `status.json`; they start at manager launch,
+  not during worktree preparation. After a
   worker dies, children still in its process group (docker exec, git, shell
   helpers) are reaped only after member identity is verified (inherited
   run-id marker or recorded kernel start time); a recycled pgid whose identity

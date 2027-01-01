@@ -39,6 +39,11 @@ TERMINAL_STATES = {"done", "failed"}
 DEFAULT_POLL_SECONDS = 20.0
 
 
+# Upper bound for --n: enough for practical best-of runs without allowing
+# accidental huge fan-out (e.g. --n 99999999999999999999).
+MAX_BESTOF_N = 64
+
+
 class UsageError(Exception):
     """Bad command line arguments."""
 
@@ -86,7 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--repo", required=True, help="git repository to work in")
     p.add_argument("--task", required=True, help="task text passed to every attempt")
-    p.add_argument("--n", type=int, required=True, help="number of parallel attempts")
+    p.add_argument(
+        "--n",
+        type=int,
+        required=True,
+        help=f"number of parallel attempts (1-{MAX_BESTOF_N})",
+    )
     p.add_argument(
         "--check",
         dest="checks",
@@ -252,6 +262,8 @@ def _validate(ns) -> None:
         raise UsageError("--task must be non-empty")
     if isinstance(ns.n, bool) or not isinstance(ns.n, int) or ns.n < 1:
         raise UsageError("--n must be a positive integer")
+    if ns.n > MAX_BESTOF_N:
+        raise UsageError(f"--n is too large: maximum is {MAX_BESTOF_N}")
     _validate_positive_finite(ns.poll_seconds, "--poll-seconds")
     if ns.wall_minutes is not None:
         wall = _validate_positive_finite(ns.wall_minutes, "--wall-minutes")

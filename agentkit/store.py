@@ -50,6 +50,12 @@ REASONS = (
 
 MARKER = ".agentkit-run"
 
+# L2 (#114): stale atomic-write temp files and corrupt-status quarantine dirs
+# must not grow without bound.  A temp older than this many seconds cannot
+# belong to a writer that is still in its rename window; a fresh one can.
+STATUS_TMP_STALE_S = 60.0
+STATUS_CORRUPT_KEEP = 3
+
 STATUS_FIELDS = (
     "run_id",
     "state",
@@ -161,6 +167,73 @@ def read_json(path: Path) -> dict | None:
     except (OSError, ValueError, UnicodeError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _corrupt_quarantine_order(entry: os.DirEntry, info: os.stat_result) -> tuple:
+    """Order status.json.corrupt-* dirs oldest -> newest.
+
+    Quarantine names end in the writer's monotonic_ns, which is the most
+    reliable creation order across processes on one boot.  Names without a
+    numeric suffix fall back to mtime.
+    """
+    name = entry.name
+    suffix = name.rsplit("-", 1)[-1] if "-" in name else ""
+    if suffix.isdigit():
+        return (1, int(suffix), info.st_mtime_ns, name)
+    return (0, info.st_mtime_ns, 0, name)
+
+
+def cleanup_status_garbage(
+    run_dir: Path | str,
+    *,
+    stale_tmp_s: float = STATUS_TMP_STALE_S,
+    keep_corrupt: int = STATUS_CORRUPT_KEEP,
+) -> list[str]:
+    """Best-effort cleanup of status writer garbage in one run directory.
+
+    Removes only regular ``status.json.*.tmp`` files older than *stale_tmp_s*
+    (a fresh temp may belong to a concurrent atomic writer) and caps
+    ``status.json.corrupt-*`` quarantine directories to the newest
+    *keep_corrupt*.  Symlinks are never traversed or followed.
+    """
+    run_dir = Path(run_dir)
+    removed: list[str] = []
+    try:
+        entries = list(os.scandir(run_dir))
+    except OSError:
+        return removed
+    now = time.time()
+    corrupt: list[tuple[tuple, Path, str]] = []
+    for entry in entries:
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        name = entry.name
+        if name.startswith("status.json.") and name.endswith(".tmp"):
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if now - info.st_mtime <= max(0.0, stale_tmp_s):
+                continue
+            try:
+                os.unlink(entry.path)
+                removed.append(name)
+            except OSError:
+                pass
+        elif name.startswith("status.json.corrupt-"):
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            corrupt.append((_corrupt_quarantine_order(entry, info), Path(entry.path), name))
+    keep = max(0, keep_corrupt)
+    if len(corrupt) > keep:
+        corrupt.sort(key=lambda item: item[0])
+        for _key, path, name in corrupt[: len(corrupt) - keep]:
+            try:
+                shutil.rmtree(path)
+                removed.append(name)
+            except OSError:
+                pass
+    return removed
 
 
 def _read_required_json(path: Path, what: str) -> dict:
@@ -525,12 +598,18 @@ def kill_tree(
     *,
     expected_start_time: object = None,
     run_id: object = None,
+    identity_verified: bool = False,
 ) -> None:
     """SIGKILL a process, its process group and all its descendants.
 
     When *expected_start_time* is supplied and the leader is still alive, the
     kill is refused unless the kernel start time matches it, so a recycled pid
-    can never be signalled.
+    can never be signalled.  A process group is only signalled after identity
+    is verified as this run's: either the leader's kernel start time matches
+    the recorded incarnation, the caller proved run ownership
+    (``identity_verified=True``), or the leader carries the run-id marker.
+    Without that proof we may still signal the explicit pid/descendants but
+    never ``killpg`` an unverified group (issue #114 I2).
 
     If the leader is already dead, surviving same-group children are still
     cleaned up by process group (issue #65): ``kill_process_group`` first
@@ -541,19 +620,28 @@ def kill_tree(
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return
     if pid_alive(pid):
-        if expected_start_time is not None and not pid_start_matches(pid, expected_start_time):
-            return
+        start_verified = False
+        if expected_start_time is not None:
+            if not pid_start_matches(pid, expected_start_time):
+                return
+            start_verified = True
+        group_verified = bool(
+            identity_verified
+            or start_verified
+            or (run_id is not None and process_has_run_marker(pid, run_id))
+        )
         targets = set(_descendants(pid))
         targets.add(pid)
-        try:
-            pgid = os.getpgid(pid)
-            if pgid == pid:
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except OSError:
-                    pass
-        except OSError:
-            pass
+        if group_verified:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid == pid:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
         for p in targets:
             try:
                 os.kill(p, signal.SIGKILL)
@@ -721,7 +809,31 @@ class RunStore:
 
     # --- status ----------------------------------------------------------
     def read_status(self, run_id: str) -> dict | None:
+        cleanup_status_garbage(self.run_dir(run_id))
         return read_json(self.run_dir(run_id) / "status.json")
+
+    def cleanup_status_garbage(self, run_id: str) -> list[str]:
+        return cleanup_status_garbage(self.run_dir(run_id))
+
+    def cleanup_all_status_garbage(self) -> list[str]:
+        """Sweep status writer garbage across all run dirs (best effort)."""
+        removed: list[str] = []
+        try:
+            entries = list(os.scandir(self.runs_dir))
+        except OSError:
+            return removed
+        ignored = {"worktrees", "queue", "inbox", "groups"}
+        for entry in entries:
+            if entry.name in ignored or entry.name.startswith("."):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            removed.extend(cleanup_status_garbage(entry.path))
+        return removed
 
     def write_status(self, run_id: str, status: dict) -> None:
         path = self.run_dir(run_id) / "status.json"
@@ -1569,6 +1681,10 @@ def sanitize_child_env(env: dict[str, str]) -> dict[str, str]:
     for name, value in env.items():
         if is_secret_env_name(name):
             continue
+        # Manager-private run identity markers must never reach a worker's
+        # bash/Docker command environment.
+        if name in ("AGENTKIT_RUN_DIR", "AGENTKIT_RUN_ID"):
+            continue
         if name == "AGENTKIT_API_BASE" and isinstance(value, str):
             out[name] = sanitize_api_base(value)
         elif name in PROXY_ENV_NAMES and isinstance(value, str):
@@ -1699,6 +1815,8 @@ def worker_env(
     for name in PROXY_ENV_NAMES:
         if name in env:
             env[name] = sanitize_proxy_url(env[name])
+    for _private_name in ("AGENTKIT_RUN_DIR", "AGENTKIT_RUN_ID"):
+        env.pop(_private_name, None)
     env["MSWEA_SILENT_STARTUP"] = "1"
     env.setdefault("MSWEA_COST_TRACKING", "ignore_errors")
     if isolated_home is None:

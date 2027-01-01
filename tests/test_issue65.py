@@ -737,7 +737,16 @@ def test_cancel_and_wall_kill_without_start_time_still_kills_worker(tmp_path):
 
     runs_dir = tmp_path / "runs"
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            "--worker",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-legacy-cancel",
+        ],
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -757,7 +766,16 @@ def test_cancel_and_wall_kill_without_start_time_still_kills_worker(tmp_path):
             proc.wait(timeout=5)
 
     proc2 = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            "--worker",
+            "--runs-dir",
+            str(runs_dir),
+            "--run-id",
+            "r-legacy-wall",
+        ],
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

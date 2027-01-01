@@ -4,7 +4,7 @@ Covers:
 1. guardian/cancel survive corrupt or unwritable status.json and still enforce
    the wall clock / expose a terminal state through status and list;
 2. cancel never rewrites an already-terminal run after status.json corruption;
-3. the reason contract normalizes unknown values and preserves future codes;
+3. the reason contract normalizes every non-enum value to crash and preserves it in detail;
 4. a same-id run copy in another runs directory, or a symlinked status file,
    must not let cancel kill another directory's worker.
 """
@@ -447,7 +447,7 @@ def test_cancel_done_with_status_directory_does_not_rewrite_terminal(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 3. reason contract: unknown -> crash + detail, future codes preserved
+# 3. reason contract: exact documented enum; unknown -> crash + detail
 # ---------------------------------------------------------------------------
 
 
@@ -472,7 +472,7 @@ def test_future_reason_codes_with_punctuation_are_not_truncated(reason):
     assert len(runner.one_line({**view, "detail": None})) > cli.STATUS_LINE_LIMIT
 
     bounded, line = cli._bounded_status_view(view, free_fields=("detail", "reason"))
-    assert bounded["reason"] == reason, bounded
+    assert bounded["reason"] == "crash", bounded
     assert bounded["next"] == view["next"], bounded
     assert line == runner.one_line(bounded)
 
@@ -742,8 +742,8 @@ def test_non_string_and_punctuated_reasons_normalize_via_status_and_result(tmp_p
     assert out is not None and out.get("reason") == "crash", out
     assert "not" in str(out.get("detail", "")), out
 
-    # A punctuation-bearing future code is normalized for case/whitespace but
-    # remains a contract value and is never truncated.
+    # Punctuation does not make an undocumented code part of the contract:
+    # it normalizes to crash with the original retained in detail.
     _write_json(runs_dir / run_id / "status.json", {
         "run_id": run_id,
         "state": "failed",
@@ -756,15 +756,20 @@ def test_non_string_and_punctuated_reasons_normalize_via_status_and_result(tmp_p
         ["run", cmd, run_id, "--runs-dir", str(runs_dir)], env=base_env()
     )
     assert rc2 == 1, (raw2, err2)
-    assert out2 is not None and out2.get("reason") == "future-code.v2:beta", out2
-    assert "detail" not in out2 or not out2["detail"], out2
+    assert out2 is not None and out2.get("reason") == "crash", out2
+    assert "Future-Code.V2:Beta" in str(out2.get("detail", "")), out2
 
 
 def test_reason_identifier_helper_bounds_and_punctuation():
-    assert cli._is_contract_reason("future-code")
-    assert cli._is_contract_reason("future.code")
-    assert cli._is_contract_reason("future:code")
+    assert not cli._is_contract_reason("future-code")
+    assert not cli._is_contract_reason("future.code")
+    assert not cli._is_contract_reason("future:code")
+    assert not cli._is_contract_reason("done")
+    assert not cli._is_contract_reason("pwned")
+    assert not cli._is_contract_reason("\uff43\uff52\uff41\uff53\uff48")
     assert cli._is_contract_reason("  WALL_LIMIT  ")
+    for code in sorted(st.REASONS):
+        assert cli._is_contract_reason(code), code
     assert not cli._is_contract_reason("x" * 65)
     assert not cli._is_contract_reason("free text reason")
 

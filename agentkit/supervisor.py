@@ -54,6 +54,46 @@ from .store import RunStore, atomic_write_json, file_lock, read_json, run_lock, 
 
 INFRA_REASONS = frozenset({"env_error", "model_error"})
 TERMINAL_KIND = "terminal"
+TERMINAL_FACT_FILE = "terminal.json"
+
+
+def _terminal_fact(run_dir: Path | str) -> dict | None:
+    """Read the first-wins terminal fact; symlinks/corrupt data are ignored."""
+    path = Path(run_dir) / TERMINAL_FACT_FILE
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+    except OSError:
+        return None
+    data = read_json(path)
+    if not isinstance(data, dict):
+        return None
+    if data.get("state") not in ("done", "failed"):
+        return None
+    return data
+
+
+def _authoritative_status(run_dir: Path | str) -> dict | None:
+    """Advisory status.json overlaid by the immutable terminal fact, if any."""
+    root = Path(run_dir)
+    status_path = root / "status.json"
+    status = None
+    try:
+        if not status_path.is_symlink():
+            status = read_json(status_path)
+    except OSError:
+        status = None
+    fact = _terminal_fact(root)
+    if fact is None:
+        return status
+    out: dict = dict(status) if isinstance(status, dict) else {}
+    snap = fact.get("status")
+    if isinstance(snap, dict):
+        out.update(snap)
+    out["run_id"] = fact.get("run_id") or out.get("run_id") or root.name
+    out["state"] = fact.get("state")
+    out["reason"] = fact.get("reason")
+    return out
 SUPERVISOR_STATE_FILE = "supervisor-state.json"
 SUPERVISOR_LOCK_FILE = ".supervise.lock"
 QUEUE_DIRNAME = "queue"
@@ -294,7 +334,7 @@ def append_terminal_event(
     def _do() -> dict | None:
         cur = status
         if cur is None:
-            cur = read_json(run_dir / "status.json")
+            cur = _authoritative_status(run_dir)
         if not isinstance(cur, dict) or cur.get("state") not in ("done", "failed"):
             return None
         events_path = run_dir / "events.jsonl"
@@ -1297,12 +1337,13 @@ def _run_sealed_check(
         except OSError:
             pass
         watch_r = -1
+        bridge_start_time = st.process_start_time(proc.pid)
         try:
             atomic_write_json(
                 _sealed_pid_path(run_dir),
                 {
                     "pid": proc.pid,
-                    "start_time": st.process_start_time(proc.pid),
+                    "start_time": bridge_start_time,
                 },
             )
         except OSError:
@@ -1324,18 +1365,39 @@ def _run_sealed_check(
             # Kill the bwrap process itself and its descendant tree: bwrap
             # is the direct child we spawned, and its host PID stays visible
             # because agentkit never enters a PID namespace (issue #117).
-            # Capture descendants before the leader exits, then signal the
-            # leader and process group explicitly.
+            # Capture descendants before the leader exits.  Only signal the
+            # bridge's process group after identity verification; never raw
+            # killpg (#114 I2).  The Popen handle also lets us
+            # terminate/reap our direct child without leaving an orphan when
+            # identity is unavailable.
             try:
-                st.kill_tree(proc.pid)
+                st.kill_tree(
+                    proc.pid,
+                    expected_start_time=bridge_start_time,
+                    run_id=run_dir.name,
+                )
             except Exception:  # noqa: BLE001 - cleanup is best effort
                 pass
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
+                st.kill_process_group(
+                    proc.pid,
+                    expected_start_time=bridge_start_time,
+                    run_id=run_dir.name,
+                )
+            except Exception:
                 pass
             try:
-                os.kill(proc.pid, signal.SIGKILL)
+                descendants = st._descendants(proc.pid)
+            except Exception:
+                descendants = []
+            for descendant in descendants:
+                try:
+                    os.kill(descendant, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
             except OSError:
                 pass
             try:
@@ -1822,7 +1884,7 @@ def _stamp_launched_run(
 
 
 def _run_terminal_acked(store: RunStore, run_id: str) -> bool:
-    status = read_json(store.run_dir(run_id) / "status.json")
+    status = _authoritative_status(store.run_dir(run_id))
     if not isinstance(status, dict) or status.get("state") not in ("done", "failed"):
         return False
     return bool(read_state(store.run_dir(run_id)).get("acked_id"))
@@ -1890,7 +1952,7 @@ def _launch_next_brief(
             and claimed_claim.get("parent_run_id") == current_run_id
         ):
             return None
-        bound_status = read_json(store.run_dir(claimed_after) / "status.json")
+        bound_status = _authoritative_status(store.run_dir(claimed_after))
         if (
             runner._is_registered_not_started(bound_status)
             and not runner._run_launch_owner_alive(bound_status)
@@ -1988,7 +2050,7 @@ def _launch_next_brief(
                     # If that pass was killed after registration but before
                     # spawning the worker, resume it now as well (covers direct
                     # _drain_run callers, not just supervise_once's sweep).
-                    bound_status = read_json(store.run_dir(bound_id) / "status.json")
+                    bound_status = _authoritative_status(store.run_dir(bound_id))
                     if (
                         runner._is_registered_not_started(bound_status)
                         and not runner._run_launch_owner_alive(bound_status)
@@ -2127,7 +2189,7 @@ def _launch_queue_head(
 
 
 def _is_running(run_dir: Path) -> bool:
-    status = read_json(run_dir / "status.json")
+    status = _authoritative_status(run_dir)
     return isinstance(status, dict) and status.get("state") == "running"
 
 
@@ -2196,7 +2258,7 @@ def _safe_group_id(group_id: object) -> str | None:
 def _run_group(store: RunStore, run_dir: Path, status: dict | None = None) -> str | None:
     """The group a run belongs to: status.json first (runs carry it), then brief."""
     if not isinstance(status, dict):
-        status = read_json(run_dir / "status.json")
+        status = _authoritative_status(run_dir)
     if isinstance(status, dict) and "group" in status:
         gid = _safe_group_id(status.get("group"))
         if gid:
@@ -2293,7 +2355,7 @@ def _group_members(store: RunStore, group_id: str) -> list[str]:
         return []
     out: list[str] = []
     for run_dir in _iter_run_dirs(store):
-        status = read_json(run_dir / "status.json")
+        status = _authoritative_status(run_dir)
         if _group_for_run(store, run_dir, status) == gid:
             out.append(run_dir.name)
     return sorted(out)
@@ -2309,7 +2371,7 @@ def _group_all_terminal(store: RunStore, group_id: str) -> bool:
     if not members:
         return False
     for run_id in members:
-        status = read_json(store.run_dir(run_id) / "status.json")
+        status = _authoritative_status(store.run_dir(run_id))
         if not isinstance(status, dict) or status.get("state") not in ("done", "failed"):
             return False
     return True
@@ -2365,7 +2427,7 @@ def _group_snapshot(
     states: dict[str, str | None] = {}
     out: list[tuple[Path, dict, dict, bool]] = []
     for run_dir in _iter_run_dirs(store):
-        status = read_json(run_dir / "status.json")
+        status = _authoritative_status(run_dir)
         if not isinstance(status, dict):
             continue
         if _group_for_run(store, run_dir, status) != group_id:
@@ -2392,7 +2454,7 @@ def _group_snapshot(
                     reconciled = True
         if not terminals:
             continue
-        out.append((run_dir, status, terminals[-1], reconciled))
+        out.append((run_dir, status, terminals[0], reconciled))
     return states, out
 
 
@@ -2699,7 +2761,7 @@ def _settle_group(
             if run_id == winner_id or _card_exists_for_run(inbox_dir, run_id):
                 continue
             run_dir = store.run_dir(run_id)
-            status = read_json(run_dir / "status.json")
+            status = _authoritative_status(run_dir)
             if not isinstance(status, dict) or status.get("state") not in (
                 "done",
                 "failed",
@@ -2711,7 +2773,7 @@ def _settle_group(
             terminals = _terminal_events(run_dir / "events.jsonl")
             if not terminals:
                 continue
-            event = terminals[-1]
+            event = terminals[0]
             diffstat = status.get("diffstat")
             if not isinstance(diffstat, str):
                 diffstat = (
@@ -3034,8 +3096,8 @@ def _drain_run(
 ) -> dict | None:
     run_id = run_dir.name
 
-    # status.json is truth; the journal event is the wake/audit record.
-    status = read_json(run_dir / "status.json")
+    # The immutable terminal fact wins over advisory status.json.
+    status = _authoritative_status(run_dir)
     if not isinstance(status, dict):
         return None
     if _group_for_run(store, run_dir, status):
@@ -3063,7 +3125,7 @@ def _drain_run(
                 terminals = [event]
     if not terminals:
         return None
-    event = terminals[-1]
+    event = terminals[0]
     event_id = str(event.get("id"))
 
     state = read_state(run_dir)
@@ -3611,7 +3673,7 @@ def _drain_run_flagged(
     insecure_key_in_worker: bool = False,
 ) -> dict | None:
     """_drain_run + a ``reconciled`` flag when a synthesized event was drained."""
-    status = read_json(run_dir / "status.json")
+    status = _authoritative_status(run_dir)
     run_state = status.get("state") if isinstance(status, dict) else None
     terminals = _terminal_events(run_dir / "events.jsonl")
     needs_reconcile = (
@@ -3645,6 +3707,7 @@ def supervise_once(
     ``EnvError`` for the CLI to format); 2 is handled by argparse usage errors.
     """
     store.ensure()
+    store.cleanup_all_status_garbage()
     # A user-invoked ``supervise --once`` may carry the key in its own env.
     # Holding it is allowed only under true isolation or explicit opt-in
     # (issue #73); otherwise the credential is refused and the supervisor

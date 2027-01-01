@@ -469,6 +469,45 @@ def _local_machine_ips() -> set[str]:
     return {value for value in out if value}
 
 
+def validate_bind_host(host: str) -> str:
+    """Validate an explicit --host value before any bind attempt.
+
+    Empty/whitespace hosts and the bare ``0`` are rejected because the OS
+    would silently interpret them as a wildcard bind.  Explicit wildcards
+    (``0.0.0.0`` and ``::``) remain available when the operator types them.
+    """
+    if not isinstance(host, str):
+        raise ValueError("--host must be a string")
+    raw = host.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        raise ValueError(
+            "--host must not be empty; use 127.0.0.1 for loopback "
+            "or explicit 0.0.0.0/:: for a wildcard bind"
+        )
+    if raw == "0":
+        raise ValueError(
+            "--host '0' is ambiguous and would bind all interfaces; "
+            "use 127.0.0.1 for loopback or explicit 0.0.0.0 / :: "
+            "for a wildcard bind"
+        )
+    return raw
+
+
+def _bind_address_family(host: str) -> int:
+    """Pick AF_INET6 for IPv6 literals and AF_INET otherwise."""
+    raw = host.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    raw = raw.split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return socket.AF_INET
+    return socket.AF_INET6 if address.version == 6 else socket.AF_INET
+
+
 def _is_loopback_bind(raw: str) -> bool:
     if raw in _LOOPBACK_HOSTS or raw == "":
         return raw != ""
@@ -575,12 +614,14 @@ def _make_handler(
     return Handler
 
 
-def choose_port(requested: int | None) -> int:
+def choose_port(requested: int | None, host: str = "127.0.0.1") -> int:
     """Use the requested port, or an ephemeral port when 0/None is given."""
     if requested is not None and int(requested) != 0:
         return int(requested)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
+    family = _bind_address_family(host)
+    bind_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.bind((bind_host, 0))
         return int(sock.getsockname()[1])
 
 
@@ -594,9 +635,17 @@ def serve_runs(
     """Run the foreground stdlib HTTP server (caller handles KeyboardInterrupt)."""
     from http.server import ThreadingHTTPServer
 
-    chosen = choose_port(port)
+    # Validate here too so direct callers cannot silently widen a bind.
+    host = validate_bind_host(host)
+    chosen = choose_port(port, host=host)
     allowed_hosts = _allowed_hostnames(host, allow_hosts)
-    server = ThreadingHTTPServer(
+    family = _bind_address_family(host)
+    server_cls = type(
+        "_DashboardHTTPServer",
+        (ThreadingHTTPServer,),
+        {"address_family": family},
+    )
+    server = server_cls(
         (host, chosen),
         _make_handler(runs_dir, live=True, allowed_hosts=allowed_hosts),
     )

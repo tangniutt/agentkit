@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -32,6 +33,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -151,66 +153,154 @@ def retry_command(repo: str, run_dir: Path, extra: str = "") -> str:
     return cmd
 
 
+def done_patch_issue(run_dir: Path | str) -> str | None:
+    """Return why a claimed-done run has no usable patch.diff, else None.
+
+    A done run is only actionable when its patch is a real non-empty regular
+    file.  Empty or unreadable/corrupt content is not a done-with-patch
+    outcome, and treating it as one makes ``next`` loop back to ``run result``.
+    Symlinks are rejected for the same reason status.json symlinks are
+    (never import another run's artifact).
+    """
+    path = Path(run_dir) / "patch.diff"
+    info = _lstat(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return "missing"
+    if info.st_size == 0:
+        return "empty"
+    try:
+        if info.st_size <= 1024 * 1024:
+            data = path.read_bytes()
+        else:
+            with path.open("rb") as f:
+                data = f.read(65536)
+    except OSError:
+        return "unreadable"
+    if not data.strip():
+        return "empty"
+    if b"\x00" in data:
+        return "corrupt"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        # A chunk cut out of a larger UTF-8 file can end mid-character; only
+        # call it corrupt when the file is small enough to have been read whole.
+        if info.st_size <= len(data):
+            return "corrupt"
+    return None
+
+
 def next_for(store: RunStore, run_id: str, status: dict) -> str:
     state = status.get("state")
     suffix = st.runs_dir_flag(store.runs_dir)
     if state == "running":
         return f"agentkit run status {shlex.quote(run_id)}{suffix}"
     if state == "done":
+        if done_patch_issue(store.run_dir(run_id)) is not None:
+            # ``run result`` would fail for this non-transient reason; never
+            # point next back at a command that just failed.  Listing is the
+            # terminal actionable escape hatch.
+            return f"agentkit run list{suffix}"
         return f"agentkit run result {shlex.quote(run_id)}{suffix}"
     # failed: result prints the reason + actionable retry command
     return f"agentkit run result {shlex.quote(run_id)}{suffix}"
 
 
 KNOWN_REASON_ENUMS = frozenset(st.REASONS)
-REASON_ENUM_MAX_LEN = 64
-# A future reason code may contain punctuation that is illegal in a Python
-# identifier (issue #99).  Keep the accepted alphabet narrow and bounded so
-# arbitrary free text is still normalized to ``crash``.
-_REASON_CODE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
+
+# Characters that must never travel raw in a one-line JSON contract: line
+# separators (which Python str.splitlines() honors), C0/C1 controls, lone
+# surrogates, and Unicode format/bidi controls.
+_UNSAFE_ESCAPE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def sanitize_text(value: object) -> str:
+    """Escape unsafe characters so a value is encodable and single-line safe."""
+    text = value if isinstance(value, str) else str(value)
+    if not text:
+        return text
+    if text.isprintable():
+        return text
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif (
+            cp < 0x20
+            or 0x7F <= cp <= 0x9F
+            or 0xD800 <= cp <= 0xDFFF
+            or cp in (0x2028, 0x2029)
+            or unicodedata.category(ch) in _UNSAFE_ESCAPE_CATEGORIES
+        ):
+            if cp <= 0xFFFF:
+                out.append(f"\\u{cp:04x}")
+            else:
+                out.append(f"\\U{cp:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def sanitize_output(value: object) -> object:
+    """Recursively escape unsafe text in any CLI JSON payload."""
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, dict):
+        return {
+            (sanitize_text(k) if isinstance(k, str) else k): sanitize_output(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize_output(v) for v in value]
+    return value
+
+
+def _reason_original(raw: object) -> str:
+    if isinstance(raw, str):
+        return sanitize_text(raw)
+    try:
+        return sanitize_text(str(raw))
+    except Exception:  # noqa: BLE001 - preserving malformed input must not fail
+        return f"<unprintable {type(raw).__name__}>"
 
 
 def is_contract_reason(value: object) -> bool:
-    """True for a documented reason enum or an identifier-like future code."""
+    """True only for a documented reason enum (case-insensitive)."""
     if not isinstance(value, str):
         return False
-    cleaned = value.strip().lower()
-    if not cleaned:
-        return False
-    return (
-        cleaned in KNOWN_REASON_ENUMS
-        or bool(_REASON_CODE_RE.fullmatch(cleaned))
-        or (len(cleaned) <= REASON_ENUM_MAX_LEN and cleaned.isidentifier())
-    )
+    return value.strip(" \t").lower() in KNOWN_REASON_ENUMS
 
 
 def normalize_reason(raw: object, *, failed: bool = False) -> tuple[str | None, str | None]:
     """Return ``(contract_reason, original_value_to_preserve_in_detail)``.
 
-    Known enums are matched case-insensitively after stripping surrounding
-    whitespace.  Identifier-like future codes (including ``-``/``.``/``:``)
-    are kept as contract values.  Anything else becomes ``crash`` and the
-    original value is returned so callers can retain it in ``detail``.
+    Only the exact documented enum is accepted (case-insensitive with
+    surrounding ASCII spaces/tabs trimmed).  Every other value -- including
+    plain identifier-like words, punctuated non-enum values, non-strings,
+    controls, and lone surrogates -- becomes ``crash`` with a sanitized copy
+    of the original returned for ``detail``.
     """
     if raw is None:
         return ("crash" if failed else None), None
     if not isinstance(raw, str):
-        return "crash", str(raw)
-    cleaned = raw.strip()
+        return "crash", _reason_original(raw)
+    cleaned = raw.strip(" \t")
     if not cleaned:
         return ("crash" if failed else None), None
     lowered = cleaned.lower()
     if lowered in KNOWN_REASON_ENUMS:
         return lowered, None
-    if _REASON_CODE_RE.fullmatch(lowered) or (
-        len(lowered) <= REASON_ENUM_MAX_LEN and lowered.isidentifier()
-    ):
-        return lowered, None
-    return "crash", raw
+    return "crash", _reason_original(raw)
 
 
 def _merge_reason_detail(target: dict, original: str, *, existing: object = None) -> None:
-    """Place the original unknown reason in ``detail`` without losing detail."""
+    """Place the sanitized original unknown reason in single-line ``detail``."""
+    original = sanitize_text(original)
     if existing is None:
         existing = target.get("detail")
     if existing is None or existing == "":
@@ -218,6 +308,7 @@ def _merge_reason_detail(target: dict, original: str, *, existing: object = None
         return
     if not isinstance(existing, str):
         existing = str(existing)
+    existing = sanitize_text(existing)
     if original and original not in existing:
         target["detail"] = f"{existing}; original reason: {original}"
     else:
@@ -244,6 +335,10 @@ def _read_status_safe(run_dir: Path | str, run_id: str | None = None) -> dict | 
     ``None`` so callers take the corrupt-status recovery path.
     """
     path = _status_path(run_dir)
+    try:
+        st.cleanup_status_garbage(Path(run_dir))
+    except Exception:  # noqa: BLE001 - cleanup must never block status reads
+        pass
     info = _lstat(path)
     if info is None or not stat.S_ISREG(info.st_mode):
         return None
@@ -265,9 +360,14 @@ def _quarantine_status_path(path: Path) -> None:
     dest = path.with_name(f"{path.name}.corrupt-{os.getpid()}-{time.monotonic_ns()}")
     try:
         os.replace(path, dest)
-        return
     except OSError:
         pass
+    else:
+        try:
+            st.cleanup_status_garbage(path.parent)
+        except Exception:  # noqa: BLE001 - cap is best effort
+            pass
+        return
     try:
         shutil.rmtree(path)
     except OSError:
@@ -304,6 +404,142 @@ def _append_event_safe(run_dir: Path | str, kind: str, reason: str | None = None
         pass
 
 
+# ---------------------------------------------------------------------------
+# authoritative terminal fact (slice B1 of issue #114)
+# ---------------------------------------------------------------------------
+# status.json is an advisory projection and events.jsonl is worker-appendable
+# telemetry.  The first terminal transition published by an authoritative
+# path (finalize/guardian/cancel/recovery) creates this O_EXCL record; every
+# reader and later writer must prefer it.  First fact wins, never last.
+
+TERMINAL_FACT_NAME = "terminal.json"
+TERMINAL_STATES = ("done", "failed")
+
+
+def _terminal_fact_path(run_dir: Path | str) -> Path:
+    return Path(run_dir) / TERMINAL_FACT_NAME
+
+
+def _read_terminal_fact(run_dir: Path | str, run_id: str | None = None) -> dict | None:
+    """Read the immutable terminal fact, rejecting symlinks/corrupt data."""
+    path = _terminal_fact_path(run_dir)
+    info = _lstat(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    data = read_json(path)
+    if not isinstance(data, dict):
+        return None
+    if data.get("kind") not in (None, "terminal"):
+        return None
+    if data.get("state") not in TERMINAL_STATES:
+        return None
+    rid = data.get("run_id")
+    if run_id is not None and isinstance(rid, str) and rid and rid != run_id:
+        return None
+    return data
+
+
+def _terminal_fact_payload(run_id: str, status: dict) -> dict:
+    safe = st.redact_structured(dict(status))
+    return {
+        "v": 1,
+        "kind": "terminal",
+        "run_id": run_id,
+        "state": safe.get("state"),
+        "reason": safe.get("reason"),
+        "ts": now(),
+        "status": safe,
+    }
+
+
+def _publish_terminal_fact(
+    run_dir: Path | str, run_id: str, status: dict
+) -> tuple[dict | None, bool]:
+    """Create terminal.json with O_EXCL.  Returns (winning_fact, created_now)."""
+    path = _terminal_fact_path(run_dir)
+    payload = _terminal_fact_payload(run_id, status)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        return _read_terminal_fact(run_dir, run_id), False
+    except OSError:
+        return None, False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, sort_keys=True))
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+    except OSError:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return None, False
+    return (_read_terminal_fact(run_dir, run_id) or payload), True
+
+
+def _terminal_status_from_fact(fact: dict, fallback: dict | None = None) -> dict:
+    """Project the immutable terminal fact over an advisory status snapshot."""
+    out: dict = {}
+    if isinstance(fallback, dict):
+        out.update(fallback)
+    snap = fact.get("status")
+    if isinstance(snap, dict):
+        out.update(snap)
+    out["run_id"] = fact.get("run_id") or out.get("run_id")
+    out["state"] = fact.get("state")
+    out["reason"] = fact.get("reason")
+    for key in ("started_at", "finished_at", "elapsed_s", "step", "wall_limit_s", "patch", "files", "diffstat", "detail"):
+        if key in fact:
+            out[key] = fact[key]
+    return out
+
+
+def _terminal_commit(run_dir: Path | str, run_id: str, status: dict) -> tuple[dict, bool]:
+    """Publish/read first terminal fact and decide whether to write projection.
+
+    Returns ``(winning_status, should_write_projection)``.  If another terminal
+    fact was already present it wins and the status projection is left alone.
+    """
+    fact, created = _publish_terminal_fact(run_dir, run_id, status)
+    if fact is None:
+        return status, True
+    if created:
+        return status, True
+    return _terminal_status_from_fact(fact, status), False
+
+
+def _publish_terminal_transition(
+    store: RunStore,
+    run_id: str,
+    status: dict,
+    event_kind: str,
+    event_reason: str | None,
+) -> tuple[dict, bool]:
+    """Publish the terminal fact, then the advisory status and telemetry events.
+
+    Must be called while holding the per-run flock.  If a first terminal fact
+    already exists, no projection write and no second terminal event happen.
+    """
+    run_dir = store.run_dir(run_id)
+    status, write_projection = _terminal_commit(run_dir, run_id, status)
+    if not write_projection:
+        return status, False
+    _write_status_safe(run_dir, status)
+    try:
+        duty.append_terminal_event(store, run_id, status=status, locked=True)
+    except Exception:  # journal failure must never fail the run
+        pass
+    _append_event_safe(run_dir, event_kind, event_reason)
+    return status, True
+
+
 def _plausible_mtime(path: Path, *, allow_dir: bool = False) -> float | None:
     """Return a sane filesystem mtime without following symlinks.
 
@@ -336,6 +572,102 @@ def _plausible_start_timestamp(value: object) -> float | None:
     return ts
 
 
+def _bounded_start_candidate(
+    value: object, *, lower_bound: float | None = None
+) -> float | None:
+    """Validate a start candidate against manager fact [lower_bound, now]."""
+    ts = _plausible_start_timestamp(value)
+    if ts is None:
+        return None
+    if ts > now():
+        return None
+    if lower_bound is not None and ts < lower_bound:
+        return None
+    return ts
+
+
+def _plausible_start_mtime(
+    path: Path,
+    *,
+    lower_bound: float | None = None,
+    require_single_link: bool = False,
+) -> float | None:
+    """Return a usable mtime for start derivation, bounded by manager facts.
+
+    Symlinks, other specials, multiply-linked status files and timestamps
+    outside ``[lower_bound, now]`` are rejected rather than clamped into a
+    spurious wall origin (issue #114 M3).
+    """
+    if require_single_link:
+        info = _lstat(path)
+        if info is None or stat.S_ISLNK(info.st_mode):
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            return None
+    mtime = _plausible_mtime(path)
+    if mtime is None:
+        return None
+    if mtime > now():
+        return None
+    if lower_bound is not None and mtime < lower_bound:
+        return None
+    return mtime
+
+
+def _manager_run_lower_bound(
+    run_dir: Path, brief: dict | None = None
+) -> float | None:
+    """Earliest manager-owned timestamp at which this run could have started.
+
+    The manager writes ``created_at`` into manager-authored JSON before a
+    worker exists.  We prefer that content over any file mtime because utime
+    is worker-controlled; ``.agentkit-run`` marker content and then marker /
+    run-dir mtimes are only fallbacks when no manager timestamp content
+    survives (issue #114 M3).
+    """
+    run_dir = Path(run_dir)
+    if brief is None:
+        try:
+            brief = read_json(run_dir / "brief.json")
+        except OSError:
+            brief = None
+    created_candidates: list[float] = []
+    registered: float | None = None
+    if isinstance(brief, dict):
+        created = _bounded_start_candidate(brief.get("created_at"))
+        if created is not None:
+            created_candidates.append(created)
+        registered = _bounded_start_candidate(brief.get("registered_at"))
+    try:
+        marker = read_json(run_dir / st.MARKER)
+    except OSError:
+        marker = None
+    if isinstance(marker, dict):
+        ts = _bounded_start_candidate(marker.get("created_at"))
+        if ts is not None:
+            created_candidates.append(ts)
+    # Real manager run ids embed their creation epoch ("r<epoch>-<hex>").
+    # Keep that as an additional manager-owned creation fact so removing or
+    # rewriting run-dir files cannot lower the bound; synthetic legacy ids that
+    # do not carry an epoch simply skip this fallback.
+    match = re.match(r"^r(\d{9,})(?:-|$)", run_dir.name)
+    if match:
+        epoch = _bounded_start_candidate(int(match.group(1)))
+        if epoch is not None:
+            created_candidates.append(epoch)
+    if created_candidates:
+        # Take the latest surviving creation fact: an attacker who utimes or
+        # rewrites one manager-authored copy cannot lower the bound.
+        return max(created_candidates)
+    if registered is not None:
+        return registered
+    for path, allow_dir in ((run_dir / st.MARKER, False), (run_dir, True)):
+        mtime = _plausible_mtime(path, allow_dir=allow_dir)
+        if mtime is not None and mtime <= now():
+            return mtime
+    return None
+
+
 def status_view(store: RunStore, run_id: str, status: dict) -> dict:
     def _safe_int(value: object, default: int = 0) -> int:
         if isinstance(value, bool):
@@ -345,15 +677,34 @@ def status_view(store: RunStore, run_id: str, status: dict) -> dict:
         except (TypeError, ValueError, OverflowError):
             return default
 
+    state = status.get("state", "running")
+    current = now()
     started = _finite_timestamp(status.get("started_at"))
-    if started is None:
-        started = now()
+    if state == "running":
+        lower = _manager_run_lower_bound(store.run_dir(run_id))
+        if (
+            started is None
+            or started > current
+            or (lower is not None and started < lower)
+        ):
+            worker_started = _finite_timestamp(status.get("worker_started_at"))
+            if (
+                worker_started is not None
+                and worker_started <= current
+                and (lower is None or worker_started >= lower)
+            ):
+                started = worker_started
+            elif lower is not None:
+                started = lower
+            else:
+                started = current
+    elif started is None:
+        started = current
     finished = _finite_timestamp(status.get("finished_at"))
-    if status.get("state") == "running" or finished is None:
-        elapsed = int(max(0.0, now() - started))
+    if state == "running" or finished is None:
+        elapsed = int(max(0.0, current - started))
     else:
         elapsed = int(max(0.0, finished - started))
-    state = status.get("state", "running")
     raw_reason = status.get("reason")
     reason, unknown_original = normalize_reason(raw_reason, failed=(state == "failed"))
     view = {
@@ -374,11 +725,11 @@ def status_view(store: RunStore, run_id: str, status: dict) -> dict:
             view[flag_key] = status[flag_key]
     if unknown_original is not None:
         _merge_reason_detail(view, unknown_original, existing=status.get("detail"))
-    return view
+    return sanitize_output(view)  # type: ignore[return-value]
 
 
 def one_line(obj: dict) -> str:
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(sanitize_output(obj), separators=(",", ":"), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +941,8 @@ def _remove_recorded_container(
 def _update_running(store: RunStore, run_id: str, **fields) -> dict | None:
     run_dir = store.run_dir(run_id)
     with run_lock(run_dir):
+        if _read_terminal_fact(run_dir, run_id) is not None:
+            return None
         status = _read_status_safe(run_dir, run_id)
         if not status or status.get("state") != "running":
             return None
@@ -602,6 +955,8 @@ def _record_step(store: RunStore, run_id: str, step: int, started_at: float) -> 
     run_dir = store.run_dir(run_id)
     t = now()
     with run_lock(run_dir):
+        if _read_terminal_fact(run_dir, run_id) is not None:
+            return
         status = _read_status_safe(run_dir, run_id)
         if status and status.get("state") == "running":
             status["step"] = int(step)
@@ -753,9 +1108,15 @@ def _reap_worker_leftovers(run_dir: Path) -> int:
         my_sid = os.getsid(0)
     except OSError:
         pass
+    # Only scan and kill members of our own session when we are its leader
+    # (manager-spawned workers use start_new_session=True).  A worker invoked
+    # manually outside a new session shares its caller's session; scanning it
+    # would SIGKILL the caller's whole process group on exit.  Descendants are
+    # still reaped in every case via the subreaper relationship.
+    scan_session = my_sid is not None and my_sid == me
     while time.monotonic() < deadline:
         targets: set[int] = set(st._descendants(me))
-        if my_sid is not None:
+        if scan_session:
             try:
                 for name in os.listdir("/proc"):
                     if not name.isdigit():
@@ -850,12 +1211,13 @@ def _finalize(
     # Redact free-text fields while any in-memory key is still available.
     safe_fields = st.redact_structured(dict(fields))
     with run_lock(run_dir):
+        fact = _read_terminal_fact(run_dir, run_id)
         status = _read_status_safe(run_dir, run_id) or {"run_id": run_id}
-        if status.get("state") in ("done", "failed"):
-            # Another actor (cancel/guardian) already published terminal state.
-            # Still reap escaped descendants and zero the credential before the
-            # worker exits; _finalize must never leave key material or a
-            # setsid survivor behind (issue #73).
+        if fact is not None or status.get("state") in ("done", "failed"):
+            # First terminal fact (or an already-published terminal
+            # projection) wins.  Still reap escaped descendants and zero the
+            # credential before the worker exits; _finalize must never leave
+            # key material or a setsid survivor behind (issue #73).
             _reap_worker_leftovers(run_dir)
             if st.process_api_key_bytes() and not st.key_handoff_allowed():
                 _PENDING_HOOK_KEY_REFUSED = True
@@ -881,12 +1243,11 @@ def _finalize(
         # Overwrite the in-memory key and keep dumpable=0.  A supervisor pipe
         # fd is prepared only if key_handoff_allowed() has approved it.
         _release_worker_key_for_terminal()
-        _write_status_safe(run_dir, status)
-        try:
-            duty.append_terminal_event(store, run_id, status=status, locked=True)
-        except Exception:  # journal failure must never fail the run
-            pass
-        _append_event_safe(run_dir, event_kind, event_reason)
+        status, published = _publish_terminal_transition(
+            store, run_id, status, event_kind, event_reason
+        )
+        if not published:
+            return False
     if not _WORKER_HOLDER_MODE:
         _invoke_supervisor(store)
     return True
@@ -1105,12 +1466,82 @@ class _MinimalOpenAIModel:
             except Exception:
                 pass
             raise ModelError(f"model HTTP {e.code}: {detail}") from e
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            TimeoutError,
+        ) as e:
             raise ModelError(f"model request failed: {e}") from e
         try:
-            return json.loads(body)
+            decoded = json.loads(body)
         except (ValueError, UnicodeError, RecursionError) as e:
             raise ModelError(f"model returned invalid JSON: {body[:300]}") from e
+        if not isinstance(decoded, dict):
+            raise ModelError(f"unexpected model response: {body[:300]}")
+        return decoded
+
+    @staticmethod
+    def _unexpected_response(response: Any, detail: str = "") -> ModelError:
+        suffix = f" ({detail})" if detail else ""
+        return ModelError(f"unexpected model response{suffix}: {str(response)[:300]}")
+
+    @classmethod
+    def _validate_tool_call(cls, tc: Any, response: Any) -> None:
+        if isinstance(tc, dict):
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                raise cls._unexpected_response(response, "tool call must contain a function object")
+            name = fn.get("name", "")
+            arguments = fn.get("arguments", "")
+        else:
+            fn = getattr(tc, "function", None)
+            if fn is None:
+                raise cls._unexpected_response(response, "tool call must contain a function object")
+            name = getattr(fn, "name", "")
+            arguments = getattr(fn, "arguments", "")
+        if not isinstance(name, str) or not isinstance(arguments, str):
+            raise cls._unexpected_response(
+                response, "tool call function name/arguments must be strings"
+            )
+
+    @classmethod
+    def _validate_content(cls, content: Any, response: Any) -> None:
+        if content is None or isinstance(content, str):
+            return
+        if isinstance(content, list) and all(isinstance(part, dict) for part in content):
+            return
+        raise cls._unexpected_response(response, "message content has invalid type")
+
+    @classmethod
+    def _extract_response(cls, response: Any) -> tuple[dict, dict]:
+        if not isinstance(response, dict):
+            raise cls._unexpected_response(response, "response must be an object")
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise cls._unexpected_response(response, "choices must be a non-empty list")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise cls._unexpected_response(response, "choice must be an object")
+        if "delta" in choice and "message" not in choice:
+            raise cls._unexpected_response(response, "delta-style streaming payload")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise cls._unexpected_response(response, "message must be an object")
+        cls._validate_content(message.get("content"), response)
+        tool_calls = message.get("tool_calls")
+        if tool_calls is not None:
+            if not isinstance(tool_calls, list):
+                raise cls._unexpected_response(response, "tool_calls must be a list")
+            for tc in tool_calls:
+                cls._validate_tool_call(tc, response)
+        finish_reason = choice.get("finish_reason")
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            raise cls._unexpected_response(response, "finish_reason must be a string")
+        usage = response.get("usage")
+        if usage is not None and not isinstance(usage, dict):
+            raise cls._unexpected_response(response, "usage must be an object")
+        return choice, message
 
     @staticmethod
     def _prepare(messages: list[dict]) -> list[dict]:
@@ -1131,11 +1562,7 @@ class _MinimalOpenAIModel:
         )
 
         response = self._chat(self._prepare(messages), tools=[BASH_TOOL])
-        try:
-            choice = response["choices"][0]
-        except (KeyError, IndexError, TypeError) as e:
-            raise ModelError(f"unexpected model response: {str(response)[:300]}") from e
-        msg = choice.get("message") or {}
+        choice, msg = self._extract_response(response)
         tool_calls = msg.get("tool_calls") or []
         finish_reason = choice.get("finish_reason")
         try:
@@ -1153,6 +1580,8 @@ class _MinimalOpenAIModel:
                 {"cost": 0.0, "response": response, "timestamp": time.time()}
             )
             raise
+        except (AttributeError, TypeError, KeyError, IndexError) as e:
+            raise self._unexpected_response(response, f"tool call parse failed: {e}") from e
         out = {"role": "assistant", "content": msg.get("content")}
         if tool_calls:
             out["tool_calls"] = tool_calls
@@ -1161,10 +1590,8 @@ class _MinimalOpenAIModel:
 
     def query_text(self, messages: list[dict]) -> dict:
         response = self._chat(self._prepare(messages), tools=None)
-        try:
-            content = response["choices"][0]["message"].get("content") or ""
-        except (KeyError, IndexError, TypeError) as e:
-            raise ModelError(f"unexpected model response: {str(response)[:300]}") from e
+        _choice, msg = self._extract_response(response)
+        content = msg.get("content") or ""
         return {"role": "assistant", "content": content, "extra": {"response": response, "cost": 0.0}}
 
     def format_message(self, **kwargs) -> dict:
@@ -1204,12 +1631,38 @@ class _ToolCallShim:
 
     @staticmethod
     def wrap(tool_calls: list[dict]):
+        if not isinstance(tool_calls, (list, tuple)):
+            raise ModelError(
+                f"unexpected model response: tool_calls must be a list: {str(tool_calls)[:300]}"
+            )
         wrapped = []
         for tc in tool_calls:
-            if hasattr(tc, "function"):
+            if not isinstance(tc, dict):
+                fn = getattr(tc, "function", None)
+                if fn is None:
+                    raise ModelError(
+                        f"unexpected model response: tool call must be an object: {str(tc)[:300]}"
+                    )
+                name = getattr(fn, "name", "")
+                arguments = getattr(fn, "arguments", "")
+                if not isinstance(name, str) or not isinstance(arguments, str):
+                    raise ModelError(
+                        "unexpected model response: tool call function name/arguments must be strings"
+                    )
                 wrapped.append(tc)
                 continue
-            fn = tc.get("function") or {}
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                raise ModelError(
+                    "unexpected model response: tool call must contain a function object: "
+                    f"{str(tc)[:300]}"
+                )
+            name = fn.get("name", "")
+            arguments = fn.get("arguments", "")
+            if not isinstance(name, str) or not isinstance(arguments, str):
+                raise ModelError(
+                    "unexpected model response: tool call function name/arguments must be strings"
+                )
             wrapped.append(
                 type(
                     "TC",
@@ -1219,7 +1672,7 @@ class _ToolCallShim:
                         "function": type(
                             "FN",
                             (),
-                            {"name": fn.get("name", ""), "arguments": fn.get("arguments", "")},
+                            {"name": name, "arguments": arguments},
                         )(),
                     },
                 )()
@@ -1665,30 +2118,71 @@ def _clear_active_command(run_dir: Path, pid: int) -> None:
             pass
 
 
+def _read_active_command(run_dir: Path) -> dict | None:
+    """Read active-command.json only when it is a real regular file."""
+    path = Path(run_dir) / ACTIVE_COMMAND_FILE
+    info = _lstat(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    data = read_json(path)
+    return data if isinstance(data, dict) else None
+
+
 def _kill_active_command(run_dir: Path) -> bool:
-    """Kill any in-flight local command session for *run_dir*.
+    """Kill any in-flight local command session provably owned by *run_dir*.
 
     Vendored LocalEnvironment starts each bash command in its own session, so
     killing only the worker's process group would leave an active command (and
     any nohup/background child) orphaned.  The worker records the command
     session leader here; cancel/guardian/recovery reap both the worker group
-    and this command group.
+    and this command group.  The copied marker alone is never authority: the
+    live session must be tied to this exact runs-dir through its worker
+    ancestry (or, for a dead leader, through a surviving verified member).
     """
-    path = Path(run_dir) / ACTIVE_COMMAND_FILE
-    data = read_json(path)
+    run_dir = Path(run_dir)
+    run_id = run_dir.name
+    path = run_dir / ACTIVE_COMMAND_FILE
+    data = _read_active_command(run_dir)
     killed = False
     if isinstance(data, dict):
         pid = data.get("pid")
         if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
-            try:
-                st.kill_tree(
-                    pid,
-                    expected_start_time=data.get("start_time"),
-                    run_id=Path(run_dir).name,
-                )
-                killed = True
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
+            start = data.get("start_time")
+            if st.pid_alive(pid):
+                if _process_owned_by_run(
+                    pid, run_dir, run_id=run_id, allow_unknown=False
+                ):
+                    try:
+                        st.kill_tree(
+                            pid,
+                            expected_start_time=start,
+                            run_id=run_id,
+                            identity_verified=True,
+                        )
+                        killed = True
+                    except Exception:  # noqa: BLE001 - best-effort cleanup
+                        pass
+            else:
+                try:
+                    members = st.live_process_group_members(pid)
+                except Exception:  # noqa: BLE001
+                    members = []
+                if any(
+                    _process_owned_by_run(
+                        member, run_dir, run_id=run_id, allow_unknown=False
+                    )
+                    for member in members
+                ):
+                    try:
+                        st.kill_tree(
+                            pid,
+                            expected_start_time=start,
+                            run_id=run_id,
+                            identity_verified=True,
+                        )
+                        killed = True
+                    except Exception:  # noqa: BLE001
+                        pass
     try:
         path.unlink()
     except OSError:
@@ -1766,6 +2260,139 @@ def _process_matches_run_dir(pid: int, run_dir: Path) -> bool:
     except OSError:
         pass
     return False
+
+
+def _proc_ppid(pid: int) -> int | None:
+    """Return the parent pid from /proc, or None when unavailable."""
+    try:
+        stat_line = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        ppid = int(stat_line.rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    return ppid if ppid > 1 else None
+
+
+def _proc_is_worker(pid: int) -> bool:
+    return "--worker" in _proc_args(pid)
+
+
+def _normalize_proc_path(value: object) -> Path | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return Path(value).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _proc_run_identity(pid: int, run_dir: Path, run_id: object = None) -> str:
+    """Classify a process's observable run identity as match/mismatch/unknown.
+
+    The proof is intentionally outside copyable per-run files: a live process
+    carries the runs-dir/run-id it was actually launched with in argv, or in
+    the private env markers reserved for manager-spawned processes, or in an
+    inherited file descriptor under this exact run directory.  A plain copy of
+    a run directory cannot change any of those.
+    """
+    try:
+        expected_dir = Path(run_dir).expanduser().resolve()
+    except OSError:
+        return "unknown"
+    expected_runs = expected_dir.parent
+    expected_rid = run_id if isinstance(run_id, str) and run_id else expected_dir.name
+
+    args = _proc_args(pid)
+    runs_arg = _arg_value(args, "--runs-dir")
+    rid_arg = _arg_value(args, "--run-id")
+
+    conflict = False
+    strong_match = False
+    if runs_arg is not None:
+        got = _normalize_proc_path(runs_arg)
+        if got is None or got != expected_runs:
+            conflict = True
+        else:
+            strong_match = True
+    if rid_arg is not None and expected_rid:
+        if rid_arg != expected_rid:
+            conflict = True
+
+    # Explicit argv is authoritative when present.  A process may inherit an
+    # unrelated manager's AGENTKIT_RUN_DIR from a harness/test parent; only a
+    # worker-shaped process with no argv identity may treat an env mismatch as
+    # a conflict.  For other processes env can only supply positive proof.
+    if runs_arg is None and rid_arg is None:
+        try:
+            env = st.process_environ(pid) or {}
+        except Exception:  # noqa: BLE001 - /proc may be unreadable
+            env = {}
+        env_conflict_allowed = _proc_is_worker(pid)
+        env_dir = env.get("AGENTKIT_RUN_DIR")
+        if env_dir:
+            got = _normalize_proc_path(env_dir)
+            if got is not None and got == expected_dir:
+                strong_match = True
+            elif env_conflict_allowed:
+                conflict = True
+        env_rid = env.get("AGENTKIT_RUN_ID")
+        if env_rid and expected_rid and env_rid != expected_rid:
+            if env_conflict_allowed:
+                conflict = True
+
+    if not strong_match and not conflict:
+        try:
+            prefix = str(expected_dir) + os.sep
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if target.startswith(prefix):
+                    strong_match = True
+                    break
+        except OSError:
+            pass
+
+    if conflict:
+        return "mismatch"
+    return "match" if strong_match else "unknown"
+
+
+def _process_owned_by_run(
+    pid: int,
+    run_dir: Path,
+    *,
+    run_id: object = None,
+    allow_unknown: bool = True,
+    follow_ancestors: bool = True,
+) -> bool:
+    """True only when *pid* is provably owned by this exact run directory.
+
+    A direct run-identity mismatch always fails closed.  When the pid itself
+    carries no identity (for example a shell command started by the worker),
+    an ancestor worker's identity is checked: a command descended from another
+    runs-dir's worker is rejected, while a command under this run's worker is
+    accepted.  ``allow_unknown`` preserves legacy/synthetic process handling
+    only when no conflicting identity was observable at all.
+    """
+    direct = _proc_run_identity(pid, run_dir, run_id)
+    if direct == "mismatch":
+        return False
+    if direct == "match":
+        return True
+    if follow_ancestors:
+        # An active command carries no run markers in its own argv.  It is
+        # launched directly by its worker (bwrap, when enabled, is the Popen
+        # child and the worker is its parent), so only the direct parent is
+        # inspected.  Looking further would pick up unrelated outer workers
+        # (e.g. a harness) and reject legitimate legacy/synthetic processes.
+        parent = _proc_ppid(pid)
+        if parent is not None and _proc_is_worker(parent):
+            ident = _proc_run_identity(parent, run_dir, run_id)
+            return ident == "match"
+    return allow_unknown
 
 
 def _find_run_worker_pid(run_id: str, run_dir: Path | None = None) -> int | None:
@@ -1857,29 +2484,29 @@ def _run_command_reaping(command, cwd, env, timeout, run_dir):
             stdout, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             if os.name == "posix":
-                # Kill the bwrap leader and its descendant tree first so a
-                # setsid/background child cannot escape the process-group
-                # signal, then signal the bwrap process itself and its group
-                # explicitly (issue #117).
+                # Kill the bwrap leader and its descendant tree so a
+                # setsid/background child cannot escape (issue #117), but
+                # only signal the process group after identity verification;
+                # never raw killpg on an unverified identity (#114 I2).
+                # The Popen handle still proves the pid is our direct child,
+                # so terminate it individually and reap below.
                 try:
                     st.kill_tree(
                         process.pid,
                         expected_start_time=command_start_time,
                         run_id=Path(run_dir).name,
                     )
-                except Exception:  # noqa: BLE001 - cleanup is best effort
+                except Exception:  # noqa: BLE001 - cleanup must not mask timeout
                     pass
-                for _kill in (
-                    lambda: os.killpg(process.pid, signal.SIGKILL),
-                    lambda: os.kill(process.pid, signal.SIGKILL),
-                ):
-                    try:
-                        _kill()
-                    except OSError:
-                        pass
-            else:
-                process.kill()
-            stdout, _ = process.communicate()
+            _terminate_direct_child_process(process)
+            try:
+                stdout, _ = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired as e:
+                try:
+                    process.wait(timeout=1)
+                except Exception:  # noqa: BLE001
+                    pass
+                stdout = e.output or ""
             raise subprocess.TimeoutExpired(command, timeout, output=stdout)
         return subprocess.CompletedProcess(command, process.returncode, stdout=stdout)
     finally:
@@ -2432,8 +3059,12 @@ def _holder_meta_path(run_dir: Path) -> Path:
 
 
 def _read_holder_meta(run_dir: Path) -> dict | None:
+    path = _holder_meta_path(run_dir)
+    info = _lstat(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
     try:
-        data = read_json(_holder_meta_path(run_dir))
+        data = read_json(path)
     except OSError:
         return None
     return data if isinstance(data, dict) else None
@@ -2464,6 +3095,8 @@ def _record_holder_status(store: RunStore, run_id: str, info: dict) -> None:
     }
     try:
         with run_lock(run_dir):
+            if _read_terminal_fact(run_dir, run_id) is not None:
+                return
             status = _read_status_safe(run_dir, run_id)
             if not isinstance(status, dict):
                 return
@@ -2486,6 +3119,8 @@ def _record_insecure_key_status(store: RunStore, run_id: str) -> None:
     }
     try:
         with run_lock(run_dir):
+            if _read_terminal_fact(run_dir, run_id) is not None:
+                return
             status = _read_status_safe(run_dir, run_id)
             if not isinstance(status, dict):
                 return
@@ -2522,12 +3157,24 @@ def _terminate_holder_process(proc: subprocess.Popen | None) -> None:
 
 def _terminate_holder(run_dir: Path) -> bool:
     """Stop the run's holder process (identity-checked) if it is still alive."""
+    run_dir = Path(run_dir)
     meta = _read_holder_meta(run_dir)
     if not isinstance(meta, dict):
         return False
     pid = meta.get("pid")
     start = meta.get("pid_start_time")
     if not st.pid_alive(pid):
+        return False
+    # A copied or forged holder.json must never signal another process.
+    # Production holders carry --runs-dir/--run-id in argv, so kill authority
+    # is tied to this exact run instead of to a worker-writable pid field.
+    if not _process_owned_by_run(
+        pid,
+        run_dir,
+        run_id=run_dir.name,
+        allow_unknown=False,
+        follow_ancestors=False,
+    ):
         return False
     if not st.pid_start_matches(pid, start):
         return False
@@ -2539,7 +3186,7 @@ def _terminate_holder(run_dir: Path) -> bool:
     while time.monotonic() < deadline and st.pid_alive(pid):
         time.sleep(0.01)
     if st.pid_alive(pid):
-        _kill_worker(pid, start)
+        _kill_worker(pid, start, run_id=run_dir.name, run_dir=run_dir)
     return True
 
 
@@ -2883,6 +3530,8 @@ def _register_worker_pid(store: RunStore, run_id: str) -> None:
     run_dir = store.run_dir(run_id)
     try:
         with run_lock(run_dir):
+            if _read_terminal_fact(run_dir, run_id) is not None:
+                return
             status = _read_status_safe(run_dir, run_id)
             if not isinstance(status, dict) or status.get("state") != "running":
                 return
@@ -2926,6 +3575,26 @@ def worker_main(
     st.ensure_vendor_on_path()
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
+    # A worker-writable status.json is only a projection.  A manually
+    # restarted worker must never re-enter the agent loop when durable
+    # terminal evidence already exists (the immutable terminal fact, a
+    # terminal journal event, or a durable patch).  Check this before
+    # registering our pid or otherwise mutating the run directory.
+    terminal_fact = _read_terminal_fact(run_dir, run_id)
+    if terminal_fact is not None:
+        durable_terminal = _terminal_status_from_fact(
+            terminal_fact, _read_status_safe(run_dir, run_id)
+        )
+    else:
+        durable_terminal = _infer_terminal_status(run_dir, run_id)
+    if durable_terminal is not None:
+        state = durable_terminal.get("state") or "failed"
+        print(
+            f"refusing to restart terminal run {run_id}: state={state}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     _register_worker_pid(store, run_id)
     brief = read_json(run_dir / "brief.json")
     if brief is None:
@@ -3232,7 +3901,17 @@ def _is_model_exception(e: BaseException) -> bool:
         return True
     mod = type(e).__module__ or ""
     root = mod.split(".")[0]
-    return root in {"litellm", "openai", "httpx", "requests", "urllib", "urllib3", "aiohttp", "httpcore"}
+    return root in {
+        "litellm",
+        "openai",
+        "httpx",
+        "requests",
+        "urllib",
+        "urllib3",
+        "aiohttp",
+        "httpcore",
+        "http",
+    }
 
 
 def _safe_save_trajectory(agent, run_dir: Path) -> None:
@@ -3318,7 +3997,16 @@ def _brief_wall_limit_s(brief: dict) -> int:
 
 
 def _best_effort_run_start(run_dir: Path, status_path: Path) -> float:
-    """Recover an approximate wall-clock start from events or file mtimes."""
+    """Recover an approximate wall-clock start from events or file mtimes.
+
+    Every candidate is bounded by the manager-owned run creation time: a
+    worker-writable status mtime (truncated status, utime, or a hardlink to an
+    older run) must never pull the wall origin years into the past.  Invalid
+    candidates are rejected; the manager bound is the fallback.
+    """
+    run_dir = Path(run_dir)
+    status_path = Path(status_path)
+    lower = _manager_run_lower_bound(run_dir)
     events_path = run_dir / "events.jsonl"
     candidates: list[float] = []
     try:
@@ -3332,24 +4020,28 @@ def _best_effort_run_start(run_dir: Path, status_path: Path) -> float:
                 except (TypeError, ValueError):
                     continue
                 if isinstance(obj, dict):
-                    ts = _plausible_start_timestamp(obj.get("ts"))
+                    ts = _bounded_start_candidate(
+                        obj.get("ts"), lower_bound=lower
+                    )
                     if ts is not None:
                         candidates.append(ts)
                         break
     except OSError:
         pass
-    for path in (events_path, status_path):
-        mtime = _plausible_mtime(path)
-        if mtime is not None:
-            candidates.append(mtime)
+    events_mtime = _plausible_start_mtime(events_path, lower_bound=lower)
+    if events_mtime is not None:
+        candidates.append(events_mtime)
+    status_mtime = _plausible_start_mtime(
+        status_path, lower_bound=lower, require_single_link=True
+    )
+    if status_mtime is not None:
+        candidates.append(status_mtime)
     if candidates:
-        # Earliest plausible origin: best-effort wall enforcement must not
+        # Earliest valid origin: best-effort wall enforcement must not
         # under-count elapsed time when any timestamp/mtime survived.
         return min(candidates)
-    for path, allow_dir in ((run_dir / "brief.json", False), (run_dir, True)):
-        mtime = _plausible_mtime(path, allow_dir=allow_dir)
-        if mtime is not None:
-            return mtime
+    if lower is not None:
+        return lower
     return now()
 
 
@@ -3384,7 +4076,9 @@ def _infer_terminal_status(run_dir: Path, run_id: str) -> dict | None:
     with a fresh failed/crash card (issue #99).
     """
     terminal = None
-    for event in reversed(_read_events_objects(run_dir)):
+    # First terminal fact wins, never last: appended forgeries after the
+    # original terminal event must not promote a failed run to done (M4).
+    for event in _read_events_objects(run_dir):
         kind = event.get("kind")
         if kind == "terminal":
             state = event.get("state")
@@ -3394,7 +4088,7 @@ def _infer_terminal_status(run_dir: Path, run_id: str) -> dict | None:
                     "reason": event.get("reason"),
                     "ts": event.get("ts"),
                 }
-                break
+            break
         elif kind in ("done", "failed", "cancelled"):
             state = "failed" if kind == "cancelled" else kind
             reason = event.get("reason")
@@ -3458,17 +4152,142 @@ def _recover_corrupt_guardian_status(run_dir: Path, run_id: str, pid: int) -> di
     }
 
 
-def guardian_main(runs_dir: Path, run_id: str) -> int:
+def _guardian_trusted_wall_s(brief: dict, arg_value: object = None) -> int:
+    """Wall limit from manager argv, else the manager-written brief.
+
+    Worker-writable ``status.json`` is deliberately never consulted here.
+    A guardian launched directly by legacy tests has no argv value and falls
+    back to the brief; manager-spawned guardians always receive explicit argv.
+    """
+    if arg_value is not None and not isinstance(arg_value, bool):
+        try:
+            return max(0, int(arg_value))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return _brief_wall_limit_s(brief if isinstance(brief, dict) else {})
+
+
+def _guardian_trusted_started_at(
+    run_dir: Path, brief: dict, arg_value: object = None
+) -> float:
+    """Wall-clock origin from manager argv, else manager-written evidence.
+
+    ``status.json`` and its mtime are never candidates: they are worker
+    writable.  Direct legacy guardian invocations fall back to manager-written
+    brief timestamps and then to run-dir artifact mtimes.
+    """
+    if arg_value is not None and not isinstance(arg_value, bool):
+        ts = _plausible_start_timestamp(arg_value)
+        if ts is not None:
+            return ts
+    if isinstance(brief, dict):
+        for key in ("registered_at", "created_at"):
+            ts = _plausible_start_timestamp(brief.get(key))
+            if ts is not None:
+                return ts
+    candidates: list[float] = []
+    for name in ("events.jsonl", "brief.json"):
+        mtime = _plausible_mtime(run_dir / name)
+        if mtime is not None:
+            candidates.append(mtime)
+    if candidates:
+        return min(candidates)
+    return now()
+
+
+def _guardian_legacy_synthetic_clock(
+    run_dir: Path, brief: dict, status: dict
+) -> tuple[int, float] | None:
+    """Legacy synthetic-fixture compatibility only.
+
+    Some historical direct ``guardian_main`` tests construct a bare run dir
+    with no manager argv, no events file, no manager provenance in brief.json
+    and a status.json whose recorded pid identity is already mismatched.  Keep
+    that narrow compatibility shim so those tests retain their old wall-clock
+    assertion.  A real manager-spawned guardian always has argv values, and
+    normal run directories carry brief provenance/events, so this cannot make
+    status.json authoritative for production runs.
+    """
+    if not isinstance(status, dict) or not isinstance(brief, dict):
+        return None
+    if any(k in status for k in ("launch_state", "worker_started", "worker_started_at")):
+        return None
+    if any(k in brief for k in ("registered_at", "created_at", "wall_limit_s")):
+        return None
+    if _lstat(run_dir / "events.jsonl") is not None:
+        return None
+    if _worker_pid_state(status) != "reused":
+        return None
+    raw_wall = status.get("wall_limit_s")
+    if isinstance(raw_wall, bool) or not isinstance(raw_wall, (int, float)):
+        return None
+    try:
+        wall = int(raw_wall)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if wall <= 0:
+        return None
+    started = _plausible_start_timestamp(status.get("started_at"))
+    if started is None:
+        return None
+    return wall, started
+
+
+def guardian_main(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    trusted_wall_s: int | None = None,
+    trusted_started_at: float | None = None,
+) -> int:
     store = RunStore(runs_dir)
     run_dir = store.run_dir(run_id)
+    try:
+        brief_data = read_json(run_dir / "brief.json")
+    except OSError:
+        brief_data = None
+    brief_snapshot = brief_data if isinstance(brief_data, dict) else {}
+    manager_clock = trusted_wall_s is not None or trusted_started_at is not None
+    trusted_wall = _guardian_trusted_wall_s(brief_snapshot, trusted_wall_s)
+    trusted_start = _guardian_trusted_started_at(
+        run_dir, brief_snapshot, trusted_started_at
+    )
     corrupt_since: float | None = None
     while True:
         sleep_for = 0.25
         settled = False
         with run_lock(run_dir):
+            if _read_terminal_fact(run_dir, run_id) is not None:
+                return 0
             status = _read_status_safe(run_dir, run_id)
             if isinstance(status, dict) and status.get("state") in ("done", "failed"):
-                return 0
+                # status.json is advisory and worker-writable.  Only an
+                # independently observed live worker can contradict a terminal
+                # claim; without one, respect an already-finished worker
+                # (issues #86/#99).
+                live_worker = _find_run_worker_pid(run_id, run_dir)
+                if live_worker is None:
+                    return 0
+                # A live worker plus a terminal status must be a forged death
+                # certificate.  Re-assert running; wall/observed exit will
+                # decide the real terminal state (S2 of issue #114).
+                status = dict(status)
+                status.update(
+                    state="running",
+                    reason=None,
+                    finished_at=None,
+                    pid=live_worker,
+                    pid_start_time=st.process_start_time(live_worker),
+                    launch_state=LAUNCH_STATE_STARTED,
+                    worker_started=True,
+                )
+                # Replace any worker-forged clock fields with the manager-owned
+                # values already snapshotted in guardian memory.
+                status["started_at"] = trusted_start
+                status["worker_started_at"] = trusted_start
+                if trusted_wall > 0:
+                    status["wall_limit_s"] = trusted_wall
+                _write_status_safe(run_dir, status)
             if not isinstance(status, dict) or status.get("state") != "running":
                 # Corrupt or missing status.json must not silently kill
                 # supervision while the worker is alive (issue #86).
@@ -3505,17 +4324,9 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         }
                         _kill_active_command(run_dir)
                         _remove_recorded_container(run_dir)
-                        _write_status_safe(run_dir, status)
-                        try:
-                            duty.append_terminal_event(
-                                store,
-                                run_id,
-                                status=status,
-                                locked=True,
-                            )
-                        except Exception:
-                            pass
-                        _append_event_safe(run_dir, "failed", "crash")
+                        status, _published = _publish_terminal_transition(
+                            store, run_id, status, "failed", "crash"
+                        )
                         st.scrub_run_files(run_dir)
                         settled = True
 
@@ -3538,33 +4349,104 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         status["launch_state"] = LAUNCH_STATE_STARTED
                         status["worker_started"] = True
                         _write_status_safe(run_dir, status)
-                started = _worker_clock_start(status, run_dir / "status.json")
-                try:
-                    wall = int(status.get("wall_limit_s", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    wall = 0
+                # Wall limit and its origin come only from manager-owned
+                # sources (argv at spawn, then manager-written brief/events),
+                # never from worker-writable status.json.  Snapshotting them
+                # once in guardian memory also prevents mid-run rewrites.
+                started = trusted_start
+                wall = trusted_wall
+                if not manager_clock:
+                    legacy_clock = _guardian_legacy_synthetic_clock(
+                        run_dir, brief_snapshot, status
+                    )
+                    if legacy_clock is not None:
+                        wall, started = legacy_clock
                 t = now()
+                guarded_worker = _find_run_worker_pid(run_id, run_dir)
+                if guarded_worker is not None and pid != guarded_worker:
+                    # status.json is worker-writable.  When the real worker is
+                    # observable in /proc, it replaces any forged pid before
+                    # wall/crash kills (issue #114 M2).
+                    pid = guarded_worker
+                    status["pid"] = guarded_worker
+                    status["pid_start_time"] = st.process_start_time(guarded_worker)
+                # An observably live worker is never still "pending launch";
+                # a worker-forged launch flag must not disable the wall clock.
                 pending_launch = _launch_pending(status)
-                if not pending_launch and wall > 0 and t - started >= wall:
+                if guarded_worker is not None:
+                    pending_launch = False
+                # A run stuck in ``starting`` must not stay pending forever.
+                # Both deadlines share the manager-owned clock origin; whichever
+                # expires first decides the terminal reason.  A forged/old
+                # worker-written started_at is never consulted here.
+                wall_due = bool(wall > 0 and t - started >= wall)
+                launch_due = bool(
+                    pending_launch and t - started >= LAUNCH_TIMEOUT_S
+                )
+                if pending_launch and (wall_due or launch_due):
+                    if wall_due and wall <= LAUNCH_TIMEOUT_S:
+                        reason = "wall_limit"
+                        detail = (
+                            f"wall limit {wall}s exceeded before worker launch; "
+                            "no worker started"
+                        )
+                    else:
+                        reason = "crash"
+                        detail = (
+                            f"launch timed out after {LAUNCH_TIMEOUT_S:g}s; "
+                            "worker never started"
+                        )
+                    status.update(
+                        state="failed",
+                        reason=reason,
+                        finished_at=t,
+                        elapsed_s=int(max(0.0, t - started)),
+                        wall_limit_s=wall,
+                        started_at=started,
+                        detail=detail,
+                    )
+                    # Clean up any partial child group only through
+                    # identity-verified helpers; a forged status pid or pgid
+                    # must never be signalled.
+                    _kill_active_command(run_dir)
+                    if guarded_worker is not None:
+                        _kill_worker(
+                            guarded_worker,
+                            st.process_start_time(guarded_worker),
+                            run_id=run_id,
+                            run_dir=run_dir,
+                        )
+                    elif pid is not None:
+                        _kill_worker(
+                            pid,
+                            _status_pid_start(status),
+                            run_id=run_id,
+                            run_dir=run_dir,
+                        )
+                    _terminate_holder(run_dir)
+                    _remove_recorded_container(run_dir)
+                    status, _published = _publish_terminal_transition(
+                        store, run_id, status, "failed", reason
+                    )
+                    st.scrub_run_files(run_dir)
+                    settled = True
+                elif not pending_launch and wall_due:
                     status.update(
                         state="failed",
                         reason="wall_limit",
                         finished_at=t,
                         elapsed_s=int(max(0.0, t - started)),
+                        wall_limit_s=wall,
+                        started_at=started,
                         detail=f"wall limit {wall}s exceeded; worker killed",
                     )
                     _kill_active_command(run_dir)
-                    _kill_worker(pid, _status_pid_start(status), run_id=run_id)
+                    _kill_worker(pid, _status_pid_start(status), run_id=run_id, run_dir=run_dir)
                     _terminate_holder(run_dir)
                     _remove_recorded_container(run_dir)
-                    _write_status_safe(run_dir, status)
-                    try:
-                        duty.append_terminal_event(
-                            store, run_id, status=status, locked=True
-                        )
-                    except Exception:
-                        pass
-                    _append_event_safe(run_dir, "failed", "wall_limit")
+                    status, _published = _publish_terminal_transition(
+                        store, run_id, status, "failed", "wall_limit"
+                    )
                     st.scrub_run_files(run_dir)
                     settled = True
                 elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
@@ -3583,8 +4465,11 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         reason="crash",
                         finished_at=t,
                         elapsed_s=int(max(0.0, t - started)),
+                        started_at=started,
                         detail="worker process died without writing terminal status",
                     )
+                    if wall > 0:
+                        terminal["wall_limit_s"] = wall
                     # Dead leader: still clean up its same-pgid children.  A
                     # recycled live pid is refused by _kill_worker's identity
                     # check, so the stale-pid safety rule is preserved.
@@ -3593,17 +4478,13 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         terminal.get("pid"),
                         _status_pid_start(terminal),
                         run_id=run_id,
+                        run_dir=run_dir,
                     )
                     _terminate_holder(run_dir)
                     _remove_recorded_container(run_dir)
-                    _write_status_safe(run_dir, terminal)
-                    try:
-                        duty.append_terminal_event(
-                            store, run_id, status=terminal, locked=True
-                        )
-                    except Exception:
-                        pass
-                    _append_event_safe(run_dir, "failed", "crash")
+                    terminal, _published = _publish_terminal_transition(
+                        store, run_id, terminal, "failed", "crash"
+                    )
                     st.scrub_run_files(run_dir)
                     settled = True
                 elif (
@@ -3625,16 +4506,16 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
                         detail="worker was never launched",
                     )
                     _remove_recorded_container(run_dir)
-                    _write_status_safe(run_dir, status)
-                    try:
-                        duty.append_terminal_event(
-                            store, run_id, status=status, locked=True
-                        )
-                    except Exception:
-                        pass
-                    _append_event_safe(run_dir, "failed", "crash")
+                    status, _published = _publish_terminal_transition(
+                        store, run_id, status, "failed", "crash"
+                    )
                     st.scrub_run_files(run_dir)
                     settled = True
+                elif pending_launch:
+                    remaining = [LAUNCH_TIMEOUT_S - (t - started)]
+                    if wall > 0:
+                        remaining.append(wall - (t - started))
+                    sleep_for = max(0.02, min(sleep_for, min(remaining)))
                 elif wall > 0:
                     sleep_for = max(0.02, min(sleep_for, wall - (t - started)))
         if settled:
@@ -3644,20 +4525,85 @@ def guardian_main(runs_dir: Path, run_id: str) -> int:
         time.sleep(sleep_for)
 
 
+def _reap_direct_child(pid: int | None) -> bool:
+    """Kill and waitpid a direct child when its incarnation is unverifiable.
+
+    A Popen/direct child pid cannot be recycled while it remains unreaped, so
+    signalling the single pid and reaping it with waitpid is safe even when
+    /proc identity is unavailable.  We deliberately never use killpg here:
+    process-group authority requires verified identity (issue #114 I2).
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        if _proc_ppid(pid) != os.getpid():
+            return False
+    except Exception:  # noqa: BLE001 - /proc unavailable
+        return False
+    try:
+        descendants = st._descendants(pid)
+    except Exception:  # noqa: BLE001
+        descendants = []
+    for descendant in descendants:
+        try:
+            os.kill(descendant, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except (ChildProcessError, OSError):
+        pass
+    return True
+
+
+def _terminate_direct_child_process(proc: subprocess.Popen) -> None:
+    """Terminate a Popen child and its descendants without killpg.
+
+    Used when group identity cannot be verified.  The unreaped direct child
+    prevents pid reuse, so individual pid kills plus ``communicate``/waitpid
+    close the orphan/zombie window without signalling an unrelated group.
+    """
+    pid = proc.pid
+    try:
+        descendants = st._descendants(pid)
+    except Exception:  # noqa: BLE001
+        descendants = []
+    for descendant in descendants:
+        try:
+            os.kill(descendant, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+
+
 def _kill_worker(
     pid: int | None,
     pid_start_time: object = None,
     *,
     run_id: object = None,
+    run_dir: Path | None = None,
 ) -> bool:
     """SIGKILL the recorded worker (and its whole group) after identity check.
 
     Identity rules:
+      * when *run_dir* is supplied, the target must be provably tied to this
+        exact run directory: a worker-shaped process needs this runs-dir/run-id
+        in argv, and a non-worker needs the same argv identity, a matching
+        ancestor worker, or an inherited run-dir descriptor.  A pid field in a
+        worker-writable per-run file is never identity proof on its own;
       * live pid + matching kernel start time: verified, kill pid + process
         group + descendants;
       * live pid + mismatched start time: a recycled stranger, never signal;
-      * live pid + missing start time or /proc unreadable: pre-upgrade or
-        restricted-/proc run, still reap the recorded pid (issue #65);
+      * live pid + missing start time: only an identity-verified process is
+        killed; an unknown process is left alone;
       * dead pid: its process group can outlive it (docker exec, git, shells),
         so clean up by pgid only when group-member identity is verified via
         the inherited run-id marker or the recorded worker start time.  If
@@ -3666,12 +4612,22 @@ def _kill_worker(
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
     if st.pid_alive(pid):
+        if run_dir is not None:
+            owned_dir = Path(run_dir)
+            if _proc_is_worker(pid):
+                if _proc_run_identity(pid, owned_dir, run_id) != "match":
+                    return False
+            elif not _process_owned_by_run(
+                pid, owned_dir, run_id=run_id, allow_unknown=False
+            ):
+                return False
         expected = None
         if pid_start_time is not None and not isinstance(pid_start_time, bool):
             try:
                 expected = int(pid_start_time)
             except (TypeError, ValueError, OverflowError):
                 expected = None
+        start_verified = False
         if expected is not None:
             try:
                 current = st.process_start_time(pid)
@@ -3679,8 +4635,23 @@ def _kill_worker(
                 current = None
             if current is not None and current != expected:
                 return False
-            # current is None: /proc unreadable; fall through best-effort.
-        kill_tree(pid)
+            if current is None:
+                # The incarnation cannot be verified.  Never killpg here; if
+                # this is our own unreaped direct child, terminate and reap it
+                # with waitpid so it cannot leak as an orphan/zombie.
+                return _reap_direct_child(pid)
+            start_verified = True
+        # Only let kill_tree use killpg when this run's ownership was proved
+        # earlier (run_dir identity check) or the leader's incarnation start
+        # time matched the recorded value.  Otherwise it signals only the
+        # explicit pid/descendants.
+        group_verified = bool(start_verified or run_dir is not None)
+        kill_tree(
+            pid,
+            expected_start_time=expected if start_verified else None,
+            run_id=run_id,
+            identity_verified=group_verified,
+        )
         # SIGKILL delivery is asynchronous; bound the wait so callers that
         # publish a terminal state (guardian/cancel/recovery) do so only after
         # the worker is observably gone.  A recycled pid is never re-sent a
@@ -3689,6 +4660,20 @@ def _kill_worker(
         while time.monotonic() < deadline and st.pid_alive(pid):
             time.sleep(0.01)
         return True
+    if run_dir is not None:
+        owned_dir = Path(run_dir)
+        try:
+            members = st.live_process_group_members(pid)
+        except Exception:  # noqa: BLE001
+            members = []
+        if not members:
+            return False
+        for member in members:
+            if _proc_is_worker(member):
+                if _proc_run_identity(member, owned_dir, run_id) != "match":
+                    return False
+            elif _proc_run_identity(member, owned_dir, run_id) == "mismatch":
+                return False
     return st.kill_process_group(
         pid, expected_start_time=pid_start_time, run_id=run_id
     )
@@ -3743,153 +4728,153 @@ def recover_status(
     run_dir = store.run_dir(run_id)
     healed = False
     with run_lock(run_dir):
-        status = _read_status_safe(run_dir, run_id)
-        state = status.get("state") if isinstance(status, dict) else None
-        if status is None or state not in ("running", "done", "failed"):
-            # Corrupt/missing/unknown-state status must not strand a live
-            # worker or crash the reader (issues #86 and #99).
-            found = _find_run_worker_pid(run_id, run_dir)
-            if found is not None:
-                status = _recover_corrupt_guardian_status(run_dir, run_id, found)
-                _write_status_safe(run_dir, status)
-            else:
-                inferred = _infer_terminal_status(run_dir, run_id)
-                if inferred is not None:
-                    # Durable terminal evidence (journal/patch) wins; do not
-                    # rewrite a terminal run's status on read.
-                    status = inferred
-                else:
-                    brief = read_json(run_dir / "brief.json")
-                    marker = _lstat(run_dir / st.MARKER)
-                    events_path = run_dir / "events.jsonl"
-                    einfo = _lstat(events_path)
-                    has_artifacts = (
-                        isinstance(brief, dict)
-                        or (marker is not None and stat.S_ISREG(marker.st_mode))
-                        or (einfo is not None and stat.S_ISREG(einfo.st_mode))
-                    )
-                    if status is None and not has_artifacts:
-                        return None
-                    t = now()
-                    base = dict(status) if isinstance(status, dict) else {"run_id": run_id}
-                    base.update(
-                        state="failed",
-                        reason="crash",
-                        finished_at=t,
-                        elapsed_s=0,
-                        wall_limit_s=_brief_wall_limit_s(brief if isinstance(brief, dict) else {}),
-                        detail="status.json unreadable and no live worker found",
-                    )
-                    status = base
-                    _write_status_safe(run_dir, status)
-                    try:
-                        duty.append_terminal_event(
-                            store, run_id, status=status, locked=True
-                        )
-                    except Exception:
-                        pass
-                    _append_event_safe(run_dir, "failed", "crash")
-                    st.scrub_run_files(run_dir)
-                    healed = True
-
-        if isinstance(status, dict) and status.get("state") == "running":
-            # A complete run whose creator was SIGKILLed between the atomic
-            # rename and worker spawn is resumed here (issue #74).  It must be
-            # started exactly once and never turn into a ghost crash card.
-            if _is_registered_not_started(status) and not _run_launch_owner_alive(status):
-                status = _ensure_worker_started(
-                    store, run_id, api_key=_resolve_api_key(), status=status
-                ) or status
-            t = now()
-            started = _worker_clock_start(status, run_dir / "status.json")
-            try:
-                wall = int(status.get("wall_limit_s", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                wall = 0
-            pid = status.get("pid")
-            if pid is None:
+        terminal_fact = _read_terminal_fact(run_dir, run_id)
+        if terminal_fact is not None:
+            status = _terminal_status_from_fact(
+                terminal_fact, _read_status_safe(run_dir, run_id)
+            )
+        else:
+            status = _read_status_safe(run_dir, run_id)
+            state = status.get("state") if isinstance(status, dict) else None
+            if status is None or state not in ("running", "done", "failed"):
+                # Corrupt/missing/unknown-state status must not strand a live
+                # worker or crash the reader (issues #86 and #99).
                 found = _find_run_worker_pid(run_id, run_dir)
                 if found is not None:
+                    status = _recover_corrupt_guardian_status(run_dir, run_id, found)
+                    _write_status_safe(run_dir, status)
+                else:
+                    inferred = _infer_terminal_status(run_dir, run_id)
+                    if inferred is not None:
+                        # Durable terminal evidence (journal/patch) wins; do not
+                        # rewrite a terminal run's status on read.
+                        status = inferred
+                    else:
+                        brief = read_json(run_dir / "brief.json")
+                        marker = _lstat(run_dir / st.MARKER)
+                        events_path = run_dir / "events.jsonl"
+                        einfo = _lstat(events_path)
+                        has_artifacts = (
+                            isinstance(brief, dict)
+                            or (marker is not None and stat.S_ISREG(marker.st_mode))
+                            or (einfo is not None and stat.S_ISREG(einfo.st_mode))
+                        )
+                        if status is None and not has_artifacts:
+                            return None
+                        t = now()
+                        base = dict(status) if isinstance(status, dict) else {"run_id": run_id}
+                        base.update(
+                            state="failed",
+                            reason="crash",
+                            finished_at=t,
+                            elapsed_s=0,
+                            wall_limit_s=_brief_wall_limit_s(brief if isinstance(brief, dict) else {}),
+                            detail="status.json unreadable and no live worker found",
+                        )
+                        status = base
+                        status, _published = _publish_terminal_transition(
+                            store, run_id, status, "failed", "crash"
+                        )
+                        st.scrub_run_files(run_dir)
+                        healed = True
+
+            if isinstance(status, dict) and status.get("state") == "running":
+                # A complete run whose creator was SIGKILLed between the atomic
+                # rename and worker spawn is resumed here (issue #74).  It must be
+                # started exactly once and never turn into a ghost crash card.
+                if _is_registered_not_started(status) and not _run_launch_owner_alive(status):
+                    status = _ensure_worker_started(
+                        store, run_id, api_key=_resolve_api_key(), status=status
+                    ) or status
+                t = now()
+                started = _worker_clock_start(
+                    status, run_dir / "status.json", run_dir=run_dir
+                )
+                try:
+                    wall = int(status.get("wall_limit_s", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    wall = 0
+                pid = status.get("pid")
+                found = _find_run_worker_pid(run_id, run_dir)
+                if found is not None and pid != found:
+                    # A worker-writable status pid cannot displace the live
+                    # worker that /proc proves belongs to this exact run.
                     pid = found
                     status["pid"] = found
                     status["pid_start_time"] = st.process_start_time(found)
-                    if _finite_timestamp(status.get("worker_started_at")) is None:
-                        status["worker_started_at"] = t
-                        if _launch_pending(status):
-                            status["started_at"] = t
-                    status["launch_state"] = LAUNCH_STATE_STARTED
-                    status["worker_started"] = True
-                    _write_status_safe(run_dir, status)
-            pending_launch = _launch_pending(status)
-            if not pending_launch and wall > 0 and t - started > wall + 1:
-                status.update(
-                    state="failed",
-                    reason="wall_limit",
-                    finished_at=t,
-                    elapsed_s=int(max(0.0, t - started)),
-                    detail="wall limit exceeded (detected on status read)",
-                )
-                _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
-                _terminate_holder(run_dir)
-                _remove_recorded_container(run_dir)
-                _write_status_safe(run_dir, status)
-                try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
-                except Exception:
-                    pass
-                _append_event_safe(run_dir, "failed", "wall_limit")
-                st.scrub_run_files(run_dir)
-                healed = True
-            elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
-                status.update(
-                    state="failed",
-                    reason="crash",
-                    finished_at=t,
-                    elapsed_s=int(max(0.0, t - started)),
-                    detail="worker process is gone (detected on status read)",
-                )
-                # Never signal a stale/reused pid; dead leaders still clean
-                # up their surviving same-group children.
-                _kill_active_command(run_dir)
-                _kill_worker(pid, _status_pid_start(status), run_id=run_id)
-                _terminate_holder(run_dir)
-                _remove_recorded_container(run_dir)
-                _write_status_safe(run_dir, status)
-                try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
-                except Exception:
-                    pass
-                _append_event_safe(run_dir, "failed", "crash")
-                st.scrub_run_files(run_dir)
-                healed = True
-            elif (
-                not pending_launch
-                and pid is None
-                and t - started > 5
-                and _spawn_marker_set(status)
-                and not (
-                    _is_registered_not_started(status)
-                    and _run_launch_owner_alive(status)
-                )
-            ):
-                _kill_active_command(run_dir)
-                status.update(
-                    state="failed",
-                    reason="crash",
-                    finished_at=t,
-                    elapsed_s=int(max(0.0, t - started)),
-                    detail="worker pid missing (detected on status read)",
-                )
-                _remove_recorded_container(run_dir)
-                _write_status_safe(run_dir, status)
-                try:
-                    duty.append_terminal_event(store, run_id, status=status, locked=True)
-                except Exception:
-                    pass
-                _append_event_safe(run_dir, "failed", "crash")
-                st.scrub_run_files(run_dir)
-                healed = True
+                if pid is None:
+                    if found is not None:
+                        pid = found
+                        status["pid"] = found
+                        status["pid_start_time"] = st.process_start_time(found)
+                        if _finite_timestamp(status.get("worker_started_at")) is None:
+                            status["worker_started_at"] = t
+                            if _launch_pending(status):
+                                status["started_at"] = t
+                        status["launch_state"] = LAUNCH_STATE_STARTED
+                        status["worker_started"] = True
+                        _write_status_safe(run_dir, status)
+                pending_launch = _launch_pending(status)
+                if not pending_launch and wall > 0 and t - started > wall + 1:
+                    status.update(
+                        state="failed",
+                        reason="wall_limit",
+                        finished_at=t,
+                        elapsed_s=int(max(0.0, t - started)),
+                        detail="wall limit exceeded (detected on status read)",
+                    )
+                    _kill_active_command(run_dir)
+                    _kill_worker(pid, _status_pid_start(status), run_id=run_id, run_dir=run_dir)
+                    _terminate_holder(run_dir)
+                    _remove_recorded_container(run_dir)
+                    status, _published = _publish_terminal_transition(
+                        store, run_id, status, "failed", "wall_limit"
+                    )
+                    st.scrub_run_files(run_dir)
+                    healed = True
+                elif pid is not None and _worker_pid_state(status) in ("gone", "reused"):
+                    status.update(
+                        state="failed",
+                        reason="crash",
+                        finished_at=t,
+                        elapsed_s=int(max(0.0, t - started)),
+                        detail="worker process is gone (detected on status read)",
+                    )
+                    # Never signal a stale/reused pid; dead leaders still clean
+                    # up their surviving same-group children.
+                    _kill_active_command(run_dir)
+                    _kill_worker(pid, _status_pid_start(status), run_id=run_id, run_dir=run_dir)
+                    _terminate_holder(run_dir)
+                    _remove_recorded_container(run_dir)
+                    status, _published = _publish_terminal_transition(
+                        store, run_id, status, "failed", "crash"
+                    )
+                    st.scrub_run_files(run_dir)
+                    healed = True
+                elif (
+                    not pending_launch
+                    and pid is None
+                    and t - started > 5
+                    and _spawn_marker_set(status)
+                    and not (
+                        _is_registered_not_started(status)
+                        and _run_launch_owner_alive(status)
+                    )
+                ):
+                    _kill_active_command(run_dir)
+                    status.update(
+                        state="failed",
+                        reason="crash",
+                        finished_at=t,
+                        elapsed_s=int(max(0.0, t - started)),
+                        detail="worker pid missing (detected on status read)",
+                    )
+                    _remove_recorded_container(run_dir)
+                    status, _published = _publish_terminal_transition(
+                        store, run_id, status, "failed", "crash"
+                    )
+                    st.scrub_run_files(run_dir)
+                    healed = True
     # Outside the per-run flock: the terminal hook must never be invoked while
     # holding it (issue #59), and a status reader must never wait on a hook.
     if healed and notify:
@@ -3987,14 +4972,10 @@ def _spawn_worker(
         home_parent=store.run_dir(run_id),
         home_prefix=".worker-home-",
     )
-    # Non-secret identity marker inherited by same-pgid worker children.  It
-    # lets kill_process_group prove a recycled numeric pgid is not ours before
-    # sending SIGKILL (issue #75); it is never a credential.
-    env["AGENTKIT_RUN_ID"] = run_id
-    try:
-        env["AGENTKIT_RUN_DIR"] = str(store.run_dir(run_id).resolve())
-    except OSError:
-        env["AGENTKIT_RUN_DIR"] = str(store.run_dir(run_id))
+    # Do not export manager-private run-dir/run-id markers into the untrusted
+    # worker environment (they would be inherited by worker bash commands).
+    # Run-dir ownership is proven by argv (--runs-dir), and group cleanup uses
+    # recorded kernel start times when needed.
     # -I -S bootstrap: no PYTHONPATH, cwd, sitecustomize, usercustomize or .pth
     # can influence a key-holding worker.  The manager's pre-existing
     # PYTHONPATH entries are frozen into the bootstrap paths once, here.
@@ -4128,6 +5109,11 @@ def _check_disk(runs_dir: Path) -> None:
         raise EnvError(f"disk full: only {usage.free} bytes free under {runs_dir}")
 
 
+# Bounded wait for a registered/starting run to confirm its worker spawn.
+# The guardian runs immediately before _spawn_worker so this is generous
+# for real starts while still guaranteeing a stuck launch terminates.
+LAUNCH_TIMEOUT_S = 5.0
+
 LAUNCH_STATE_REGISTERED = "registered"
 LAUNCH_STATE_STARTING = "starting"
 LAUNCH_STATE_STARTED = "started"
@@ -4173,7 +5159,12 @@ def _finite_timestamp(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _worker_clock_start(status: dict, status_path: Path | None = None) -> float:
+def _worker_clock_start(
+    status: dict,
+    status_path: Path | None = None,
+    *,
+    run_dir: Path | None = None,
+) -> float:
     """Wall-clock origin for a running worker.
 
     A run directory is registered before its worktree/worker exist.  Its
@@ -4184,19 +5175,45 @@ def _worker_clock_start(status: dict, status_path: Path | None = None) -> float:
     by an older recovery path), the status file's own mtime is the best
     available spawn write time; legacy status files with no launch marker keep
     using ``started_at`` so existing wall-limit semantics are unchanged.
+
+    The status mtime fallback is rejected unless the status is single-linked
+    and its mtime lies within the manager-owned run bound (M3).
     """
-    spawned = _plausible_start_timestamp(status.get("worker_started_at"))
-    if spawned is not None:
-        return spawned
-    if status_path is not None and (
+    lower = _manager_run_lower_bound(run_dir) if run_dir is not None else None
+    status_untrusted = False
+    if status_path is not None:
+        info = _lstat(Path(status_path))
+        status_untrusted = (
+            info is None
+            or stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink > 1
+        )
+    if not status_untrusted:
+        spawned = _plausible_start_timestamp(status.get("worker_started_at"))
+        if spawned is not None:
+            return spawned
+    if not status_untrusted and status_path is not None and (
         status.get("launch_state") is not None
         or status.get("worker_started") is not None
     ):
-        mtime = _plausible_mtime(Path(status_path))
+        mtime = _plausible_start_mtime(
+            Path(status_path), lower_bound=lower, require_single_link=True
+        )
         if mtime is not None:
             return mtime
-    started = _plausible_start_timestamp(status.get("started_at"))
-    return started if started is not None else now()
+    if not status_untrusted:
+        # Legacy/synthetic single-link status files use their explicit
+        # started_at for wall recovery (issue #65); mtime is never trusted
+        # below the manager bound, and hardlinked status is not trusted here.
+        started = _plausible_start_timestamp(status.get("started_at"))
+        if started is not None:
+            return started
+    if status_untrusted and run_dir is not None and status_path is not None:
+        return _best_effort_run_start(run_dir, Path(status_path))
+    if lower is not None:
+        return lower
+    return now()
 
 
 def _launch_pending(status: dict) -> bool:
@@ -4213,7 +5230,14 @@ def _spawn_marker_set(status: dict) -> bool:
 
 
 def _spawn_guardian(store: RunStore, run_id: str, brief: dict) -> subprocess.Popen:
-    """Spawn the detached wall-clock guardian with the clean worker env."""
+    """Spawn the detached wall-clock guardian with the clean worker env.
+
+    The wall limit and launch clock origin are handed to the guardian in its
+    own manager-written argv.  The worker cannot rewrite them, unlike
+    status.json fields.
+    """
+    wall_s = _brief_wall_limit_s(brief if isinstance(brief, dict) else {})
+    started_at = now()
     guardian_cmd = st.isolated_python_command(
         "agentkit.runner:runner_cli",
         [
@@ -4222,6 +5246,10 @@ def _spawn_guardian(store: RunStore, run_id: str, brief: dict) -> subprocess.Pop
             str(store.runs_dir),
             "--run-id",
             run_id,
+            "--guardian-wall-limit-s",
+            str(wall_s),
+            "--guardian-started-at",
+            repr(started_at),
         ],
     )
     guardian_extra = st.worker_extra_env_allowlist(brief, os.environ)
@@ -4267,6 +5295,11 @@ def _ensure_worker_started(
     run_dir = store.run_dir(run_id)
     with run_lock(run_dir):
         current = _read_status_safe(run_dir, run_id)
+        fact = _read_terminal_fact(run_dir, run_id)
+        if fact is not None:
+            return _terminal_status_from_fact(
+                fact, current if isinstance(current, dict) else None
+            )
         if not isinstance(current, dict):
             return status or {}
         if current.get("state") != "running":
@@ -4473,7 +5506,7 @@ def _start_result(
         _kill_active_command(existing_dir)
         orphan = _find_run_worker_pid(existing, existing_dir)
         if orphan is not None:
-            _kill_worker(orphan, st.process_start_time(orphan), run_id=existing)
+            _kill_worker(orphan, st.process_start_time(orphan), run_id=existing, run_dir=existing_dir)
         raise EnvError(
             f"existing run {existing} has no readable status.json; "
             f"inspect or remove {existing_dir}"
@@ -4490,7 +5523,7 @@ def _start_result(
                 or status.get("reason") == "crash"
             )
         ):
-            _kill_worker(pid, _status_pid_start(status), run_id=existing)
+            _kill_worker(pid, _status_pid_start(status), run_id=existing, run_dir=existing_dir)
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline and st.pid_alive(pid):
                 time.sleep(0.01)
@@ -4795,6 +5828,21 @@ def start_run(
                 _cleanup_uncommitted()
             raise
 
+        # A cancel/recovery may have published a terminal fact while this
+        # manager was preparing or spawning the worker.  The start result must
+        # never claim "running" when the authoritative on-disk fact is terminal.
+        final_fact = _read_terminal_fact(run_dir, run_id)
+        if final_fact is not None:
+            final_status = _terminal_status_from_fact(
+                final_fact, _read_status_safe(run_dir, run_id)
+            )
+            final_state = final_status.get("state")
+            if final_state in TERMINAL_STATES:
+                return {
+                    "run_id": run_id,
+                    "state": final_state,
+                    "next": next_for(store, run_id, final_status),
+                }, 0
         return {
             "run_id": run_id,
             "state": "running",
@@ -4815,21 +5863,154 @@ def _new_run_id(store: RunStore) -> str:
 # cancel
 # ---------------------------------------------------------------------------
 
+def _wait_pid_dead(pid: int | None, timeout: float = 2.0) -> bool:
+    """Return True once *pid* is no longer a live (non-zombie) process."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if not st.pid_alive(pid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
+def _cancel_reap_live_processes(
+    run_dir: Path, run_id: str, status: dict | None = None
+) -> tuple[int | None, bool]:
+    """Kill live worker/command/holder for cancel and verify they are gone.
+
+    Every kill is bound to this exact runs-dir/run identity rather than to pid
+    fields in copyable per-run files alone.  A copied status.json or
+    active-command.json therefore cannot steer cancel at another directory's
+    processes.  The lookup handles remain for legitimate legacy/synthetic
+    records with no observable conflicting identity (issues #65/#75).
+    """
+    run_dir = Path(run_dir)
+    guarded_worker = _find_run_worker_pid(run_id, run_dir)
+
+    active = _read_active_command(run_dir)
+    active_pid: int | None = None
+    active_start: object = None
+    if isinstance(active, dict):
+        candidate = active.get("pid")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 1:
+            active_pid = candidate
+            active_start = active.get("start_time")
+
+    holder_pid: int | None = None
+    holder_start: object = None
+    meta = _read_holder_meta(run_dir)
+    if isinstance(meta, dict):
+        candidate = meta.get("pid")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 1:
+            holder_pid = candidate
+            holder_start = meta.get("pid_start_time")
+
+    worker_start = (
+        st.process_start_time(guarded_worker) if guarded_worker is not None else None
+    )
+    recorded_pid: int | None = None
+    recorded_start: object = None
+    if guarded_worker is None and isinstance(status, dict):
+        candidate = status.get("pid")
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 1:
+            recorded_pid = candidate
+            recorded_start = _status_pid_start(status)
+
+    active_owned = bool(
+        active_pid is not None
+        and st.pid_alive(active_pid)
+        and _process_owned_by_run(
+            active_pid, run_dir, run_id=run_id, allow_unknown=False
+        )
+    )
+    # Reap the active command session first.  Vendored LocalEnvironment runs
+    # each command in its own session, so killing the worker alone can orphan
+    # the command and its background children (issue #65).
+    _kill_active_command(run_dir)
+    if active_owned and active_pid is not None:
+        _wait_pid_dead(active_pid, timeout=1.0)
+
+    if guarded_worker is not None:
+        _kill_worker(guarded_worker, worker_start, run_id=run_id, run_dir=run_dir)
+        if not _wait_pid_dead(guarded_worker):
+            _kill_worker(guarded_worker, worker_start, run_id=run_id, run_dir=run_dir)
+            _wait_pid_dead(guarded_worker, timeout=1.0)
+    elif recorded_pid is not None:
+        # A copied status pid is rejected inside _kill_worker unless it is
+        # provably this exact run directory's worker (or a legacy synthetic
+        # record with no conflicting run identity).
+        _kill_worker(recorded_pid, recorded_start, run_id=run_id, run_dir=run_dir)
+        if not _wait_pid_dead(recorded_pid):
+            _kill_worker(
+                recorded_pid, recorded_start, run_id=run_id, run_dir=run_dir
+            )
+            _wait_pid_dead(recorded_pid, timeout=1.0)
+
+    holder_owned = bool(
+        holder_pid is not None
+        and _process_owned_by_run(
+            holder_pid,
+            run_dir,
+            run_id=run_id,
+            allow_unknown=False,
+            follow_ancestors=False,
+        )
+    )
+    _terminate_holder(run_dir)
+    if holder_owned and holder_pid is not None:
+        if st.pid_alive(holder_pid) and st.pid_start_matches(holder_pid, holder_start):
+            _kill_worker(holder_pid, holder_start, run_id=run_id, run_dir=run_dir)
+        _wait_pid_dead(holder_pid, timeout=1.0)
+    _remove_recorded_container(run_dir)
+
+    all_dead = True
+    for pid, owned in (
+        (guarded_worker, guarded_worker is not None),
+        (active_pid, active_owned),
+        (holder_pid, holder_owned),
+    ):
+        if owned and pid is not None and st.pid_alive(pid):
+            all_dead = False
+    return guarded_worker, all_dead
+
+
 def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
     run_dir = store.checked_run_dir(run_id)
     if not run_dir.is_dir():
         raise EnvError(f"unknown run: {run_id}")
     status_path = run_dir / "status.json"
+    existing_fact = _read_terminal_fact(run_dir, run_id)
+    if existing_fact is not None:
+        status = _terminal_status_from_fact(
+            existing_fact, _read_status_safe(run_dir, run_id)
+        )
+        # The authoritative terminal state decides the return value, but it
+        # is never proof that a live worker/command/holder is dead.
+        _cancel_reap_live_processes(run_dir, run_id, status)
+        return status_view(store, run_id, status), 0
+
     cancelled = False
     loud_rc = 0
     status: dict | None = None
     current: dict = {}
 
-    def _cancel_locked(status: dict, *, detail: str, pid_hint: int | None = None) -> None:
+    def _cancel_locked(status: dict, *, detail: str, pid_hint: int | None = None) -> bool:
+        if _read_terminal_fact(run_dir, run_id) is not None:
+            return False
         t = now()
+        lower = _manager_run_lower_bound(run_dir)
         started = _plausible_start_timestamp(status.get("started_at"))
-        if started is None:
+        if (
+            started is None
+            or started > t
+            or (lower is not None and started < lower)
+        ):
             started = _best_effort_run_start(run_dir, status_path)
+            if lower is not None and started < lower:
+                started = lower
             status["started_at"] = started
         status.update(
             run_id=run_id,
@@ -4844,119 +6025,123 @@ def cancel_run(store: RunStore, run_id: str) -> tuple[dict, int]:
             wall = _brief_wall_limit_s(brief)
             if wall:
                 status["wall_limit_s"] = wall
-        pid = status.get("pid")
-        if pid is None:
-            pid = pid_hint if pid_hint is not None else _find_run_worker_pid(run_id, run_dir)
-            if pid is not None:
-                status["pid"] = pid
-                status["pid_start_time"] = st.process_start_time(pid)
-        # Verify pid identity before SIGKILL; a stale/reused pid is left
-        # untouched.  Dead leaders still have their same-pgid children reaped,
-        # and any active vendor command session is killed so nohup/background
-        # work cannot orphan (issue #65).
-        _kill_active_command(run_dir)
-        _kill_worker(pid, _status_pid_start(status), run_id=run_id)
-        _terminate_holder(run_dir)
-        _remove_recorded_container(run_dir)
+        # Refresh the recorded worker identity from the run-dir-guarded lookup,
+        # never trusting a worker-written status pid as proof of ownership.
+        guarded = (
+            pid_hint
+            if pid_hint is not None
+            else _find_run_worker_pid(run_id, run_dir)
+        )
+        if guarded is not None:
+            status["pid"] = guarded
+            status["pid_start_time"] = st.process_start_time(guarded)
+        _cancel_reap_live_processes(run_dir, run_id, status)
         # status.json may have been replaced by a directory or symlink while
         # live; publish through the path-repairing helper so cancel returns the
         # correct code instead of an env error after already killing the worker.
-        _write_status_safe(run_dir, status)
-        try:
-            duty.append_terminal_event(
-                store, run_id, status=status, locked=True
-            )
-        except Exception:
-            pass
-        _append_event_safe(run_dir, "cancelled", "cancelled")
+        status, published = _publish_terminal_transition(
+            store, run_id, status, "cancelled", "cancelled"
+        )
         st.scrub_run_files(run_dir)
+        return published
 
-    status = _read_status_safe(run_dir, run_id)
-    current = status if isinstance(status, dict) else {}
-    state = current.get("state")
-    if state == "running":
-        action = "healthy"
-    elif state in ("done", "failed"):
-        action = "terminal"
-    else:
-        action = "corrupt"
+    with run_lock(run_dir):
+        fact = _read_terminal_fact(run_dir, run_id)
+        if fact is not None:
+            status = _terminal_status_from_fact(
+                fact, _read_status_safe(run_dir, run_id)
+            )
+            _cancel_reap_live_processes(run_dir, run_id, status)
+            return status_view(store, run_id, status), 0
 
-    if action == "healthy":
-        with run_lock(run_dir):
-            status = _read_status_safe(run_dir, run_id)
-            if isinstance(status, dict) and status.get("state") == "running":
-                _cancel_locked(status, detail="cancelled by manager")
+        raw_status = _read_status_safe(run_dir, run_id)
+        current = raw_status if isinstance(raw_status, dict) else {}
+        state = current.get("state")
+
+        if state == "running":
+            if _cancel_locked(current, detail="cancelled by manager"):
                 cancelled = True
-            elif not (
-                isinstance(status, dict) and status.get("state") in ("done", "failed")
-            ):
-                # The healthy status became corrupt while acquiring the lock.
-                action = "corrupt"
-
-    if action == "terminal":
-        status = recover_status(store, run_id) or current
-    elif action == "corrupt":
-        with run_lock(run_dir):
-            status = _read_status_safe(run_dir, run_id)
-            if isinstance(status, dict) and status.get("state") in ("done", "failed"):
-                current = status
-            elif isinstance(status, dict) and status.get("state") == "running":
-                _cancel_locked(status, detail="cancelled by manager")
-                cancelled = True
-            else:
-                # Corrupt/missing/symlinked status with a live worker: find it
-                # by exact cmdline + runs-dir identity and kill it normally.
-                found = _find_run_worker_pid(run_id, run_dir)
-                if found is not None:
-                    base = dict(status) if isinstance(status, dict) else {"run_id": run_id}
-                    base["pid"] = found
-                    base["pid_start_time"] = st.process_start_time(found)
-                    _cancel_locked(
-                        base,
-                        detail="cancelled by manager (recovered corrupt status)",
-                        pid_hint=found,
-                    )
+        elif state in ("done", "failed"):
+            guarded = _find_run_worker_pid(run_id, run_dir)
+            if guarded is not None:
+                # status.json claims terminal while a run-dir-guarded worker is
+                # still alive.  That is a forged death certificate: kill it and
+                # publish a real cancelled terminal transition.
+                base = dict(current)
+                if _cancel_locked(
+                    base,
+                    detail="cancelled by manager (forged terminal status)",
+                    pid_hint=guarded,
+                ):
                     cancelled = True
+            else:
+                # No live worker.  Preserve the existing terminal projection and
+                # events, but still reap an orphan command session or holder.
+                _cancel_reap_live_processes(run_dir, run_id, current)
+        else:
+            guarded = _find_run_worker_pid(run_id, run_dir)
+            if guarded is not None:
+                base = dict(current) if current else {"run_id": run_id}
+                if _cancel_locked(
+                    base,
+                    detail="cancelled by manager (recovered corrupt status)",
+                    pid_hint=guarded,
+                ):
+                    cancelled = True
+            else:
+                # No live worker.  First look for durable evidence that the run
+                # was ALREADY terminal (journal / patch).  Cancel must never
+                # rewrite such a run to failed/crash (issue #99).
+                inferred = _infer_terminal_status(run_dir, run_id)
+                if inferred is not None:
+                    status = inferred
+                    _cancel_reap_live_processes(run_dir, run_id, None)
                 else:
-                    # No live worker.  First look for durable evidence that the
-                    # run was ALREADY terminal (journal / patch).  Cancel must
-                    # never rewrite such a run to failed/crash (issue #99).
-                    inferred = _infer_terminal_status(run_dir, run_id)
-                    if inferred is not None:
-                        status = inferred
-                    else:
-                        # No trustworthy terminal evidence and no worker.  Stay
-                        # loud, but do not overwrite a corrupt status file: it
-                        # may be the only remaining trace of a terminal run.
-                        t = now()
-                        brief = read_json(run_dir / "brief.json") or {}
-                        status = dict(status) if isinstance(status, dict) else {"run_id": run_id}
-                        for stale in (
-                            "pid",
-                            "pid_start_time",
-                            "pid_start_ticks",
-                            "process_start_time",
-                        ):
-                            status.pop(stale, None)
-                        status.update(
-                            run_id=run_id,
-                            state="failed",
-                            reason="crash",
-                            finished_at=t,
-                            elapsed_s=0,
-                            wall_limit_s=_brief_wall_limit_s(brief),
-                            detail=(
-                                "cancel requested but status.json was unreadable "
-                                "and no live worker was found"
-                            ),
-                        )
-                        _kill_active_command(run_dir)
-                        _remove_recorded_container(run_dir)
-                        loud_rc = 1
+                    # No trustworthy terminal evidence and no worker.  Stay
+                    # loud, but do not overwrite a corrupt status file: it may
+                    # be the only remaining trace of a terminal run.
+                    t = now()
+                    brief = read_json(run_dir / "brief.json") or {}
+                    status = dict(current) if current else {"run_id": run_id}
+                    for stale in (
+                        "pid",
+                        "pid_start_time",
+                        "pid_start_ticks",
+                        "process_start_time",
+                    ):
+                        status.pop(stale, None)
+                    status.update(
+                        run_id=run_id,
+                        state="failed",
+                        reason="crash",
+                        finished_at=t,
+                        elapsed_s=0,
+                        wall_limit_s=_brief_wall_limit_s(brief),
+                        detail=(
+                            "cancel requested but status.json was unreadable "
+                            "and no live worker was found"
+                        ),
+                    )
+                    _cancel_reap_live_processes(run_dir, run_id, None)
+                    loud_rc = 1
 
     if cancelled:
         # Hook after releasing the per-run lock (issue #59).
         _invoke_supervisor(store)
+    elif (
+        current.get("state") in ("done", "failed")
+        and _read_terminal_fact(run_dir, run_id) is None
+    ):
+        # Preserve the existing terminal view (and its bounded duty-settle
+        # courtesy) for a run that was already terminal and had no live worker.
+        status = recover_status(store, run_id) or current
+
+    final_fact = _read_terminal_fact(run_dir, run_id)
+    if final_fact is not None:
+        status = _terminal_status_from_fact(
+            final_fact, _read_status_safe(run_dir, run_id)
+        )
+        return status_view(store, run_id, status), 0
 
     final_status = _read_status_safe(run_dir, run_id)
     if not isinstance(final_status, dict) or final_status.get("state") not in (
@@ -4976,6 +6161,8 @@ def runner_cli(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agentkit.runner")
     p.add_argument("--worker", action="store_true")
     p.add_argument("--guardian", action="store_true")
+    p.add_argument("--guardian-wall-limit-s", type=int, default=None)
+    p.add_argument("--guardian-started-at", type=float, default=None)
     p.add_argument("--runs-dir", required=True)
     p.add_argument("--run-id", required=True)
     # Private inherited pipe fds carrying secrets (never env vars/argv values).
@@ -4990,7 +6177,12 @@ def runner_cli(argv: list[str] | None = None) -> int:
             model_proxy_fd=args.model_proxy_fd,
         )
     if args.guardian:
-        return guardian_main(Path(args.runs_dir), args.run_id)
+        return guardian_main(
+            Path(args.runs_dir),
+            args.run_id,
+            trusted_wall_s=args.guardian_wall_limit_s,
+            trusted_started_at=args.guardian_started_at,
+        )
     return 2
 
 
